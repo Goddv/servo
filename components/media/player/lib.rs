@@ -10,6 +10,7 @@ extern crate servo_media_traits;
 
 pub mod audio;
 pub mod context;
+pub mod media_source;
 pub mod metadata;
 pub mod video;
 
@@ -96,9 +97,17 @@ pub enum StreamType {
     Stream,
     /// The stream is seekable.
     Seekable,
+    /// The page supplies encoded segments through a MediaSource.
+    MediaSource,
 }
 
 pub trait Player: Send + MediaInstance + MallocSizeOf {
+    fn attach_media_source(
+        &self,
+        _source: &dyn media_source::MediaSource,
+    ) -> Result<(), PlayerError> {
+        Err(PlayerError::SetStreamFailed)
+    }
     fn play(&self) -> Result<(), PlayerError>;
     fn pause(&self) -> Result<(), PlayerError>;
     fn paused(&self) -> bool;

@@ -87,6 +87,7 @@ js_jit = ["script/js_jit"]
 # The `dep:` prefixes here mean that these do nothing on Android and OHOS, where these
 # dependencies aren't declared.
 media-gstreamer = ["dep:servo-media-gstreamer", "dep:gstreamer"]
+media-source = ["media-gstreamer", "servo-media-gstreamer/media-source"]
 
 # Allows multiprocess and ipc mode. If enabled this still needs the correct preference flags to use multi process mode.
 multiprocess = ["servo-base/multiprocess", "servo-constellation/multiprocess"]
@@ -161,6 +162,7 @@ layout = { workspace = true }
 layout_api = { workspace = true }
 log = { workspace = true }
 media = { workspace = true }
+mime = { workspace = true }
 mozangle = { workspace = true, optional = true }
 net = { workspace = true }
 net_traits = { workspace = true }

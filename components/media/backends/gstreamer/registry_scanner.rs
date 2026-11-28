@@ -112,6 +112,7 @@ impl GStreamerRegistryScanner {
                 self.supported_codecs.insert("vp9");
                 self.supported_codecs.insert("x-vp9");
                 self.supported_codecs.insert("vp9.0");
+                self.supported_codecs.insert("vp09.00.*");
             }
 
             if is_opus_supported {

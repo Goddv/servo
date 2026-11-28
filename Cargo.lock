@@ -3532,6 +3532,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "gstreamer-mse"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7ca9904b80a0688047407ee2ef6373645e0ecf1f8b6a185b55fce6aec106a97"
+dependencies = [
+ "glib",
+ "gstreamer",
+ "gstreamer-mse-sys",
+]
+
+[[package]]
+name = "gstreamer-mse-sys"
+version = "0.25.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38a61799981f19ed14d3761dc88896f824834d8a2560fa746d219777b20e5f86"
+dependencies = [
+ "glib-sys",
+ "gstreamer-sys",
+ "libc",
+ "system-deps",
+]
+
+[[package]]
 name = "gstreamer-play"
 version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8247,6 +8270,7 @@ dependencies = [
  "itertools 0.15.0",
  "keyboard-types",
  "log",
+ "mime",
  "mozangle",
  "ohos-pasteboard",
  "parking_lot",
@@ -9048,6 +9072,7 @@ dependencies = [
  "gstreamer-app",
  "gstreamer-audio",
  "gstreamer-base",
+ "gstreamer-mse",
  "gstreamer-play",
  "gstreamer-sdp",
  "gstreamer-sys",
@@ -10017,6 +10042,7 @@ dependencies = [
  "ohos-vsync",
  "ohos-window-manager-sys",
  "ohos-window-sys",
+ "percent-encoding",
  "raw-window-handle",
  "rfd",
  "rustls",
@@ -10027,6 +10053,7 @@ dependencies = [
  "servo-webdriver-server",
  "signal-hook-registry",
  "surfman",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-perfetto",
@@ -10035,6 +10062,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "winit",
  "winresource",
+ "xattr",
  "xcomponent-sys",
 ]
 

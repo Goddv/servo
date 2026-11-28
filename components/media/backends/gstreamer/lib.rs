@@ -8,6 +8,8 @@ pub mod audio_stream_reader;
 mod datachannel;
 mod device_monitor;
 pub mod media_capture;
+#[cfg(feature = "media-source")]
+mod media_source;
 pub mod media_stream;
 mod media_stream_source;
 pub mod player;
@@ -134,6 +136,17 @@ impl GStreamerBackend {
 
         if !errors.is_empty() {
             return Err(ErrorLoadingPlugins(errors));
+        }
+
+        #[cfg(all(feature = "media-source", target_os = "macos"))]
+        if let Some(decoder) = gstreamer::Registry::get().lookup_feature("dav1ddec") &&
+            decoder
+                .plugin()
+                .is_some_and(|plugin| plugin.version() == "0.15.4-RELEASE")
+        {
+            // This build of dav1ddec fails on a non-writable output frame after
+            // an adaptive quality switch. Leave the other decoder ranks intact.
+            decoder.set_rank(gstreamer::Rank::NONE);
         }
 
         type MediaInstancesVec = Vec<(usize, Weak<Mutex<dyn MediaInstance>>)>;
@@ -302,6 +315,33 @@ impl Backend for GStreamerBackend {
             }
         }
         SupportsMediaType::No
+    }
+
+    #[cfg(feature = "media-source")]
+    fn create_media_source(
+        &self,
+    ) -> Option<Box<dyn servo_media_player::media_source::MediaSource>> {
+        let factory = gstreamer::ElementFactory::find("msesrc")?;
+        factory.load().ok()?;
+        Some(Box::new(media_source::GStreamerMediaSource::new()))
+    }
+
+    #[cfg(feature = "media-source")]
+    fn supports_media_source_type(&self, media_type: &str) -> bool {
+        if cfg!(target_os = "macos") &&
+            let Ok(mime) = media_type.parse::<Mime>() &&
+            let Some(codecs) = mime.get_parameter("codecs") &&
+            codecs.split(',').map(str::trim).any(|codec| {
+                matches!(codec.split('.').next(), Some("av01" | "av1" | "x-av1"))
+            })
+        {
+            // On macOS the available AV1 decoders can fail partway through
+            // adaptive playback. Allow sites to select a different MSE codec.
+            return false;
+        }
+        !media_type.contains('\0')
+            && self.can_play_type(media_type) != SupportsMediaType::No
+            && gstreamer_mse::MediaSource::is_type_supported(media_type)
     }
 
     fn set_capture_mocking(&self, mock: bool) {

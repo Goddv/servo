@@ -12,6 +12,8 @@ static MACOS_PLUGINS: &[&str] = &include!("gstreamer_plugin_lists/macos.rs.in");
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn gstreamer_plugins() -> Vec<String> {
     let mut plugins = Vec::from(COMMON_PLUGINS);
+    #[cfg(feature = "media-source")]
+    plugins.push("gstmse");
     #[cfg(target_os = "windows")]
     plugins.extend_from_slice(WINDOWS_PLUGINS);
     #[cfg(target_os = "macos")]

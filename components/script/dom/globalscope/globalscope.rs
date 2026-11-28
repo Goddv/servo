@@ -185,6 +185,10 @@ pub(crate) struct GlobalScope {
     /// The blobs managed by this global, if any.
     blob_state: DomRefCell<HashMapTracedValues<BlobId, BlobInfo, FxBuildHasher>>,
 
+    media_source_urls: DomRefCell<
+        HashMapTracedValues<String, Dom<crate::dom::mediasource::MediaSource>, FxBuildHasher>,
+    >,
+
     /// <https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-registration-object-map>
     registration_map: DomRefCell<
         HashMapTracedValues<
@@ -430,6 +434,7 @@ impl GlobalScope {
             broadcast_channel_state: DomRefCell::new(BroadcastChannelState::UnManaged),
             constellation_interest_counts: Default::default(),
             blob_state: Default::default(),
+            media_source_urls: Default::default(),
             eventtarget: EventTarget::new_inherited(),
             registration_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             indexeddb: Default::default(),
@@ -1529,6 +1534,37 @@ impl GlobalScope {
 
         // Note: the new BlobImpl is a clone, but with it's own BlobId.
         BlobImpl::new_from_bytes(bytes, type_string)
+    }
+
+    pub(crate) fn register_media_source_url(
+        &self,
+        url: String,
+        source: &crate::dom::mediasource::MediaSource,
+    ) {
+        self.media_source_urls
+            .borrow_mut()
+            .insert(url, Dom::from_ref(source));
+    }
+
+    pub(crate) fn media_source_for_url(
+        &self,
+        url: &ServoUrl,
+    ) -> Option<DomRoot<crate::dom::mediasource::MediaSource>> {
+        if url.scheme() != "blob" || url.query().is_some() {
+            return None;
+        }
+        let url = url.as_str().split('#').next()?;
+        self.media_source_urls
+            .borrow()
+            .get(url)
+            .map(|source| DomRoot::from_ref(&**source))
+    }
+
+    pub(crate) fn revoke_media_source_url(&self, url: &ServoUrl) -> bool {
+        self.media_source_urls
+            .borrow_mut()
+            .remove(url.as_str())
+            .is_some()
     }
 
     fn track_blob_info(&self, blob_info: BlobInfo, blob_id: BlobId) {

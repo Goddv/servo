@@ -15,6 +15,7 @@ path = "lib.rs"
 
 [features]
 glx = ["servo-media-gstreamer-render-unix/gl-x11"]
+media-source = ["dep:gstreamer-mse"]
 wayland = ["servo-media-gstreamer-render-unix/gl-wayland"]
 v1_28 = ["gstreamer/v1_28"]
 
@@ -27,6 +28,7 @@ gstreamer = { workspace = true }
 gstreamer-app = { workspace = true }
 gstreamer-audio = { workspace = true }
 gstreamer-base = { workspace = true }
+gstreamer-mse = { version = "0.25", optional = true }
 gstreamer-play = { workspace = true }
 gstreamer-sdp = { workspace = true }
 gstreamer-sys = { workspace = true }
