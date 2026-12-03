@@ -76,6 +76,7 @@ impl Drop for NavigationRequest {
 /// interface.
 pub struct PermissionRequest {
     pub(crate) requested_feature: PermissionFeature,
+    pub(crate) requesting_origin: String,
     pub(crate) allow_deny_request: AllowOrDenyRequest,
 }
 
@@ -83,6 +84,13 @@ impl PermissionRequest {
     /// Get the [`PermissionFeature`] for which permission is being requested by page content.
     pub fn feature(&self) -> PermissionFeature {
         self.requested_feature
+    }
+
+    /// The origin of the document that asked, as its ASCII serialization: for example
+    /// `https://example.com`, or `null` for an opaque origin. This can differ from the
+    /// [`WebView`]'s own URL when a frame asks.
+    pub fn requesting_origin(&self) -> &str {
+        &self.requesting_origin
     }
 
     /// Grant permission to the web content to access the requested feature.

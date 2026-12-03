@@ -527,11 +527,23 @@ pub enum EmbedderMsg {
         Vec<BluetoothDeviceDescription>,
         GenericSender<Option<String>>,
     ),
-    /// Open interface to request permission specified by prompt.
-    PromptPermission(WebViewId, PermissionFeature, GenericSender<AllowOrDeny>),
+    /// Open interface to request permission specified by prompt. The string is the ASCII
+    /// serialization of the requesting document's origin.
+    PromptPermission(
+        WebViewId,
+        PermissionFeature,
+        String,
+        GenericSender<AllowOrDeny>,
+    ),
     /// Request permission without blocking the script thread. The callback is invoked with the user's
-    /// decision once it is known.
-    RequestPermission(WebViewId, PermissionFeature, GenericCallback<AllowOrDeny>),
+    /// decision once it is known. The string is the ASCII serialization of the requesting document's
+    /// origin.
+    RequestPermission(
+        WebViewId,
+        PermissionFeature,
+        String,
+        GenericCallback<AllowOrDeny>,
+    ),
     /// Request a single geographic position fix. The callback is invoked exactly once.
     RequestGeolocationPosition(
         WebViewId,
