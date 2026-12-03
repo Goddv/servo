@@ -9,8 +9,8 @@ use std::sync::atomic::Ordering;
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 use layout_api::{
     GenericLayoutDataTrait, LayoutDataTrait, LayoutElement, LayoutElementType, LayoutNode,
-    LayoutNodeType as ScriptLayoutNodeType, NodeRenderingType, SVGElementData, SvgPaintSnapshot,
-    SvgRootPaint, SvgStrokeOverrides,
+    LayoutNodeType as ScriptLayoutNodeType, NodeRenderingType, SVGElementData, SvgPaintOverrides,
+    SvgPaintSnapshot, SvgRootPaint,
 };
 use malloc_size_of_derive::MallocSizeOf;
 use script::layout_dom::ServoLayoutNode;
@@ -48,13 +48,13 @@ pub(crate) fn svg_paint_snapshot(
     root: ServoLayoutNode<'_>,
     style: &ComputedValues,
 ) -> SvgPaintSnapshot {
-    let mut strokes = Vec::new();
-    if let Some(overrides) = SvgStrokeOverrides::from_style(root.opaque(), style, None) {
-        strokes.push(overrides);
+    let mut elements = Vec::new();
+    if let Some(overrides) = SvgPaintOverrides::from_style(root.opaque(), style, None) {
+        elements.push(overrides);
     }
 
     // Walk DOM children in the same order used when serializing the clone. Leave
-    // inherited stroke properties to the rasterizer so <use> can supply its own.
+    // inherited paint properties to the rasterizer so <use> can supply its own.
     let mut pending: Vec<(_, Option<ServoArc<ComputedValues>>)> = Vec::new();
     pending.extend(root.dom_children().map(|child| (child, None)));
     pending.reverse();
@@ -68,9 +68,9 @@ pub(crate) fn svg_paint_snapshot(
         };
         let parent_style = parent_style.as_deref().unwrap_or(style);
         if let Some(overrides) =
-            SvgStrokeOverrides::from_style(node.opaque(), node_style, Some(parent_style))
+            SvgPaintOverrides::from_style(node.opaque(), node_style, Some(parent_style))
         {
-            strokes.push(overrides);
+            elements.push(overrides);
         }
 
         let previous_level_size = pending.len();
@@ -83,7 +83,7 @@ pub(crate) fn svg_paint_snapshot(
 
     SvgPaintSnapshot {
         root: SvgRootPaint::from_style(style),
-        strokes,
+        elements,
     }
 }
 

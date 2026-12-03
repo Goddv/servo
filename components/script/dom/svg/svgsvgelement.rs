@@ -140,7 +140,7 @@ impl SVGSVGElement {
             *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
             return;
         }
-        self.copy_stroke_overrides(cx, &cloned_node, &paint);
+        self.copy_paint_overrides(cx, &cloned_node, &paint);
         self.process_use_elements(cx, &cloned_node);
 
         let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
@@ -160,8 +160,8 @@ impl SVGSVGElement {
         };
     }
 
-    fn copy_stroke_overrides(&self, cx: &mut JSContext, clone: &Node, paint: &SvgPaintSnapshot) {
-        let mut overrides = paint.strokes.iter().peekable();
+    fn copy_paint_overrides(&self, cx: &mut JSContext, clone: &Node, paint: &SvgPaintSnapshot) {
+        let mut overrides = paint.elements.iter().peekable();
         if overrides.peek().is_none() {
             return;
         }
@@ -179,14 +179,17 @@ impl SVGSVGElement {
                 overrides.next();
                 continue;
             };
-            let stroke = match next.stroke {
+            let paint_value = |paint| match paint {
                 Some(SvgPaint::None) => Some("none".to_owned()),
                 Some(SvgPaint::CurrentColor) => Some("currentColor".to_owned()),
                 Some(SvgPaint::Color(color)) => Some(svg_color_to_css(color)),
                 _ => None,
             };
+            let fill = paint_value(next.fill);
+            let stroke = paint_value(next.stroke);
             let mut style = String::new();
             for (name, value) in [
+                ("fill", fill.as_deref()),
                 ("stroke", stroke.as_deref()),
                 ("stroke-width", next.width.as_deref()),
                 ("stroke-dasharray", next.dash_array.as_deref()),

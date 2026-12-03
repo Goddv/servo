@@ -198,19 +198,20 @@ pub struct SvgRootPaint {
 #[derive(PartialEq)]
 pub struct SvgPaintSnapshot {
     pub root: SvgRootPaint,
-    pub strokes: Vec<SvgStrokeOverrides>,
+    pub elements: Vec<SvgPaintOverrides>,
 }
 
 #[derive(PartialEq)]
-pub struct SvgStrokeOverrides {
+pub struct SvgPaintOverrides {
     pub node: OpaqueNode,
+    pub fill: Option<SvgPaint>,
     pub stroke: Option<SvgPaint>,
     pub width: Option<String>,
     pub dash_array: Option<String>,
     pub dash_offset: Option<String>,
 }
 
-impl SvgStrokeOverrides {
+impl SvgPaintOverrides {
     pub fn from_style(
         node: OpaqueNode,
         style: &ComputedValues,
@@ -218,6 +219,10 @@ impl SvgStrokeOverrides {
     ) -> Option<Self> {
         let svg = style.get_inherited_svg();
         let inherited = parent.map(|style| style.get_inherited_svg());
+        let fill = inherited
+            .filter(|parent| parent.fill != svg.fill)
+            .map(|_| SvgPaint::from_style(&svg.fill.kind, style.get_color()))
+            .filter(|paint| *paint != SvgPaint::UseSource);
         let stroke = inherited
             .filter(|parent| parent.stroke != svg.stroke)
             .map(|_| SvgPaint::from_style(&svg.stroke.kind, style.get_color()))
@@ -238,12 +243,18 @@ impl SvgStrokeOverrides {
             })
             .then(|| svg.stroke_dashoffset.to_css_string());
 
-        if stroke.is_none() && width.is_none() && dash_array.is_none() && dash_offset.is_none() {
+        if fill.is_none()
+            && stroke.is_none()
+            && width.is_none()
+            && dash_array.is_none()
+            && dash_offset.is_none()
+        {
             return None;
         }
 
         Some(Self {
             node,
+            fill,
             stroke,
             width,
             dash_array,

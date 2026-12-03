@@ -13,7 +13,9 @@ use script_bindings::codegen::GenericBindings::WindowBinding::ScrollBehavior;
 use script_bindings::str::DOMString;
 use style::attr::AttrValue;
 use style::parser::ParserContext;
-use style::properties::{PropertyDeclaration, longhands};
+use style::properties::{
+    LonghandId, PropertyDeclaration, PropertyId, SourcePropertyDeclaration, longhands,
+};
 use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style::values::generics::NonNegative;
 use style::values::specified;
@@ -313,7 +315,7 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
         let url_data = UrlExtraData(document.url_for_layout().get_arc());
         let parsing_mode =
             ParsingMode::ALLOW_UNITLESS_LENGTH | ParsingMode::ALLOW_ALL_NUMERIC_VALUES;
-        let parser_context = ParserContext::new(
+        let mut parser_context = ParserContext::new(
             Origin::Author,
             &url_data,
             Some(CssRuleType::Style),
@@ -325,12 +327,7 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
             Default::default(),
         );
 
-        self.parse_svg_attribute(
-            &parser_context,
-            "fill",
-            longhands::fill::parse_declared,
-            push,
-        );
+        self.parse_paint_attribute(&mut parser_context, LonghandId::Fill, push);
         self.parse_svg_attribute(
             &parser_context,
             "fill-opacity",
@@ -344,12 +341,7 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
             push,
         );
 
-        self.parse_svg_attribute(
-            &parser_context,
-            "stroke",
-            longhands::stroke::parse_declared,
-            push,
-        );
+        self.parse_paint_attribute(&mut parser_context, LonghandId::Stroke, push);
         self.parse_svg_attribute(
             &parser_context,
             "stroke-width",
@@ -484,6 +476,34 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
                     }
                 }
             }
+        }
+    }
+
+    fn parse_paint_attribute(
+        self,
+        context: &mut ParserContext,
+        property: LonghandId,
+        push: &mut impl FnMut(PropertyDeclaration),
+    ) {
+        let id = PropertyId::NonCustom(property.into());
+        let element = self.upcast::<Element>();
+        let Some(value) =
+            element.get_attr_val_for_layout(&ns!(), &LocalName::from(property.name()))
+        else {
+            return;
+        };
+
+        // Use the declaration parser so var() is resolved by the cascade,
+        // including inherited custom properties and fallback values.
+        let mut declarations = SourcePropertyDeclaration::default();
+        let mut parser = cssparser::Parser::new(value);
+        if parser
+            .parse_entirely(|input| {
+                PropertyDeclaration::parse_into(&mut declarations, id, context, input)
+            })
+            .is_ok()
+        {
+            declarations.drain().declarations.for_each(push);
         }
     }
 
