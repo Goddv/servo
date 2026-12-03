@@ -47,8 +47,8 @@ use js::rust::{
 use layout_api::{
     AccessibilityActionRequest, AxesOverflow, BoxAreaType, CSSPixelRectVec, ContainerTimingRecord,
     FragmentType, HitTestFlags, LCPCandidate, Layout, LayoutImageDestination, PendingImage,
-    PendingImageState, PendingRasterizationImage, PhysicalSides, QueryMsg, ReflowGoal,
-    ReflowPhasesRun, ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle,
+    PendingImageState, PendingRasterizationImage, PendingSvgSerialization, PhysicalSides, QueryMsg,
+    ReflowGoal, ReflowPhasesRun, ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle,
     ReflowStatistics, RestyleReason, ScrollContainerQueryFlags, ScrollContainerResponse,
     SegmentGranularity, TrustedNodeAddress, combine_id_with_fragment_type,
 };
@@ -4035,7 +4035,7 @@ impl Window {
         cx: &mut JSContext,
         pending_images: Vec<PendingImage>,
         pending_rasterization_images: Vec<PendingRasterizationImage>,
-        pending_svg_element_for_serialization: Vec<UntrustedNodeAddress>,
+        pending_svg_element_for_serialization: Vec<PendingSvgSerialization>,
     ) {
         let pipeline_id = self.pipeline_id();
         let image_cache = self.image_cache();
@@ -4095,10 +4095,10 @@ impl Window {
             }
         }
 
-        for node in pending_svg_element_for_serialization.into_iter() {
+        for PendingSvgSerialization { node, paint } in pending_svg_element_for_serialization {
             let node = unsafe { from_untrusted_node_address(node) };
             let svg = node.downcast::<SVGSVGElement>().unwrap();
-            svg.serialize_and_cache_subtree(cx);
+            svg.serialize_and_cache_subtree(cx, paint);
             node.dirty(cx.no_gc(), NodeDamage::Other);
         }
     }

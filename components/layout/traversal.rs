@@ -186,10 +186,16 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
 
     let (element_damage, is_display_none) = {
         let mut element_data = element.element_data_mut();
-        (
-            LayoutDamage::from(std::mem::take(&mut element_data.damage)),
-            element_data.styles.is_display_none(),
-        )
+        let mut damage = LayoutDamage::from(std::mem::take(&mut element_data.damage));
+        let is_display_none = element_data.styles.is_display_none();
+        if !is_display_none &&
+            let Some(svg) = node.as_svg() &&
+            let Some(old_paint) = svg.serialized_paint &&
+            old_paint != layout_api::SvgRootPaint::from_style(element_data.styles.primary())
+        {
+            damage.insert(LayoutDamage::BoxDamage);
+        }
+        (damage, is_display_none)
     };
 
     let has_dirty_descendants;

@@ -5,12 +5,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use embedder_traits::UntrustedNodeAddress;
 use euclid::Size2D;
 use fonts::FontContext;
 use layout_api::{
     AnimatingImages, IFrameSizes, LayoutImageDestination, LayoutNode, PendingImage,
-    PendingImageState, PendingRasterizationImage,
+    PendingImageState, PendingRasterizationImage, PendingSvgSerialization, SvgRootPaint,
 };
 use net_traits::image_cache::{
     Image as CachedImage, ImageCache, ImageCacheResult, ImageOrMetadataAvailable, PendingImageId,
@@ -127,7 +126,7 @@ pub(crate) struct ImageResolver {
     /// as replaced elements and the layout is responsible for triggering the
     /// network load for the corresponding serialized data: urls (similar to
     /// background images).
-    pub pending_svg_elements_for_serialization: Mutex<Vec<UntrustedNodeAddress>>,
+    pub pending_svg_elements_for_serialization: Mutex<Vec<PendingSvgSerialization>>,
 
     /// A shared reference to script's map of DOM nodes with animated images. This is used
     /// to manage image animations in script and inform the script about newly animating
@@ -295,10 +294,17 @@ impl ImageResolver {
         }
     }
 
-    pub(crate) fn queue_svg_element_for_serialization(&self, element: ServoLayoutNode<'_>) {
+    pub(crate) fn queue_svg_element_for_serialization(
+        &self,
+        element: ServoLayoutNode<'_>,
+        paint: SvgRootPaint,
+    ) {
         self.pending_svg_elements_for_serialization
             .lock()
-            .push(element.opaque().into())
+            .push(PendingSvgSerialization {
+                node: element.opaque().into(),
+                paint,
+            });
     }
 
     pub(crate) fn resolve_image<'a>(

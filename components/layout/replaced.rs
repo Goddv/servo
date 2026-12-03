@@ -285,13 +285,17 @@ impl ReplacedContents {
             ratio,
         };
 
-        let svg_source = match svg_data.source {
+        let paint = layout_api::SvgRootPaint::from_style(&node.style(&context.style_context));
+        let svg_source = match svg_data
+            .source
+            .filter(|_| svg_data.serialized_paint == Some(paint))
+        {
             None => {
                 // The SVGSVGElement is not yet serialized, so we add it to a list
                 // and hand it over to script to peform the serialization.
                 context
                     .image_resolver
-                    .queue_svg_element_for_serialization(node);
+                    .queue_svg_element_for_serialization(node, paint);
                 None
             },
             // If `svg_source_result` is `Err()`, it means that the previous attempt

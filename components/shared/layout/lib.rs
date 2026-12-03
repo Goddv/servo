@@ -70,6 +70,7 @@ use servo_url::{ImmutableOrigin, ServoUrl};
 use style::Atom;
 use style::animation::DocumentAnimationSet;
 use style::attr::AttrValue;
+use style::color::AbsoluteColor;
 use style::context::QuirksMode;
 use style::data::ElementDataWrapper;
 use style::device::Device;
@@ -84,6 +85,8 @@ use style::stylist::Stylist;
 #[cfg(debug_assertions)]
 use style::thread_state::{self, ThreadState};
 use style::values::computed::Overflow;
+use style::values::computed::color::Color;
+use style::values::computed::svg::SVGPaintKind;
 use style_traits::CSSPixel;
 use uuid::Uuid;
 use webrender_api::units::{DeviceIntSize, LayoutPoint, LayoutVector2D};
@@ -177,10 +180,58 @@ pub struct HTMLCanvasData {
 pub struct SVGElementData<'dom> {
     /// The SVG's XML source represented as a base64 encoded `data:` url.
     pub source: Option<Result<ServoUrl, ()>>,
+    /// The root paint properties used when serializing the SVG.
+    pub serialized_paint: Option<SvgRootPaint>,
     pub view_box_ratio: Option<f32>,
     pub width: Option<&'dom AttrValue>,
     pub height: Option<&'dom AttrValue>,
     pub svg_id: Uuid,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct SvgRootPaint {
+    pub color: AbsoluteColor,
+    pub fill: SvgPaint,
+    pub stroke: SvgPaint,
+}
+
+impl SvgRootPaint {
+    pub fn from_style(style: &ComputedValues) -> Self {
+        let color = *style.get_color();
+        let svg = style.get_inherited_svg();
+        Self {
+            color,
+            fill: SvgPaint::from_style(&svg.fill.kind, &color),
+            stroke: SvgPaint::from_style(&svg.stroke.kind, &color),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum SvgPaint {
+    None,
+    Color(AbsoluteColor),
+    CurrentColor,
+    /// Leave URL references and context-dependent paints in the SVG source.
+    UseSource,
+}
+
+impl SvgPaint {
+    fn from_style(paint: &SVGPaintKind, color: &AbsoluteColor) -> Self {
+        match paint {
+            SVGPaintKind::None => Self::None,
+            SVGPaintKind::Color(Color::CurrentColor) => Self::CurrentColor,
+            SVGPaintKind::Color(paint) => Self::Color(paint.resolve_to_absolute(color)),
+            SVGPaintKind::PaintServer(_) |
+            SVGPaintKind::ContextFill |
+            SVGPaintKind::ContextStroke => Self::UseSource,
+        }
+    }
+}
+
+pub struct PendingSvgSerialization {
+    pub node: UntrustedNodeAddress,
+    pub paint: SvgRootPaint,
 }
 
 /// The address of a node known to be valid. These are sent from script to layout.
@@ -670,7 +721,7 @@ pub struct ReflowResult {
     /// The list of `SVGSVGElement`s encountered in the DOM that need to be serialized.
     /// This is needed to support inline SVGs as the serialization needs to happen on
     /// the script thread.
-    pub pending_svg_elements_for_serialization: Vec<UntrustedNodeAddress>,
+    pub pending_svg_elements_for_serialization: Vec<PendingSvgSerialization>,
     /// The list of iframes in this layout and their sizes, used in order
     /// to communicate them with the Constellation and also the `Window`
     /// element of their content pages. Returning None if incremental reflow

@@ -12,19 +12,22 @@ use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
-use layout_api::SVGElementData;
+use layout_api::{SVGElementData, SvgPaint, SvgRootPaint};
 use servo_url::ServoUrl;
 use style::attr::{AttrValue, parse_double};
+use style::color::{AbsoluteColor, ColorSpace};
 use style::parser::ParserContext;
 use style::str::char_is_whitespace;
 use style::stylesheets::Origin;
 use style::values::specified::LengthPercentage;
-use style_traits::ParsingMode;
+use style_traits::{ParsingMode, ToCss};
 use uuid::Uuid;
 use xml5ever::serialize::TraversalScope;
 
+use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+use crate::dom::bindings::codegen::Bindings::SVGElementBinding::SVGElementMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, LayoutDom};
@@ -38,7 +41,20 @@ use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
     ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
 };
+use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+
+fn svg_color_to_css(color: AbsoluteColor) -> String {
+    let color = color.to_color_space(ColorSpace::Srgb);
+    let byte = |component: f32| (component.clamp(0.0, 1.0) * 255.0).round() as u8;
+    AbsoluteColor::srgb_legacy(
+        byte(color.components.0),
+        byte(color.components.1),
+        byte(color.components.2),
+        color.alpha.clamp(0.0, 1.0),
+    )
+    .to_css_string()
+}
 
 #[dom_struct]
 pub(crate) struct SVGSVGElement {
@@ -51,6 +67,9 @@ pub(crate) struct SVGSVGElement {
     // on each layout and must be invalidated when the subtree changes.
     #[no_trace]
     cached_serialized_data_url: AtomicRefCell<Option<Result<ServoUrl, ()>>>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "SVG paint properties are stored inline"]
+    serialized_paint: Cell<Option<SvgRootPaint>>,
 }
 
 impl SVGSVGElement {
@@ -64,6 +83,7 @@ impl SVGSVGElement {
             uuid: Uuid::new_v4(),
             viewbox_ratio: Default::default(),
             cached_serialized_data_url: Default::default(),
+            serialized_paint: Default::default(),
         }
     }
 
@@ -83,7 +103,12 @@ impl SVGSVGElement {
         )
     }
 
-    pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) {
+    pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut JSContext, paint: SvgRootPaint) {
+        if self.serialized_paint.get().is_some() {
+            self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+        }
+        self.serialized_paint.set(Some(paint));
+
         let document_fragment = self.owner_document().CreateDocumentFragment(cx);
         let cloned_node = Node::clone(
             cx,
@@ -104,18 +129,71 @@ impl SVGSVGElement {
 
         self.process_use_elements(cx, &cloned_node);
 
+        let svg = cloned_node
+            .downcast::<SVGElement>()
+            .expect("cloned SVG root");
+        if Self::copy_root_paint(cx, svg, paint).is_err() {
+            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
+            return;
+        }
+
         let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
             *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
             return;
         };
 
         let xml_source: String = xml_source.into();
+        // Each element evicts its own serialized image when it changes.
+        // Keep identical SVGs from sharing that image cache entry.
+        let xml_source = format!("<!--{}-->{xml_source}", self.uuid);
         let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
         let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
         match ServoUrl::parse(&data_url) {
             Ok(url) => *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url)),
             Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
         };
+    }
+
+    fn copy_root_paint(
+        cx: &mut JSContext,
+        svg: &SVGElement,
+        paint: SvgRootPaint,
+    ) -> Result<(), ()> {
+        // The detached SVG no longer inherits paint properties from the page.
+        let style = svg.Style(cx);
+        for (property, value) in [
+            (local_name!("color"), SvgPaint::Color(paint.color)),
+            (local_name!("fill"), paint.fill),
+            (local_name!("stroke"), paint.stroke),
+        ] {
+            let css_value = match value {
+                SvgPaint::None => "none".to_owned(),
+                SvgPaint::Color(color) => svg_color_to_css(color),
+                SvgPaint::CurrentColor => {
+                    // The rasterizer expects the SVG spelling. Keep the
+                    // keyword so descendants can still change their color.
+                    style
+                        .upcast::<crate::dom::css::cssstyledeclaration::CSSStyleDeclaration>().RemoveProperty(cx, property.to_string().into())
+                        .map_err(|_| ())?;
+                    svg.upcast::<Element>().set_attribute(
+                        cx,
+                        &property,
+                        AttrValue::String("currentColor".to_owned()),
+                    );
+                    continue;
+                },
+                SvgPaint::UseSource => continue,
+            };
+            style
+                .upcast::<crate::dom::css::cssstyledeclaration::CSSStyleDeclaration>().SetProperty(
+                    cx,
+                    property.to_string().into(),
+                    css_value.into(),
+                    "important".into(),
+                )
+                .map_err(|_| ())?;
+        }
+        Ok(())
     }
 
     fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {
@@ -186,6 +264,7 @@ impl SVGSVGElement {
         }
 
         *self.cached_serialized_data_url.borrow_mut() = None;
+        self.serialized_paint.set(None);
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
     }
 
@@ -237,6 +316,7 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
                 .cached_serialized_data_url
                 .borrow()
                 .clone(),
+            serialized_paint: self.unsafe_get().serialized_paint.get(),
             width,
             height,
             view_box_ratio,
