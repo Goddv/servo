@@ -212,7 +212,19 @@ impl SVGSVGElement {
         use_element: &Element,
         root_node: &Node,
     ) {
-        let href = use_element.get_string_attribute(&local_name!("href"));
+        let href_name = local_name!("href");
+        let href = use_element.with_attribute(&ns!(), &href_name, |attr| attr.to_dom_string());
+        let legacy_href =
+            use_element.with_attribute(&ns!(xlink), &href_name, |attr| attr.to_dom_string());
+        if let Some(legacy_href) = legacy_href {
+            // Serialize the SVG 2 value once. The detached clone may contain
+            // a namespaced attribute without a prefix from setAttributeNS().
+            use_element.remove_attribute(cx, &ns!(xlink), &href_name);
+            if href.is_none() {
+                use_element.set_attribute(cx, &href_name, AttrValue::String(legacy_href.into()));
+            }
+        }
+        let href = use_element.get_string_attribute(&href_name);
         let Some(id_string) = href.str().strip_prefix("#").map(DOMString::from) else {
             return;
         };
@@ -247,6 +259,14 @@ impl SVGSVGElement {
             None,
         );
         let _ = root_node.AppendChild(cx, &cloned_node);
+    }
+
+    pub(super) fn invalidate_after_descendant_mutation(&self, no_gc: &NoGC) {
+        // The first change clears the cached image and dirties the SVG root.
+        // Further changes before serialization will be captured by that redraw.
+        if self.serialized_paint.get().is_some() {
+            self.invalidate_cached_serialized_subtree_and_rasterization_result(no_gc);
+        }
     }
 
     fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
