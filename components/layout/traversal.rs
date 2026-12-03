@@ -15,7 +15,7 @@ use style::traversal::{DomTraversal, recalc_style_at};
 
 use crate::BoxTree;
 use crate::context::LayoutContext;
-use crate::dom::{DOMLayoutData, NodeExt};
+use crate::dom::{DOMLayoutData, NodeExt, svg_paint_snapshot};
 use crate::layout_root::LayoutRoot;
 
 pub struct RecalcStyle<'a> {
@@ -143,10 +143,9 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
     //    and fragment caches need to be invalidated.
     // 3. Overflow is dirty, in which case overflow needs to be cleared.
     //
-    // In every other case, just return early.
-    let needs_fragment_tree_rebuild = layout_damage.contains(LayoutDamage::Relayout);
-    let needs_overflow_recalculation = layout_damage.contains(LayoutDamage::RecalculateOverflow);
-    if !needs_fragment_tree_rebuild && !needs_overflow_recalculation {
+    // Repaint damage also needs to reach any enclosing inline SVG, since its
+    // descendants are rasterized into a single image.
+    if !layout_damage.intersects(LayoutDamage::Repaint | LayoutDamage::RecalculateOverflow) {
         assert!(!layout_damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot));
         return layout_damage;
     }
@@ -154,10 +153,15 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
     let mut damage_for_parent = layout_damage;
     let mut maybe_parent_node = unsafe { dirty_root.dangerous_flat_tree_parent() };
     while let Some(parent_node) = maybe_parent_node {
+        maybe_parent_node = unsafe { parent_node.dangerous_flat_tree_parent() };
+        let svg_damage = svg_paint_damage(parent_node);
+        if svg_damage.is_empty() && !damage_for_parent.contains(LayoutDamage::RecalculateOverflow) {
+            continue;
+        }
         let damage_set = ElementDamageSet {
             node: parent_node,
             from_parent: LayoutDamage::empty(),
-            on_element: LayoutDamage::empty(),
+            on_element: svg_damage,
             from_children: damage_for_parent,
             // Ancestors above the dirty root do not have damage, so will never subsume
             // any existing layout roots, but they may isolate upward flowing fragment
@@ -166,10 +170,28 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
         };
 
         damage_for_parent = damage_set.apply_damage(layout_context, layout_roots);
-        maybe_parent_node = unsafe { parent_node.dangerous_flat_tree_parent() };
     }
 
     damage_for_parent
+}
+
+fn svg_paint_damage(node: ServoLayoutNode<'_>) -> LayoutDamage {
+    let Some(old_paint) = node.as_svg().and_then(|svg| svg.serialized_paint) else {
+        return LayoutDamage::empty();
+    };
+    let Some(data) = node.as_element().and_then(|element| element.style_data()) else {
+        return LayoutDamage::empty();
+    };
+    let data = data.element_data.borrow();
+    if data
+        .styles
+        .get_primary()
+        .is_some_and(|style| *old_paint != svg_paint_snapshot(node, style))
+    {
+        LayoutDamage::BoxDamage
+    } else {
+        LayoutDamage::empty()
+    }
 }
 
 pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
@@ -184,17 +206,10 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         return damage_from_parent;
     };
 
-    let (element_damage, is_display_none) = {
+    let (mut element_damage, is_display_none) = {
         let mut element_data = element.element_data_mut();
-        let mut damage = LayoutDamage::from(std::mem::take(&mut element_data.damage));
+        let damage = LayoutDamage::from(std::mem::take(&mut element_data.damage));
         let is_display_none = element_data.styles.is_display_none();
-        if !is_display_none &&
-            let Some(svg) = node.as_svg() &&
-            let Some(old_paint) = svg.serialized_paint &&
-            old_paint != layout_api::SvgRootPaint::from_style(element_data.styles.primary())
-        {
-            damage.insert(LayoutDamage::BoxDamage);
-        }
         (damage, is_display_none)
     };
 
@@ -211,6 +226,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         return element_damage | damage_from_parent;
     }
 
+    element_damage.insert(svg_paint_damage(node));
     let mut damage_set = ElementDamageSet {
         node,
         from_parent: damage_from_parent,

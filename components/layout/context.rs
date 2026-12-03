@@ -9,7 +9,7 @@ use euclid::Size2D;
 use fonts::FontContext;
 use layout_api::{
     AnimatingImages, IFrameSizes, LayoutImageDestination, LayoutNode, PendingImage,
-    PendingImageState, PendingRasterizationImage, PendingSvgSerialization, SvgRootPaint,
+    PendingImageState, PendingRasterizationImage, PendingSvgSerialization, SvgPaintSnapshot,
 };
 use net_traits::image_cache::{
     Image as CachedImage, ImageCache, ImageCacheResult, ImageOrMetadataAvailable, PendingImageId,
@@ -297,7 +297,7 @@ impl ImageResolver {
     pub(crate) fn queue_svg_element_for_serialization(
         &self,
         element: ServoLayoutNode<'_>,
-        paint: SvgRootPaint,
+        paint: Arc<SvgPaintSnapshot>,
     ) {
         self.pending_svg_elements_for_serialization
             .lock()

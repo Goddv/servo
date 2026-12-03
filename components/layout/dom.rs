@@ -9,7 +9,8 @@ use std::sync::atomic::Ordering;
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 use layout_api::{
     GenericLayoutDataTrait, LayoutDataTrait, LayoutElement, LayoutElementType, LayoutNode,
-    LayoutNodeType as ScriptLayoutNodeType, NodeRenderingType, SVGElementData,
+    LayoutNodeType as ScriptLayoutNodeType, NodeRenderingType, SVGElementData, SvgPaintSnapshot,
+    SvgRootPaint, SvgStrokeOverrides,
 };
 use malloc_size_of_derive::MallocSizeOf;
 use script::layout_dom::ServoLayoutNode;
@@ -42,6 +43,49 @@ use crate::style_ext::{
 };
 use crate::table::{TableLevelBox, WeakTableLevelBox};
 use crate::taffy::{TaffyItemBox, TaffyItemBoxInner};
+
+pub(crate) fn svg_paint_snapshot(
+    root: ServoLayoutNode<'_>,
+    style: &ComputedValues,
+) -> SvgPaintSnapshot {
+    let mut strokes = Vec::new();
+    if let Some(overrides) = SvgStrokeOverrides::from_style(root.opaque(), style, None) {
+        strokes.push(overrides);
+    }
+
+    // Walk DOM children in the same order used when serializing the clone. Leave
+    // inherited stroke properties to the rasterizer so <use> can supply its own.
+    let mut pending: Vec<(_, Option<ServoArc<ComputedValues>>)> = Vec::new();
+    pending.extend(root.dom_children().map(|child| (child, None)));
+    pending.reverse();
+    while let Some((node, parent_style)) = pending.pop() {
+        let Some(data) = node.as_element().and_then(LayoutElement::style_data) else {
+            continue;
+        };
+        let data = data.element_data.borrow();
+        let Some(node_style) = data.styles.get_primary() else {
+            continue;
+        };
+        let parent_style = parent_style.as_deref().unwrap_or(style);
+        if let Some(overrides) =
+            SvgStrokeOverrides::from_style(node.opaque(), node_style, Some(parent_style))
+        {
+            strokes.push(overrides);
+        }
+
+        let previous_level_size = pending.len();
+        pending.extend(
+            node.dom_children()
+                .map(|child| (child, Some(node_style.clone()))),
+        );
+        pending[previous_level_size..].reverse();
+    }
+
+    SvgPaintSnapshot {
+        root: SvgRootPaint::from_style(style),
+        strokes,
+    }
+}
 
 #[derive(MallocSizeOf)]
 pub struct PseudoLayoutData {

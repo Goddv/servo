@@ -86,8 +86,8 @@ use style::stylist::Stylist;
 use style::thread_state::{self, ThreadState};
 use style::values::computed::Overflow;
 use style::values::computed::color::Color;
-use style::values::computed::svg::SVGPaintKind;
-use style_traits::CSSPixel;
+use style::values::computed::svg::{SVGLength, SVGPaintKind, SVGWidth};
+use style_traits::{CSSPixel, ToCss};
 use uuid::Uuid;
 use webrender_api::units::{DeviceIntSize, LayoutPoint, LayoutVector2D};
 use webrender_api::{ExternalScrollId, ImageKey};
@@ -180,8 +180,8 @@ pub struct HTMLCanvasData {
 pub struct SVGElementData<'dom> {
     /// The SVG's XML source represented as a base64 encoded `data:` url.
     pub source: Option<Result<ServoUrl, ()>>,
-    /// The root paint properties used when serializing the SVG.
-    pub serialized_paint: Option<SvgRootPaint>,
+    /// The paint properties used when serializing the SVG.
+    pub serialized_paint: Option<Arc<SvgPaintSnapshot>>,
     pub view_box_ratio: Option<f32>,
     pub width: Option<&'dom AttrValue>,
     pub height: Option<&'dom AttrValue>,
@@ -193,6 +193,63 @@ pub struct SvgRootPaint {
     pub color: AbsoluteColor,
     pub fill: SvgPaint,
     pub stroke: SvgPaint,
+}
+
+#[derive(PartialEq)]
+pub struct SvgPaintSnapshot {
+    pub root: SvgRootPaint,
+    pub strokes: Vec<SvgStrokeOverrides>,
+}
+
+#[derive(PartialEq)]
+pub struct SvgStrokeOverrides {
+    pub node: OpaqueNode,
+    pub stroke: Option<SvgPaint>,
+    pub width: Option<String>,
+    pub dash_array: Option<String>,
+    pub dash_offset: Option<String>,
+}
+
+impl SvgStrokeOverrides {
+    pub fn from_style(
+        node: OpaqueNode,
+        style: &ComputedValues,
+        parent: Option<&ComputedValues>,
+    ) -> Option<Self> {
+        let svg = style.get_inherited_svg();
+        let inherited = parent.map(|style| style.get_inherited_svg());
+        let stroke = inherited
+            .filter(|parent| parent.stroke != svg.stroke)
+            .map(|_| SvgPaint::from_style(&svg.stroke.kind, style.get_color()))
+            .filter(|paint| *paint != SvgPaint::UseSource);
+        let width = inherited
+            .map_or(svg.stroke_width != SVGWidth::one(), |parent| {
+                parent.stroke_width != svg.stroke_width
+            })
+            .then(|| svg.stroke_width.to_css_string());
+        let dash_array = inherited
+            .map_or(svg.stroke_dasharray != Default::default(), |parent| {
+                parent.stroke_dasharray != svg.stroke_dasharray
+            })
+            .then(|| svg.stroke_dasharray.to_css_string());
+        let dash_offset = inherited
+            .map_or(svg.stroke_dashoffset != SVGLength::zero(), |parent| {
+                parent.stroke_dashoffset != svg.stroke_dashoffset
+            })
+            .then(|| svg.stroke_dashoffset.to_css_string());
+
+        if stroke.is_none() && width.is_none() && dash_array.is_none() && dash_offset.is_none() {
+            return None;
+        }
+
+        Some(Self {
+            node,
+            stroke,
+            width,
+            dash_array,
+            dash_offset,
+        })
+    }
 }
 
 impl SvgRootPaint {
@@ -231,7 +288,7 @@ impl SvgPaint {
 
 pub struct PendingSvgSerialization {
     pub node: UntrustedNodeAddress,
-    pub paint: SvgRootPaint,
+    pub paint: Arc<SvgPaintSnapshot>,
 }
 
 /// The address of a node known to be valid. These are sent from script to layout.

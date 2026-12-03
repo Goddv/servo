@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use atomic_refcell::AtomicRefCell;
 use base64::Engine as _;
@@ -12,7 +13,7 @@ use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
-use layout_api::{SVGElementData, SvgPaint, SvgRootPaint};
+use layout_api::{SVGElementData, SvgPaint, SvgPaintSnapshot, SvgRootPaint};
 use servo_url::ServoUrl;
 use style::attr::{AttrValue, parse_double};
 use style::color::{AbsoluteColor, ColorSpace};
@@ -26,6 +27,7 @@ use xml5ever::serialize::TraversalScope;
 
 use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::SVGElementBinding::SVGElementMethods;
 use crate::dom::bindings::inheritance::Castable;
@@ -68,8 +70,8 @@ pub(crate) struct SVGSVGElement {
     #[no_trace]
     cached_serialized_data_url: AtomicRefCell<Option<Result<ServoUrl, ()>>>,
     #[no_trace]
-    #[ignore_malloc_size_of = "SVG paint properties are stored inline"]
-    serialized_paint: Cell<Option<SvgRootPaint>>,
+    #[ignore_malloc_size_of = "SVG paint snapshot is shared with layout"]
+    serialized_paint: AtomicRefCell<Option<Arc<SvgPaintSnapshot>>>,
 }
 
 impl SVGSVGElement {
@@ -103,11 +105,15 @@ impl SVGSVGElement {
         )
     }
 
-    pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut JSContext, paint: SvgRootPaint) {
-        if self.serialized_paint.get().is_some() {
+    pub(crate) fn serialize_and_cache_subtree(
+        &self,
+        cx: &mut JSContext,
+        paint: Arc<SvgPaintSnapshot>,
+    ) {
+        if self.serialized_paint.borrow().is_some() {
             self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
         }
-        self.serialized_paint.set(Some(paint));
+        *self.serialized_paint.borrow_mut() = Some(paint.clone());
 
         let document_fragment = self.owner_document().CreateDocumentFragment(cx);
         let cloned_node = Node::clone(
@@ -127,15 +133,15 @@ impl SVGSVGElement {
             return;
         }
 
-        self.process_use_elements(cx, &cloned_node);
-
         let svg = cloned_node
             .downcast::<SVGElement>()
             .expect("cloned SVG root");
-        if Self::copy_root_paint(cx, svg, paint).is_err() {
+        if Self::copy_root_paint(cx, svg, paint.root).is_err() {
             *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
             return;
         }
+        self.copy_stroke_overrides(cx, &cloned_node, &paint);
+        self.process_use_elements(cx, &cloned_node);
 
         let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
             *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
@@ -152,6 +158,51 @@ impl SVGSVGElement {
             Ok(url) => *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url)),
             Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
         };
+    }
+
+    fn copy_stroke_overrides(&self, cx: &mut JSContext, clone: &Node, paint: &SvgPaintSnapshot) {
+        let mut overrides = paint.strokes.iter().peekable();
+        if overrides.peek().is_none() {
+            return;
+        }
+
+        let original = self.upcast::<Node>().traverse_preorder(ShadowIncluding::No);
+        let clones = clone.traverse_preorder(ShadowIncluding::No);
+        for (original, clone) in original.zip(clones) {
+            let Some(next) = overrides.peek() else {
+                break;
+            };
+            if original.to_opaque() != next.node {
+                continue;
+            }
+            let Some(svg) = clone.downcast::<SVGElement>() else {
+                overrides.next();
+                continue;
+            };
+            let stroke = match next.stroke {
+                Some(SvgPaint::None) => Some("none".to_owned()),
+                Some(SvgPaint::CurrentColor) => Some("currentColor".to_owned()),
+                Some(SvgPaint::Color(color)) => Some(svg_color_to_css(color)),
+                _ => None,
+            };
+            let mut style = String::new();
+            for (name, value) in [
+                ("stroke", stroke.as_deref()),
+                ("stroke-width", next.width.as_deref()),
+                ("stroke-dasharray", next.dash_array.as_deref()),
+                ("stroke-dashoffset", next.dash_offset.as_deref()),
+            ] {
+                if let Some(value) = value {
+                    style.push_str(&format!("{name}:{value} !important;"));
+                }
+            }
+            let element = svg.upcast::<Element>();
+            if let Some(source_style) = element.GetAttribute("style".into()) {
+                style.push_str(&source_style.str());
+            }
+            element.set_attribute(cx, &local_name!("style"), AttrValue::String(style));
+            overrides.next();
+        }
     }
 
     fn copy_root_paint(
@@ -264,7 +315,7 @@ impl SVGSVGElement {
     pub(super) fn invalidate_after_descendant_mutation(&self, no_gc: &NoGC) {
         // The first change clears the cached image and dirties the SVG root.
         // Further changes before serialization will be captured by that redraw.
-        if self.serialized_paint.get().is_some() {
+        if self.serialized_paint.borrow().is_some() {
             self.invalidate_cached_serialized_subtree_and_rasterization_result(no_gc);
         }
     }
@@ -284,7 +335,7 @@ impl SVGSVGElement {
         }
 
         *self.cached_serialized_data_url.borrow_mut() = None;
-        self.serialized_paint.set(None);
+        *self.serialized_paint.borrow_mut() = None;
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
     }
 
@@ -336,7 +387,7 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
                 .cached_serialized_data_url
                 .borrow()
                 .clone(),
-            serialized_paint: self.unsafe_get().serialized_paint.get(),
+            serialized_paint: self.unsafe_get().serialized_paint.borrow().clone(),
             width,
             height,
             view_box_ratio,

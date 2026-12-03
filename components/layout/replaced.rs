@@ -36,7 +36,7 @@ use webrender_api::ImageKey;
 use crate::SharedStyle;
 use crate::containing_block::{ConstraintSpace, ContainingBlock};
 use crate::context::{LayoutContext, LayoutImageCacheResult};
-use crate::dom::NodeExt;
+use crate::dom::{NodeExt, svg_paint_snapshot};
 use crate::fragment_tree::{
     BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, FragmentAndLogicalRect,
     FragmentChildren, IFrameFragment, ImageFragment,
@@ -285,17 +285,17 @@ impl ReplacedContents {
             ratio,
         };
 
-        let paint = layout_api::SvgRootPaint::from_style(&node.style(&context.style_context));
+        let paint = svg_paint_snapshot(node, &node.style(&context.style_context));
         let svg_source = match svg_data
             .source
-            .filter(|_| svg_data.serialized_paint == Some(paint))
+            .filter(|_| svg_data.serialized_paint.as_deref() == Some(&paint))
         {
             None => {
                 // The SVGSVGElement is not yet serialized, so we add it to a list
                 // and hand it over to script to peform the serialization.
                 context
                     .image_resolver
-                    .queue_svg_element_for_serialization(node, paint);
+                    .queue_svg_element_for_serialization(node, Arc::new(paint));
                 None
             },
             // If `svg_source_result` is `Err()`, it means that the previous attempt
