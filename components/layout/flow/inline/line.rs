@@ -8,15 +8,18 @@ use std::sync::Arc;
 
 use app_units::Au;
 use bitflags::bitflags;
-use fonts::{ShapedTextSlice, TrailingWhiteSpace};
+use fonts::{ShapedTextSlice, ShapedTextSlicer, TrailingWhiteSpace};
+use icu_locale_core::LanguageIdentifier;
 use itertools::Either;
 use servo_base::text::Utf32CodeUnits;
 use style::Zero;
+use style::computed_values::overflow_x::T as Overflow;
 use style::computed_values::position::T as Position;
 use style::values::computed::BaselineShift;
 use style::values::generics::box_::BaselineShiftKeyword;
 use style::values::specified::align::AlignFlags;
 use style::values::specified::box_::DisplayOutside;
+use style::values::specified::text::TextOverflowSide;
 use unicode_bidi::{BidiInfo, Level};
 
 use super::inline_box::{InlineBoxContainerState, InlineBoxIdentifier, InlineBoxTreePathToken};
@@ -26,9 +29,11 @@ use crate::containing_block::ContainingBlock;
 use crate::flow::inline::text_run::{FontAndScriptInfo, SharedTextRunData};
 use crate::fragment_tree::{
     BaseFragment, BaseFragmentInfo, BoxFragment, Fragment, FragmentAndLogicalRect,
-    FragmentChildren, FragmentFlags, PhysicalBoxSides, TextFragment, WithLogicalRect,
+    FragmentChildren, FragmentFlags, LineEllipsis, PhysicalBoxSides, TextFragment, WithLogicalRect,
 };
-use crate::geom::{LogicalRect, LogicalSides, LogicalVec2, PhysicalSize};
+use crate::geom::{
+    LogicalRect, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSize,
+};
 use crate::positioned::{
     AbsolutelyPositionedBox, PositioningContext, PositioningContextLength, StaticPositionRect,
     relative_adjustement,
@@ -45,6 +50,125 @@ pub(super) struct LineMetrics {
 
     /// The block offset of this line's baseline from [`Self::block_offset`].
     pub baseline_block_offset: Au,
+}
+
+struct EllipsisLayout {
+    marker: LineEllipsis,
+    inline_size: Au,
+    latest_visible_end: Option<Au>,
+}
+
+impl EllipsisLayout {
+    fn new(layout: &InlineFormattingContextLayout, inline_end: Au, baseline: Au) -> Option<Self> {
+        let containing_block = layout.containing_block();
+        let style = containing_block.style;
+        let inline_size = containing_block.inline_size();
+        let text_overflow = &style.get_text().text_overflow;
+        if inline_end <= inline_size ||
+            !style.writing_mode.is_horizontal() ||
+            !matches!(
+                style.get_box().overflow_x,
+                Overflow::Hidden | Overflow::Clip
+            ) ||
+            !text_overflow.sides_are_logical ||
+            text_overflow.second != TextOverflowSide::Ellipsis
+        {
+            return None;
+        }
+
+        let font_context = &layout.layout_context.font_context;
+        let font_group = font_context.font_group(style.clone_font());
+        let language =
+            LanguageIdentifier::try_from_locale_bytes(style.get_font()._x_lang.0.as_bytes())
+                .unwrap_or(LanguageIdentifier::UNKNOWN)
+                .language;
+        let (font, marker_text) =
+            match font_group.find_by_codepoint(font_context, '…', None, language) {
+                Some(font) => (font, "…"),
+                None => (font_group.first(font_context)?, "..."),
+            };
+        let font_info = FontAndScriptInfo::simple_for_font(font.clone());
+        let text = font.shape_text(marker_text, &(&font_info).into());
+        let character_count = text.character_count();
+        let glyphs = ShapedTextSlicer::new(text).slice_until_character_offset(
+            character_count,
+            TrailingWhiteSpace {
+                hangable: Utf32CodeUnits(0),
+                removable: Utf32CodeUnits(0),
+            },
+            false,
+        )?;
+
+        Some(Self {
+            marker: LineEllipsis {
+                glyphs,
+                font_key: font.key(layout.layout_context.painter_id, font_context),
+                baseline: PhysicalPoint::new(Au::zero(), baseline),
+                retained_edge: Au::zero(),
+                left_to_right: style.writing_mode.is_bidi_ltr(),
+            },
+            inline_size,
+            latest_visible_end: None,
+        })
+    }
+
+    fn retain_through(&mut self, end: Au) {
+        if end >= Au::zero() && end + self.marker.glyphs.total_advance() <= self.inline_size {
+            self.latest_visible_end =
+                Some(self.latest_visible_end.map_or(end, |last| last.max(end)));
+        }
+    }
+
+    fn consider_text(
+        &mut self,
+        start: Au,
+        advance: Au,
+        slices: &[Arc<ShapedTextSlice>],
+        justification: Au,
+    ) {
+        let mut offset = Au::zero();
+        let mut cluster_start = Au::zero();
+        let mut consider_cluster = |start_offset, end_offset| {
+            if start_offset != end_offset {
+                let end = if self.marker.left_to_right {
+                    start + end_offset
+                } else {
+                    start + advance - start_offset
+                };
+                self.retain_through(end);
+            }
+        };
+        // The glyphs are in physical order. Zero-character glyphs share a
+        // cluster with a neighboring glyph and must be retained together.
+        for glyph in slices.iter().flat_map(|slice| slice.glyphs()) {
+            if glyph.character_count().0 > 0 {
+                consider_cluster(cluster_start, offset);
+                cluster_start = offset;
+            }
+            offset += glyph.advance();
+            if glyph.char_is_word_separator() {
+                offset += justification;
+            }
+        }
+        consider_cluster(cluster_start, offset);
+    }
+
+    fn finish(mut self) -> Option<LineEllipsis> {
+        // If even the first item cannot fit alongside the marker, normal
+        // overflow clipping leaves that item visible as far as it fits.
+        let end = self.latest_visible_end?;
+        self.marker.retained_edge = if self.marker.left_to_right {
+            end
+        } else {
+            self.inline_size - end
+        };
+        self.marker.baseline.x = if self.marker.left_to_right {
+            self.marker.retained_edge
+        } else {
+            self.marker.retained_edge - self.marker.glyphs.total_advance()
+        };
+        Some(self.marker)
+    }
 }
 
 bitflags! {
@@ -166,9 +290,12 @@ pub(super) struct LineItemLayout<'layout_data, 'layout> {
 
     /// The cumulative relative offset of all the current inline boxes due to relative positioning.
     cumulative_relative_offset: LogicalVec2<Au>,
+
+    ellipsis: Option<EllipsisLayout>,
 }
 
 impl LineItemLayout<'_, '_> {
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn layout_line_items(
         layout: &mut InlineFormattingContextLayout,
         line_items: Vec<LineItem>,
@@ -177,9 +304,15 @@ impl LineItemLayout<'_, '_> {
         justification_adjustment: Au,
         is_phantom_line: bool,
         for_block_level: bool,
-    ) -> Vec<FragmentAndLogicalRect> {
+        inline_end: Au,
+    ) -> (Vec<FragmentAndLogicalRect>, Option<LineEllipsis>) {
         let baseline_offset = effective_block_advance.find_baseline_offset();
-        LineItemLayout {
+        let ellipsis = if is_phantom_line || for_block_level {
+            None
+        } else {
+            EllipsisLayout::new(layout, inline_end, baseline_offset)
+        };
+        let mut line = LineItemLayout {
             layout,
             state_stack: Vec::new(),
             current_state: LineItemLayoutInlineContainerState::root(
@@ -195,8 +328,10 @@ impl LineItemLayout<'_, '_> {
             is_phantom_line,
             for_block_level,
             cumulative_relative_offset: LogicalVec2::zero(),
-        }
-        .layout(line_items)
+            ellipsis,
+        };
+        let fragments = line.layout(line_items);
+        (fragments, line.ellipsis.and_then(EllipsisLayout::finish))
     }
 
     /// Start and end inline boxes in tree order, so that it reflects the given inline box.
@@ -597,6 +732,17 @@ impl LineItemLayout<'_, '_> {
             &self.layout.layout_context.font_context,
         );
 
+        if let Some(ellipsis) = &mut self.ellipsis {
+            let start = start_corner.inline +
+                self.current_state.parent_offset.inline +
+                self.cumulative_relative_offset.inline;
+            ellipsis.consider_text(
+                start,
+                inline_advance,
+                &text_item.text,
+                self.justification_adjustment,
+            );
+        }
         self.current_state.inline_advance += inline_advance;
         self.current_state
             .fragments_and_logical_rect
@@ -662,6 +808,13 @@ impl LineItemLayout<'_, '_> {
         self.current_positioning_context_mut()
             .append(positioning_context);
 
+        if let Some(ellipsis) = &mut self.ellipsis {
+            let end = self.current_state.inline_advance +
+                self.current_state.parent_offset.inline +
+                self.cumulative_relative_offset.inline +
+                atomic.size.inline;
+            ellipsis.retain_through(end);
+        }
         self.current_state.inline_advance += atomic.size.inline;
 
         self.current_state

@@ -1354,7 +1354,10 @@ impl InlineFormattingContextLayout<'_> {
 
         let baseline_offset = effective_block_advance.find_baseline_offset();
         let start_positioning_context_length = self.positioning_context.len();
-        let fragments = LineItemLayout::layout_line_items(
+        let inline_end = inline_start_position + line_to_layout.inline_position -
+            line_to_layout.start_position.inline -
+            hanging_white_space;
+        let (fragments, ellipsis) = LineItemLayout::layout_line_items(
             self,
             line_to_layout.line_items,
             start_position,
@@ -1362,6 +1365,7 @@ impl InlineFormattingContextLayout<'_> {
             justification_adjustment,
             is_phantom_line,
             line_to_layout.for_block_level,
+            inline_end,
         );
 
         if !is_phantom_line {
@@ -1406,14 +1410,17 @@ impl InlineFormattingContextLayout<'_> {
                 start_positioning_context_length,
             );
 
-        let fragment = Fragment::Positioning(PositioningFragment::new_anonymous(
+        let fragment = PositioningFragment::new_anonymous(
             self.root_nesting_level.style.clone(),
             line_size.to_physical_size(containing_block_writing_mode),
             FragmentChildren(fragments),
             true, /* is_line_box */
+        )
+        .with_line_ellipsis(ellipsis);
+        self.fragments.push(WithLogicalRect::new(
+            Fragment::Positioning(fragment),
+            logical_line_rect,
         ));
-        self.fragments
-            .push(WithLogicalRect::new(fragment, logical_line_rect));
     }
 
     fn available_line_space(&self) -> Au {

@@ -68,6 +68,7 @@ pub fn set(preferences: Preferences) {
         "layout.css.font-variations.enabled",
         preferences.layout_css_font_variations_enabled
     );
+    stylo_static_prefs::set_pref!("layout.css.text-overflow.enabled", true);
     stylo_static_prefs::set_pref!(
         "layout.css.webkit-text-fill-color.enabled",
         preferences.layout_css_webkit_text_fill_color_enabled

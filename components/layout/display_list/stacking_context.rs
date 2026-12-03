@@ -1545,7 +1545,24 @@ impl PositioningFragment {
             .base
             .rect()
             .translate(containing_block.rect.origin.to_vector());
-        let new_containing_block = containing_block.new_replacing_rect(&rect);
+        let mut new_containing_block = containing_block.new_replacing_rect(&rect);
+        if let Some(ellipsis) = &self.line_ellipsis {
+            let mut clip_rect = LayoutRect::max_rect();
+            let edge = (rect.origin.x + ellipsis.retained_edge).to_f32_px();
+            if ellipsis.left_to_right {
+                clip_rect.max.x = edge;
+            } else {
+                clip_rect.min.x = edge;
+            }
+            let clip_id = stacking_context_tree.clip_store.add(
+                BorderRadius::zero(),
+                clip_rect,
+                containing_block.scroll_node_id,
+                containing_block.clip_id,
+            );
+            self.set_line_ellipsis_clip(clip_id);
+            new_containing_block.clip_id = clip_id;
+        }
         let new_containing_block_info =
             containing_block_info.new_for_non_absolute_descendants(&new_containing_block);
 

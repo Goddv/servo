@@ -373,11 +373,20 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                 );
             },
             Fragment::Positioning(positioning_fragment) if positioning_fragment.is_line_box() => {
-                let state = state.push_positioning_fragment(positioning_fragment);
+                let mut state = state.push_positioning_fragment(positioning_fragment);
                 let line_box_rect =
                     PhysicalRect::new(state.origin, positioning_fragment.base.rect().size);
+                let parent_clip = state.clip_id;
+                if positioning_fragment.line_ellipsis.is_some() {
+                    state.clip_id = positioning_fragment.line_ellipsis_clip();
+                }
                 for child in &positioning_fragment.children {
                     self.traverse_fragment_in_a_line_box(&state, child, line_box_rect);
+                }
+                if positioning_fragment.line_ellipsis.is_some() {
+                    state.clip_id = parent_clip;
+                    self.handler
+                        .visit_line_ellipsis(&state, positioning_fragment);
                 }
             },
             Fragment::Positioning(positioning_fragment) => {
@@ -559,6 +568,7 @@ pub(crate) trait PaintTraversalHandler {
     );
     fn visit_positioning(&mut self, _state: &TraversalState, _fragment: &Arc<PositioningFragment>) {
     }
+    fn visit_line_ellipsis(&mut self, _state: &TraversalState, _fragment: &PositioningFragment) {}
 
     fn visit_box_for_root_background(&mut self, _state: &TraversalState) {}
     fn visit_box_for_outline(&mut self, _state: &TraversalState, _fragment: &Arc<BoxFragment>) {}

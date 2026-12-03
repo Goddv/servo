@@ -1048,6 +1048,40 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         fragment.base.visit_fragment(self);
     }
 
+    fn visit_line_ellipsis(&mut self, state: &TraversalState, fragment: &PositioningFragment) {
+        let Some(ellipsis) = &fragment.line_ellipsis else {
+            return;
+        };
+        let style = fragment.style.borrow();
+        if style.get_inherited_box().visibility != Visibility::Visible {
+            return;
+        }
+        let baseline = state.origin + ellipsis.baseline.to_vector();
+        let (largest_advance, _) = collect_glyphs(
+            &mut self.glyph_buffer,
+            std::slice::from_ref(&ellipsis.glyphs),
+            baseline,
+            Au::zero(),
+        );
+        let line_height = fragment.base.rect().size.height;
+        let bounds = PhysicalRect::new(
+            PhysicalPoint::new(baseline.x, state.origin.y),
+            PhysicalSize::new(ellipsis.glyphs.total_advance(), line_height),
+        )
+        .inflate(largest_advance, line_height)
+        .to_webrender();
+        let common = self.common_properties(state, bounds, &style);
+        let color = style.resolve_color(style.get__webkit_text_fill_color());
+        self.webrender_display_list_builder.push_text(
+            &common,
+            bounds,
+            &self.glyph_buffer,
+            ellipsis.font_key,
+            rgba(color),
+            None,
+        );
+    }
+
     /// This is an implementation of step 3 from:
     /// <https://drafts.csswg.org/css-position-4/#paint-a-stacking-context>:
     ///

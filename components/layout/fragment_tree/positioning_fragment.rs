@@ -3,21 +3,36 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use app_units::Au;
+use fonts::ShapedTextSlice;
 use malloc_size_of_derive::MallocSizeOf;
 use servo_arc::Arc as ServoArc;
 use servo_base::id::AtomicOptionScrollTreeNodeId;
 use servo_base::print_tree::PrintTree;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
+use webrender_api::FontInstanceKey;
 
 use super::{BaseFragment, BaseFragmentInfo, Fragment};
 use crate::SharedStyle;
+use crate::display_list::ClipId;
 use crate::fragment_tree::debug::PrintableRect;
 use crate::fragment_tree::{CumulativeContentRectCalculation, FragmentChildren};
-use crate::geom::{LogicalVec2, PhysicalRect, PhysicalSize, SyncPhysicalRectAu};
+use crate::geom::{LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSize, SyncPhysicalRectAu};
+
+/// A marker painted at the edge of the visible part of an overflowing line.
+/// The original inline fragments are kept intact for layout and DOM queries.
+#[derive(MallocSizeOf)]
+pub(crate) struct LineEllipsis {
+    #[conditional_malloc_size_of]
+    pub glyphs: Arc<ShapedTextSlice>,
+    pub font_key: FontInstanceKey,
+    pub baseline: PhysicalPoint<Au>,
+    pub retained_edge: Au,
+    pub left_to_right: bool,
+}
 
 /// Can contain child fragments with relative coordinates, but does not contribute to painting
 /// itself. [`PositioningFragment`]s may be completely anonymous, or just non-painting Fragments
@@ -42,6 +57,9 @@ pub(crate) struct PositioningFragment {
 
     /// Whether or not this [`PositioningFragment`] is a line box.
     is_line_box: bool,
+
+    pub line_ellipsis: Option<Box<LineEllipsis>>,
+    line_ellipsis_clip: AtomicUsize,
 
     /// The containing spatial tree node of this [`PositioningFragment`]. This is assigned
     /// during `StackingContextTree` construction, so isn't available before that time.
@@ -116,8 +134,28 @@ impl PositioningFragment {
             scrollable_overflow_is_up_to_date: AtomicBool::new(false),
             cumulative_parent_content_rect: Default::default(),
             is_line_box,
+            line_ellipsis: None,
+            line_ellipsis_clip: AtomicUsize::new(ClipId::INVALID.0),
             spatial_tree_node: Default::default(),
         })
+    }
+
+    pub(crate) fn with_line_ellipsis(
+        mut self: Arc<Self>,
+        ellipsis: Option<LineEllipsis>,
+    ) -> Arc<Self> {
+        if let Some(ellipsis) = ellipsis {
+            Arc::get_mut(&mut self).unwrap().line_ellipsis = Some(Box::new(ellipsis));
+        }
+        self
+    }
+
+    pub(crate) fn set_line_ellipsis_clip(&self, clip_id: ClipId) {
+        self.line_ellipsis_clip.store(clip_id.0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn line_ellipsis_clip(&self) -> ClipId {
+        ClipId(self.line_ellipsis_clip.load(Ordering::Relaxed))
     }
 
     #[inline]
