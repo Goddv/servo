@@ -45,6 +45,7 @@ use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::DomObject;
 use selectors::attr::CaseSensitivity;
 use selectors::matching::ElementSelectorFlags;
+use selectors::parser::SelectorList;
 use selectors::sink::Push;
 use servo_arc::{Arc as ServoArc, ArcBorrow as ServoArcBorrow};
 use style::applicable_declarations::ApplicableDeclarationBlock;
@@ -59,7 +60,7 @@ use style::properties::{
     parse_style_attribute,
 };
 use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
-use style::selector_parser::{RestyleDamage, SelectorParser, Snapshot};
+use style::selector_parser::{RestyleDamage, SelectorImpl, SelectorParser, Snapshot};
 use style::shared_lock::Locked;
 use style::str::string_as_ascii_lowercase;
 use style::stylesheets::layer_rule::LayerOrder;
@@ -924,9 +925,13 @@ impl Element {
 
     /// Get the [`ScrollingBox`] that contains this element, if one does. `position:
     /// fixed` elements do not have a containing [`ScrollingBox`].
-    pub(crate) fn scrolling_box(&self, flags: ScrollContainerQueryFlags) -> Option<ScrollingBox> {
+    pub(crate) fn scrolling_box(
+        &self,
+        cx: &mut JSContext,
+        flags: ScrollContainerQueryFlags,
+    ) -> Option<ScrollingBox> {
         self.owner_window()
-            .scrolling_box_query(Some(self.upcast()), flags)
+            .scrolling_box_query(cx, Some(self.upcast()), flags)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#scroll-a-target-into-view>
@@ -952,9 +957,9 @@ impl Element {
 
         // Step 1: For each ancestor element or viewport that establishes a scrolling box `scrolling
         // box`, in order of innermost to outermost scrolling box, run these substeps:
-        let mut parent_scrolling_box = self.scrolling_box(ScrollContainerQueryFlags::empty());
+        let mut parent_scrolling_box = self.scrolling_box(cx, ScrollContainerQueryFlags::empty());
         while let Some(scrolling_box) = parent_scrolling_box {
-            parent_scrolling_box = scrolling_box.parent();
+            parent_scrolling_box = scrolling_box.parent(cx);
 
             // Step 1.1: If the Document associated with `target` is not same origin with the
             // Document associated with the element or viewport associated with `scrolling box`,
@@ -1422,36 +1427,6 @@ impl<'dom> LayoutDom<'dom, Element> {
             ));
         }
 
-        // Textual input, specifically text entry and domain specific input has
-        // a default preferred size.
-        //
-        // <https://html.spec.whatwg.org/multipage/#the-input-element-as-a-text-entry-widget>
-        // <https://html.spec.whatwg.org/multipage/#the-input-element-as-domain-specific-widgets>
-        let size = self
-            .downcast::<HTMLInputElement>()
-            .and_then(|input_element| {
-                // FIXME(pcwalton): More use of atoms, please!
-                match self.get_attr_val_for_layout(&ns!(), &local_name!("type")) {
-                    Some("hidden") | Some("range") | Some("color") | Some("checkbox") |
-                    Some("radio") | Some("file") | Some("submit") | Some("image") |
-                    Some("reset") | Some("button") => None,
-                    // Others
-                    _ => match input_element.size_for_layout() {
-                        0 => None,
-                        s => Some(s as i32),
-                    },
-                }
-            });
-
-        if let Some(size) = size {
-            let value = specified::NoCalcLength::from_servo_character_width(size);
-            push(PropertyDeclaration::Width(
-                specified::Size::LengthPercentage(NonNegative(
-                    specified::LengthPercentage::Length(value),
-                )),
-            ));
-        }
-
         let width = if let Some(this) = self.downcast::<HTMLEmbedElement>() {
             this.width()
         } else if let Some(this) = self.downcast::<HTMLIFrameElement>() {
@@ -1580,26 +1555,6 @@ impl<'dom> LayoutDom<'dom, Element> {
             push(PropertyDeclaration::AspectRatio(Box::new(aspect_ratio)));
         }
 
-        let cols = self
-            .downcast::<HTMLTextAreaElement>()
-            .map(LayoutDom::get_cols);
-        if let Some(cols) = cols {
-            let cols = cols as i32;
-            if cols > 0 {
-                // TODO(mttr) ServoCharacterWidth uses the size math for <input type="text">, but
-                // the math for <textarea> is a little different since we need to take
-                // scrollbar size into consideration (but we don't have a scrollbar yet!)
-                //
-                // https://html.spec.whatwg.org/multipage/#textarea-effective-width
-                let value = specified::NoCalcLength::from_servo_character_width(cols);
-                push(PropertyDeclaration::Width(
-                    specified::Size::LengthPercentage(NonNegative(
-                        specified::LengthPercentage::Length(value),
-                    )),
-                ));
-            }
-        }
-
         if let Some(table) = self.downcast::<HTMLTableElement>() {
             if let Some(cellspacing) = table.get_cellspacing() {
                 let width_value = specified::Length::from_px(cellspacing as f32);
@@ -1703,11 +1658,6 @@ impl<'dom> LayoutDom<'dom, Element> {
         // Don't panic since `display` can cause this to be called on arbitrary elements.
         self.downcast::<HTMLTableCellElement>()
             .and_then(|element| element.get_rowspan())
-    }
-
-    pub(crate) fn get_rows(self) -> Option<u32> {
-        self.downcast::<HTMLTextAreaElement>()
-            .map(|element| element.get_rows())
     }
 
     #[inline]
@@ -4372,16 +4322,11 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     fn Matches(&self, selectors: DOMString) -> Fallible<bool> {
         let document = self.owner_document();
         let url = document.url();
-        let selectors = match SelectorParser::parse_author_origin_no_namespace(
-            &selectors.str(),
-            &UrlExtraData(url.get_arc()),
-        ) {
-            Err(_) => {
-                return Err(Error::Syntax(
-                    format!("'{selectors}' is not a valid selector").into(),
-                ));
-            },
-            Ok(selectors) => selectors,
+        let Some(selectors) = parse_a_selector(&selectors.str(), &UrlExtraData(url.get_arc()))
+        else {
+            return Err(Error::Syntax(
+                format!("'{selectors}' is not a valid selector").into(),
+            ));
         };
 
         // SAFETY: traced_self is unrooted, but we have a reference to "self" so it won't be freed.
@@ -4408,12 +4353,9 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     fn Closest(&self, selectors: DOMString) -> Fallible<Option<DomRoot<Element>>> {
         let document = self.owner_document();
         let url = document.url();
-        let selectors = match SelectorParser::parse_author_origin_no_namespace(
-            &selectors.str(),
-            &UrlExtraData(url.get_arc()),
-        ) {
-            Err(_) => return Err(Error::Syntax(Some("Invalid selector".into()))),
-            Ok(selectors) => selectors,
+        let Some(selectors) = parse_a_selector(&selectors.str(), &UrlExtraData(url.get_arc()))
+        else {
+            return Err(Error::Syntax(Some("Invalid selector".into())));
         };
 
         // SAFETY: traced_self is unrooted, but we have a reference to "self" so it won't be freed.
@@ -5872,11 +5814,15 @@ impl Element {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-selector-active>
-    pub(crate) fn set_active_state(&self, no_gc: &NoGC, value: bool) {
-        self.set_state(no_gc, ElementState::ACTIVE, value);
-
-        if let Some(parent) = self.upcast::<Node>().GetParentElement() {
-            parent.set_active_state(no_gc, value);
+    ///
+    /// This sets the active state on this [`Element`] and all inclusive flat tree ancestors.
+    pub(crate) fn set_active_state_on_inclusive_ancestors(&self, no_gc: &NoGC, value: bool) {
+        for inclusive_ancestor in self
+            .upcast::<Node>()
+            .inclusive_ancestors_in_flat_tree_unrooted(no_gc)
+            .filter_map(UnrootedDom::downcast::<Element>)
+        {
+            inclusive_ancestor.set_state(no_gc, ElementState::ACTIVE, value);
         }
     }
 
@@ -5900,8 +5846,17 @@ impl Element {
         self.set_state(no_gc, ElementState::FOCUS_WITHIN, value);
     }
 
-    pub(crate) fn set_hover_state(&self, no_gc: &NoGC, value: bool) {
-        self.set_state(no_gc, ElementState::HOVER, value);
+    /// <https://html.spec.whatwg.org/multipage/#concept-selector-hover>
+    ///
+    /// This sets the hover state on this [`Element`] and all inclusive flat tree ancestors.
+    pub(crate) fn set_hover_state_on_inclusive_ancestors(&self, no_gc: &NoGC, value: bool) {
+        for inclusive_ancestor in self
+            .upcast::<Node>()
+            .inclusive_ancestors_in_flat_tree_unrooted(no_gc)
+            .filter_map(UnrootedDom::downcast::<Element>)
+        {
+            inclusive_ancestor.set_state(no_gc, ElementState::HOVER, value);
+        }
     }
 
     pub(crate) fn read_write_state(&self) -> bool {
@@ -5938,32 +5893,32 @@ impl Element {
 
         // Step 2. Let nodes be removedNode’s shadow-including inclusive descendants that have
         // their fullscreen flag set, in shadow-including tree order.
-        let nodes: Vec<DomRoot<Element>> = self
+        rooted_vec!(let nodes <- self
             .upcast::<Node>()
-            .traverse_preorder(ShadowIncluding::Yes)
-            .filter_map(DomRoot::downcast::<Element>)
+            .traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::Yes)
+            .filter_map(UnrootedDom::downcast::<Element>)
             .filter(|element| element.fullscreen_flag())
-            .collect();
+            .map(|element| (*element).clone()));
 
         // Step 3. For each node in nodes:
-        for node in nodes {
+        for node in nodes.iter() {
             // Step 3.1. If node is document’s fullscreen element, exit fullscreen document.
-            if document.overlay_handler().fullscreen_element().as_deref() == Some(&*node) {
+            if document.overlay_handler().fullscreen_element().as_deref() == Some(node) {
                 let _ = document.overlay_handler().exit_fullscreen(cx);
             }
             // Step 3.2. Otherwise, unfullscreen node.
             else {
                 document
                     .overlay_handler()
-                    .unfullscreen_an_element(cx.no_gc(), &node);
+                    .unfullscreen_an_element(cx.no_gc(), node);
             }
 
             // Step 3.3. If document’s top layer contains node, remove from the top layer
             // immediately given node.
-            if document.overlay_handler().top_layer_contains(&node) {
+            if document.overlay_handler().top_layer_contains(node) {
                 document
                     .overlay_handler()
-                    .remove_an_element_from_the_top_layer_immediately(&node, cx.no_gc());
+                    .remove_an_element_from_the_top_layer_immediately(node, cx.no_gc());
             }
         }
     }
@@ -6180,6 +6135,37 @@ thread_local! {
     /// reason to cache it per element.
     static TAG_NAME_CACHE: RefCell<LruCache<TagNameKey, LocalName, FxBuildHasher>> =
         RefCell::new(LruCache::with_hasher(TAG_NAME_CACHE_CAPACITY, FxBuildHasher));
+}
+
+/// The maximum number of selector lists in [`SELECTOR_CACHE`].
+const SELECTOR_CACHE_CAPACITY: usize = 128;
+
+thread_local! {
+    /// The selector lists parsed by [`parse_a_selector`], keyed by their source text.
+    ///
+    /// Parsing selectors only depends on their text, so the selector lists are shared
+    /// by every document of the script thread.
+    static SELECTOR_CACHE: RefCell<LruCache<String, SelectorList<SelectorImpl>, FxBuildHasher>> =
+        RefCell::new(LruCache::with_hasher(SELECTOR_CACHE_CAPACITY, FxBuildHasher));
+}
+
+/// <https://drafts.csswg.org/selectors-4/#parse-a-selector>, for the DOM APIs that take a
+/// selectors string. Returns `None` if `selectors` is not a valid selector list.
+pub(crate) fn parse_a_selector(
+    selectors: &str,
+    url_data: &UrlExtraData,
+) -> Option<SelectorList<SelectorImpl>> {
+    SELECTOR_CACHE.with(|cache| {
+        if let Some(selector_list) = cache.borrow_mut().get(selectors).cloned() {
+            return Some(selector_list);
+        }
+        let selector_list =
+            SelectorParser::parse_author_origin_no_namespace(selectors, url_data).ok()?;
+        cache
+            .borrow_mut()
+            .insert(selectors.to_owned(), selector_list.clone());
+        Some(selector_list)
+    })
 }
 
 /// <https://html.spec.whatwg.org/multipage/#cors-settings-attribute>

@@ -18,7 +18,7 @@ use embedder_traits::{
 };
 use encoding_rs::ISO_8859_8;
 use euclid::{Point2D, Rect, Scale, Size2D};
-use fonts::{FontContext, FontContextWebFontMethods};
+use fonts::{FontContext, FontContextWebFontMethods, FontMetricsType};
 use fonts_traits::{StylesheetWebFontLoadFinishedCallback, WebFontSetDifference};
 use icu_locale_core::subtags::Language;
 use layout_api::{
@@ -90,7 +90,9 @@ use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
 
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
 use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
-use crate::display_list::{DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree};
+use crate::display_list::{
+    DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, TopLayerContents,
+};
 use crate::dom::NodeExt;
 use crate::query::{
     BoxAreaInclusion, find_character_offset_in_fragment_descendants, get_the_text_steps,
@@ -225,6 +227,11 @@ pub struct LayoutThread {
     ///
     /// If this changed, then we need to create a new display list.
     previously_highlighted_dom_node: Cell<Option<OpaqueNode>>,
+
+    /// The nodes in the top layer, in painting order, as of the latest reflow.
+    ///
+    /// If this changed, then we need to create a new stacking context tree and display list.
+    top_layer: RefCell<Vec<OpaqueNode>>,
 
     /// Handler for all Paint Timings
     paint_timing_handler: RefCell<Option<PaintTimingHandler>>,
@@ -928,6 +935,7 @@ impl LayoutThread {
             resolved_images_cache: Default::default(),
             debug: opts::get().debug.clone(),
             previously_highlighted_dom_node: Cell::new(None),
+            top_layer: Default::default(),
             paint_timing_handler: Default::default(),
             pending_container_timing_records: Default::default(),
             user_stylesheets: config.user_stylesheets,
@@ -1347,6 +1355,14 @@ impl LayoutThread {
             self.need_new_display_list.set(true);
         }
 
+        if *self.top_layer.borrow() != reflow_request.new_top_layer {
+            self.need_new_stacking_context_tree.set(true);
+            self.need_new_display_list.set(true);
+            self.top_layer
+                .borrow_mut()
+                .clone_from(&reflow_request.new_top_layer);
+        }
+
         let layout_context = LayoutContext {
             style_context: self.build_shared_style_context(
                 guards,
@@ -1570,6 +1586,7 @@ impl LayoutThread {
             fragment_tree,
             viewport_details,
             self.id.into(),
+            TopLayerContents::new(&self.top_layer.borrow()),
             !self.have_ever_generated_display_list.get(),
             &self.debug,
         );
@@ -1963,7 +1980,7 @@ struct LayoutFontMetricsProvider(Arc<FontContext>);
 impl FontMetricsProvider for LayoutFontMetricsProvider {
     fn query_font_metrics(
         &self,
-        _vertical: bool,
+        vertical: bool,
         font: &Font,
         base_size: CSSPixelLength,
         _flags: QueryFontMetricsFlags,
@@ -1973,12 +1990,16 @@ impl FontMetricsProvider for LayoutFontMetricsProvider {
             .0
             .font_group_with_size(ServoArc::new(font.clone()), base_size.into());
 
-        let Some(first_font_metrics) = font_group
-            .first(font_context)
-            .map(|font| font.metrics().clone())
-        else {
+        let Some(first_font) = font_group.first(font_context) else {
             return Default::default();
         };
+
+        let metrics_type = if vertical {
+            FontMetricsType::Vertical
+        } else {
+            FontMetricsType::Horizontal
+        };
+        let first_font_metrics = first_font.metrics(metrics_type);
 
         // Only use the x-height of this font if it is non-zero. Some fonts return
         // inaccurate metrics, which shouldn't be used.
@@ -1987,22 +2008,32 @@ impl FontMetricsProvider for LayoutFontMetricsProvider {
             .map(CSSPixelLength::from);
 
         let zero_advance_measure = first_font_metrics
-            .zero_horizontal_advance
+            .zero_advance
             .or_else(|| {
+                // If the first font has the glyph then we are just missing vertical metrics
+                // and we want to avoid doing a search in that case.
+                if first_font.has_glyph_for('0') {
+                    return None;
+                }
                 font_group
                     .find_by_codepoint(font_context, '0', None, Language::UNKNOWN)?
-                    .metrics()
-                    .zero_horizontal_advance
+                    .metrics(metrics_type)
+                    .zero_advance
             })
             .map(CSSPixelLength::from);
 
         let ic_width = first_font_metrics
-            .ic_horizontal_advance
+            .ic_advance
             .or_else(|| {
+                // If the first font has the glyph then we are just missing vertical metrics
+                // and we want to avoid doing a search in that case.
+                if first_font.has_glyph_for('\u{6C34}') {
+                    return None;
+                }
                 font_group
                     .find_by_codepoint(font_context, '\u{6C34}', None, Language::UNKNOWN)?
-                    .metrics()
-                    .ic_horizontal_advance
+                    .metrics(metrics_type)
+                    .ic_advance
             })
             .map(CSSPixelLength::from);
 

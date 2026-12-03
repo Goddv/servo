@@ -133,7 +133,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
     }
 
     #[expect(unsafe_code)]
-    fn resolve_calc_value(&self, val: *const (), basis: f32) -> f32 {
+    fn resolve_calc_value(&self, val: taffy::CalcHandle, basis: f32) -> f32 {
         // SAFETY:
         // - The calc `val` here is the same pointer we return to Taffy in `convert::length_percentage`
         //   so it is safe to cast the type back to `*const CalcLengthPercentage`
@@ -141,7 +141,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         //   computation methods, so we can be sure that the pointer we have passed it is still valid.
         // - The reference we create here has a lifetime that does not escape this function, so it does
         //   not matter if the pointer is later destroyed.
-        let calc = unsafe { &*(val as *const CalcLengthPercentage) };
+        let calc = unsafe { &*(val.ptr() as *const CalcLengthPercentage) };
         calc.resolve(CSSPixelLength::new(basis)).px()
     }
 
@@ -193,6 +193,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                 // TODO: pass min- and max- size
                 let tentative_block_size = content_box_known_dimensions
                     .height
+                    .filter(|_| inputs.known_dimensions_are_definite.height)
                     .map(Au::from_f32_px)
                     .map_or_else(SizeConstraint::default, SizeConstraint::Definite);
 
@@ -604,7 +605,7 @@ impl TaffyContainer {
                             fragment_info,
                             independent_box.style().clone(),
                             std::mem::take(&mut child.child_fragments),
-                            content_rect,
+                            content_rect.size,
                             PhysicalBoxSides {
                                 padding,
                                 border,
@@ -725,7 +726,7 @@ impl TaffyContainer {
         debug_assert!(out_of_flow_candidates.next().is_none());
 
         IndependentFormattingContextLayoutResult {
-            fragments: FragmentChildren::Logical(fragments_and_rects),
+            fragments: FragmentChildren(fragments_and_rects),
             content_block_size: container_content_size.block,
             content_inline_size_for_table: None,
             baselines: Baselines {

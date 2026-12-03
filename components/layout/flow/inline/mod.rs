@@ -89,7 +89,7 @@ use app_units::{Au, MAX_AU};
 use atomic_refcell::AtomicRef;
 use bitflags::bitflags;
 use construct::InlineFormattingContextBuilder;
-use fonts::{FontMetrics, FontRef, ShapedTextSlice};
+use fonts::{FontMetrics, FontMetricsType, FontRef, ShapedTextSlice};
 use icu_locale_core::LanguageIdentifier;
 use icu_properties::props::{EnumeratedProperty, LineBreak as ICULineBreak};
 use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness, LineBreakWordOption};
@@ -1387,17 +1387,17 @@ impl InlineFormattingContextLayout<'_> {
         // we do not need to include it in the `start_corner` of the line's main Fragment.
         let containing_block = self.containing_block();
         let containing_block_writing_mode = containing_block.style.writing_mode;
+        let line_size = LogicalVec2 {
+            inline: containing_block.inline_size(),
+            block: effective_block_advance.resolve(),
+        };
         let logical_line_rect = LogicalRect {
             start_corner: LogicalVec2 {
                 inline: Au::zero(),
                 block: block_start_position,
             },
-            size: LogicalVec2 {
-                inline: containing_block.inline_size(),
-                block: effective_block_advance.resolve(),
-            },
+            size: line_size,
         };
-        let physical_line_rect = logical_line_rect.as_physical_deprecated(containing_block);
 
         self.positioning_context
             .adjust_static_position_of_hoisted_fragments(
@@ -1408,8 +1408,8 @@ impl InlineFormattingContextLayout<'_> {
 
         let fragment = Fragment::Positioning(PositioningFragment::new_anonymous(
             self.root_nesting_level.style.clone(),
-            physical_line_rect,
-            FragmentChildren::Logical(fragments),
+            line_size.to_physical_size(containing_block_writing_mode),
+            FragmentChildren(fragments),
             true, /* is_line_box */
         ));
         self.fragments
@@ -1800,7 +1800,8 @@ impl InlineFormattingContextLayout<'_> {
         // If the metrics of this font don't match the default font, we are likely using another
         // font from the font list or a fallback and should incorporate its block size into the block
         // size of the container.
-        let font_metrics = info.font_info.font.metrics();
+        let metrics_type = current_inline_container_state.style.font_metrics_type();
+        let font_metrics = info.font_info.font.metrics(metrics_type);
         if current_inline_container_state
             .font_metrics
             .block_metrics_meaningfully_differ(font_metrics)
@@ -2398,7 +2399,7 @@ impl InlineFormattingContext {
             layout.placement_state.finish();
 
         IndependentFormattingContextLayoutResult {
-            fragments: FragmentChildren::Logical(layout.fragments),
+            fragments: FragmentChildren(layout.fragments),
             content_block_size,
             collapsible_margins_in_children,
             baselines,
@@ -2556,7 +2557,7 @@ impl InlineFormattingContext {
 
             // Each "space" character in the tab is considered both a letter and a word separator for
             // the purposes of applying word spacing and letter spacing.
-            font.metrics().space_advance + word_spacing + letter_spacing
+            font.horizontal_metrics().space_advance + word_spacing + letter_spacing
         });
 
         let tab_stop_advance = match style.get_inherited_text().tab_size {
@@ -2577,9 +2578,9 @@ impl InlineFormattingContext {
         // > In the cases where it is impossible or impractical to determine the measure of the “0”
         // > glyph, it must be assumed to be 0.5em wide by 1em tall.
         let half_ch_advance = font
-            .metrics()
-            .zero_horizontal_advance
-            .unwrap_or(font.metrics().em_size.scale_by(0.5))
+            .horizontal_metrics()
+            .zero_advance
+            .unwrap_or(font.horizontal_metrics().em_size.scale_by(0.5))
             .scale_by(0.5);
         let number_of_tab_stops =
             (current_inline_advance + half_ch_advance).to_f32_px() / tab_stop_advance.to_f32_px();
@@ -2612,9 +2613,10 @@ impl InlineContainerState {
         parent_container: Option<&InlineContainerState>,
         default_font: Option<FontRef>,
     ) -> Self {
+        let metrics_type = style.font_metrics_type();
         let font_metrics = default_font
             .as_ref()
-            .map(|font| font.metrics().clone())
+            .map(|font| font.metrics(metrics_type).clone())
             .unwrap_or_else(FontMetrics::empty);
         let mut baseline_offset = Au::zero();
         let mut strut_block_sizes = {
@@ -2686,7 +2688,7 @@ impl InlineContainerState {
         let mut descent = font_metrics.descent;
         if style.get_font().line_height == LineHeight::Normal {
             let half_leading_from_line_gap =
-                (font_metrics.line_gap - descent - ascent).scale_by(0.5);
+                (font_metrics.line_height - descent - ascent).scale_by(0.5);
             ascent += half_leading_from_line_gap;
             descent += half_leading_from_line_gap;
         }
@@ -2755,8 +2757,7 @@ impl InlineContainerState {
                 // The `baseline` keyword uses the dominant baseline choice of the parent.
                 let baseline = match self.style.get_dominant_baseline() {
                     DominantBaseline::Auto
-                        if self.style.writing_mode.is_horizontal() ||
-                            self.style.writing_mode.is_sideways() =>
+                        if self.style.font_metrics_type() == FontMetricsType::Horizontal =>
                     {
                         AlignmentBaseline::Alphabetic
                     },
@@ -2792,9 +2793,9 @@ impl InlineContainerState {
                 self.font_metrics.descent - child_block_size.size_for_baseline_positioning.descent
             },
             AlignmentBaseline::Central => {
-                // FIXME: This is just a heuristic, halfway between text-top and text-bottom.
-                // It should be between ideographic-over and ideographic-under, assigned to
-                // bsln value 1 in TrueType AAT.
+                // FIXME: This is just a heuristic for horizontal orientation, halfway between
+                // text-top and text-bottom. It should be between ideographic-over and
+                // ideographic-under, assigned to bsln value 1 in TrueType AAT.
                 (child_block_size.size_for_baseline_positioning.ascent - self.font_metrics.ascent +
                     self.font_metrics.descent -
                     child_block_size.size_for_baseline_positioning.descent)
@@ -2857,7 +2858,7 @@ impl IndependentFormattingContext {
             fragment:
                 WithLogicalRect {
                     mut fragment,
-                    logical_rect: _, // TODO: should this be used here?
+                    logical_rect,
                 },
             baselines,
             pbm_sums,
@@ -2875,10 +2876,6 @@ impl IndependentFormattingContext {
 
         // Offset the content rectangle by the physical offset of the padding, border, and margin.
         let container_writing_mode = layout.containing_block().style.writing_mode;
-        let pbm_physical_offset = pbm_sums
-            .start_offset()
-            .to_physical_size(container_writing_mode);
-        fragment.base.translate_rect(pbm_physical_offset);
 
         // Apply baselines.
         fragment = fragment.with_baselines(baselines);
@@ -2901,8 +2898,7 @@ impl IndependentFormattingContext {
             layout.process_soft_wrap_opportunity();
         }
 
-        let size = pbm_sums.sum() +
-            LogicalVec2::from_physical_size(&fragment.base.rect().size, container_writing_mode);
+        let size = pbm_sums.sum() + logical_rect.size;
         let baseline_offset = self
             .pick_baseline(&fragment.baselines(container_writing_mode))
             .map(|baseline| pbm_sums.block_start + baseline)
@@ -3038,7 +3034,7 @@ pub(super) fn line_height(
     let font = parent_style.get_font();
     let font_size = font.font_size.computed_size();
     let mut line_height = match font.line_height {
-        LineHeight::Normal => font_metrics.line_gap,
+        LineHeight::Normal => font_metrics.line_height,
         LineHeight::Number(number) => (font_size * number.0).into(),
         LineHeight::Length(length) => length.0.into(),
     };
@@ -3047,7 +3043,7 @@ pub(super) fn line_height(
     // the size of `normal`.
     // <https://html.spec.whatwg.org/multipage/#the-input-element-as-a-text-entry-widget>
     if flags.contains(InlineContainerStateFlags::IS_SINGLE_LINE_TEXT_INPUT) {
-        line_height.max_assign(font_metrics.line_gap);
+        line_height.max_assign(font_metrics.line_height);
     }
 
     line_height

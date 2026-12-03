@@ -22,7 +22,6 @@ use stylo_dom::ElementState;
 use crate::dom::bindings::cell::AtomicSafeBorrowMut;
 use crate::dom::bindings::codegen::Bindings::HTMLFormElementBinding::SelectionMode;
 use crate::dom::bindings::codegen::Bindings::HTMLTextAreaElementBinding::HTMLTextAreaElementMethods;
-use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::error::ErrorResult;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
@@ -75,8 +74,15 @@ pub(crate) struct HTMLTextAreaElement {
 impl LayoutDom<'_, HTMLTextAreaElement> {
     pub(crate) fn selection_for_layout(self) -> Option<RangeAny<Utf32CodeUnits>> {
         let element = self.unsafe_get();
-        let text_input = element.text_input.borrow();
-        text_input.selection_for_layout
+        let selection = element.text_input.borrow().selection_for_layout;
+        selection.map(|selection| {
+            let state = self.upcast::<Element>().get_state_for_layout();
+            if state.contains(ElementState::PLACEHOLDER_SHOWN) {
+                RangeAny::collapsed_at(Utf32CodeUnits(0))
+            } else {
+                selection
+            }
+        })
     }
 
     pub(crate) fn get_cols(self) -> u32 {
@@ -175,8 +181,8 @@ impl HTMLTextAreaElement {
     }
 
     fn handle_focus_event(&self, cx: &mut JSContext, event: &FocusEvent) {
-        let event_type = event.upcast::<Event>().type_();
         let document = self.owner_document();
+        let event_type = event.upcast::<Event>().type_();
         if *event_type == *"blur" {
             document
                 .embedder_controls()
@@ -278,6 +284,10 @@ impl TextControlElement for HTMLTextAreaElement {
         true
     }
 
+    fn has_active_composition(&self) -> bool {
+        self.text_input.borrow().has_active_composition()
+    }
+
     fn has_selectable_text(&self) -> bool {
         !self.text_input.borrow().get_content().is_empty()
     }
@@ -357,6 +367,7 @@ impl TextControlElement for HTMLTextAreaElement {
             .borrow()
             .update_placeholder_contents(cx, self);
         self.maybe_update_shared_selection();
+        self.maybe_queue_compositionend_event_for_interrupted_composition();
     }
 
     fn handle_key_reaction(&self, cx: &mut JSContext, action: KeyReaction) {
@@ -367,6 +378,10 @@ impl TextControlElement for HTMLTextAreaElement {
                 self.changed_by_user_while_focused.set(true);
                 self.value_dirty.set(true);
                 self.handle_text_content_changed(cx);
+                self.maybe_update_shared_selection();
+            },
+            KeyReaction::DispatchCompositionEnd(text) => {
+                self.queue_composition_event(atom!("compositionend"), text);
                 self.maybe_update_shared_selection();
             },
             KeyReaction::RedrawSelection => {
@@ -459,19 +474,15 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea-defaultvalue>
     fn DefaultValue(&self) -> DOMString {
-        self.upcast::<Node>().GetTextContent().unwrap()
+        // > The defaultValue attribute's getter must return the element's child text content.
+        self.upcast::<Node>().child_text_content()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea-defaultvalue>
     fn SetDefaultValue(&self, cx: &mut JSContext, value: DOMString) {
-        self.upcast::<Node>()
-            .set_text_content_for_element(cx, Some(value));
-
-        // if the element's dirty value flag is false, then the element's
-        // raw value must be set to the value of the element's textContent IDL attribute
-        if !self.value_dirty.get() {
-            self.reset(cx);
-        }
+        // > The defaultValue attribute's setter must string replace all with the given value
+        // > within this element.
+        Node::string_replace_all(cx, value, self.upcast());
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea-value>
@@ -620,6 +631,7 @@ impl HTMLTextAreaElement {
     pub(crate) fn clear(&self) {
         self.value_dirty.set(false);
         self.text_input.borrow_mut().set_content(DOMString::new());
+        self.maybe_queue_compositionend_event_for_interrupted_composition();
     }
 
     pub(crate) fn set_user_validity(&self, no_gc: &NoGC, value: bool) {
@@ -738,9 +750,10 @@ impl VirtualMethods for HTMLTextAreaElement {
                 // > - textarea elements that do not have a required attribute
                 element.set_state(cx.no_gc(), ElementState::OPTIONAL_, !required);
             },
-            local_name!("rows") => {
-                // So we can recalculate the effective height based on rows.
-                self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+            local_name!("rows") | local_name!("cols") => {
+                // We need to recalculate the intrinsic sizes.
+                self.upcast::<Node>()
+                    .dirty(cx.no_gc(), NodeDamage::ContentOrHeritage);
             },
             _ => {},
         }
@@ -806,6 +819,8 @@ impl VirtualMethods for HTMLTextAreaElement {
         if let Some(s) = self.super_type() {
             s.children_changed(cx, mutation);
         }
+        // > The children changed steps for textarea elements must, if the element's dirty value
+        // > flag is false, set the element's raw value to its child text content.
         if !self.value_dirty.get() {
             self.reset(cx);
         }

@@ -49,7 +49,7 @@ webgpu = [
     "script_bindings/webgpu",
     "script_traits/webgpu",
 ]
-webxr = ["webgl", "gamepad", "webxr-api", "script_bindings/webxr"]
+webxr = ["webgl", "webxr-api", "script_bindings/webxr"]
 
 [lints]
 workspace = true
@@ -140,6 +140,7 @@ servo-url = { workspace = true }
 servo-webvtt = { workspace = true }
 servo_arc = { workspace = true }
 smallvec = { workspace = true }
+speech_traits = { workspace = true }
 storage_traits = { workspace = true }
 strum = { workspace = true }
 stylo = { workspace = true }

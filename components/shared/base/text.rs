@@ -28,6 +28,10 @@ pub fn is_cjk(codepoint: char) -> bool {
         UnicodeBlock::Katakana |
         UnicodeBlock::Bopomofo |
         UnicodeBlock::HangulCompatibilityJamo |
+        UnicodeBlock::HangulJamo |
+        UnicodeBlock::HangulJamoExtendedA |
+        UnicodeBlock::HangulJamoExtendedB |
+        UnicodeBlock::HangulSyllables |
         UnicodeBlock::Kanbun |
         UnicodeBlock::BopomofoExtended |
         UnicodeBlock::CJKStrokes |
@@ -39,7 +43,14 @@ pub fn is_cjk(codepoint: char) -> bool {
         UnicodeBlock::CJKUnifiedIdeographs |
         UnicodeBlock::CJKCompatibilityIdeographs |
         UnicodeBlock::CJKCompatibilityForms |
-        UnicodeBlock::HalfwidthandFullwidthForms,
+        UnicodeBlock::HalfwidthandFullwidthForms |
+        UnicodeBlock::SmallFormVariants |
+        UnicodeBlock::VerticalForms |
+        UnicodeBlock::KanaSupplement |
+        UnicodeBlock::KanaExtendedA |
+        UnicodeBlock::KanaExtendedB |
+        UnicodeBlock::SmallKanaExtension |
+        UnicodeBlock::EnclosedIdeographicSupplement,
     ) = codepoint.block()
     {
         return true;
@@ -83,6 +94,17 @@ impl<T> RangeAny<T> {
             (Some(start), None) => RangeAnyInner::RangeFrom { start },
             (None, Some(end)) => RangeAnyInner::RangeTo { end },
             (None, None) => RangeAnyInner::RangeFull,
+        })
+    }
+
+    /// Return a zero-length range collapsed at the given index.
+    pub fn collapsed_at(index: T) -> Self
+    where
+        T: Copy,
+    {
+        Self(RangeAnyInner::Range {
+            start: index,
+            end: index,
         })
     }
 
@@ -185,6 +207,11 @@ macro_rules! unicode_length_type {
 
         impl $type_name {
             const ZERO: Self = Self(0);
+
+            #[inline]
+            pub fn saturating_add(self, value: Self) -> Self {
+                Self(self.0.saturating_add(value.0))
+            }
 
             #[inline]
             pub fn saturating_sub(self, value: Self) -> Self {
@@ -472,6 +499,22 @@ mod test {
         assert_eq!(is_cjk('龥'), true);
         assert_eq!(is_cjk('𰾑'), true);
         assert_eq!(is_cjk('𰻝'), true);
+
+        // Korean
+        assert_eq!(is_cjk('ᄀ'), true); // U+1100 (Hangul Jamo)
+        assert_eq!(is_cjk('\u{A960}'), true); // (Hangul Jamo Extended-A)
+        assert_eq!(is_cjk('한'), true); // U+D55C (Hangul Syllables)
+        assert_eq!(is_cjk('\u{D7B0}'), true); // (Hangul Jamo Extended-B)
+        // Punctuation forms
+        assert_eq!(is_cjk('︐'), true); // U+FE10 (Vertical Forms)
+        assert_eq!(is_cjk('﹐'), true); // U+FE50 (Small Form Variants)
+        // Kana
+        assert_eq!(is_cjk('\u{1AFF0}'), true); // (Kana Extended-B)
+        assert_eq!(is_cjk('\u{1B000}'), true); // (Kana Supplement)
+        assert_eq!(is_cjk('\u{1B100}'), true); // (Kana Extended-A)
+        assert_eq!(is_cjk('\u{1B132}'), true); // (Small Kana Extension)
+        // Enclosed forms
+        assert_eq!(is_cjk('\u{1F200}'), true); // (Enclosed Ideographic Supplement)
 
         // Test characters from outside CJK blocks
         assert_eq!(is_cjk('a'), false);

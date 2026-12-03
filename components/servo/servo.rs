@@ -54,7 +54,9 @@ use script::JSEngineSetup;
 use script::ServiceWorkerManager;
 #[cfg(feature = "multiprocess")]
 use servo_background_hang_monitor::HangMonitorRegister;
-use servo_base::generic_channel::{GenericCallback, GenericSender, RoutedReceiver, SendError};
+#[cfg(feature = "bluetooth")]
+use servo_base::generic_channel::GenericSender;
+use servo_base::generic_channel::{GenericCallback, RoutedReceiver, SendError};
 pub use servo_base::id::WebViewId;
 use servo_base::id::{EMBEDDER_PIPELINE_NAMESPACE_ID, PipelineId, PipelineNamespace};
 #[cfg(feature = "bluetooth")]
@@ -1524,6 +1526,16 @@ pub fn run_content_process(token: String) {
         },
         UnprivilegedContent::ServiceWorker(content) => {
             content.start::<ServiceWorkerManager>();
+        },
+        UnprivilegedContent::SharedWorker(content) => {
+            media_platform::init();
+            content
+                .start::<script::ScriptThread>(Arc::new(ImageCacheFactoryImpl::new(
+                    resources::read_bytes(resources::Resource::BrokenImageIcon),
+                )))
+                .join()
+                .expect("Failed to join on the shared worker manager thread.");
+            FetchThread::exit();
         },
     }
 }

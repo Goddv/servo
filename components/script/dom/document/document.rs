@@ -223,8 +223,8 @@ use crate::dom::touchlist::TouchList;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::types::{HTMLCanvasElement, VisibilityStateEntry};
 use crate::dom::uievent::UIEvent;
-use crate::dom::window::Window;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollingBox};
+use crate::dom::window::{PerformReflow, Window};
 use crate::dom::windowproxy::WindowProxy;
 use crate::dom::xpathevaluator::XPathEvaluator;
 use crate::dom::xpathexpression::XPathExpression;
@@ -942,6 +942,9 @@ impl Document {
 
     fn document_element_changed(&self) {
         if self.GetDocumentElement().is_some() {
+            // The document element was inserted or replaced. Schedule a restyle so
+            // that the new contents are rendered.
+            self.add_restyle_reason(RestyleReason::DOMChanged);
             // This ensures that if the document element is removed in the future, it
             // will trigger a new empty display list.
             self.root_removal_noted.set(false);
@@ -2368,7 +2371,8 @@ impl Document {
                 // We finished loading the page, so if the `Window` is still waiting for
                 // the first layout, allow it.
                 if self.has_browsing_context && self.is_fully_active() {
-                    self.window().allow_layout_if_necessary(cx);
+                    self.window()
+                        .allow_layout_if_necessary(cx, PerformReflow::Yes);
                 }
 
                 // Deferred scripts have to wait for page to finish loading,
@@ -2429,7 +2433,11 @@ impl Document {
             let (chan, port) = generic_channel::channel().expect("Failed to create IPC channel!");
             let msg = EmbedderMsg::AllowUnload(self.webview_id(), chan);
             self.send_to_embedder(msg);
-            can_unload = port.recv().unwrap() == AllowOrDeny::Allow;
+            // This can be Err when the window is closing as a result of exiting a pipeline.
+            can_unload = port
+                .recv()
+                .ok()
+                .is_none_or(|allowed| allowed == AllowOrDeny::Allow);
         }
         // Step 9
         if !recursive_flag {
@@ -2532,7 +2540,7 @@ impl Document {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#completely-finish-loading>
-    fn completely_finish_loading(&self) {
+    pub(crate) fn completely_finish_loading(&self) {
         // Step 1. Assert: document's browsing context is non-null.
         // TODO: Adding this assert fails a lot of tests
 
@@ -2707,6 +2715,12 @@ impl Document {
             self.current_the_end_loading_phase
                 .set(TheEndLoadingPhase::ProcessingDeferredScripts);
         }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#ready-for-post-load-tasks>
+    pub(crate) fn mark_ready_for_post_load_tasks(&self) {
+        self.current_the_end_loading_phase
+            .set(TheEndLoadingPhase::Done);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#pending-parsing-blocking-script>
@@ -3138,7 +3152,8 @@ impl Document {
                 }));
         }
 
-        self.window().allow_layout_if_necessary(cx);
+        self.window()
+            .allow_layout_if_necessary(cx, PerformReflow::No);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#abort-a-document-and-its-descendants>
@@ -3180,7 +3195,10 @@ impl Document {
 
     pub(crate) fn notify_constellation_that_load_finished(&self, aborted: bool) {
         self.window()
-            .send_to_constellation(ScriptToConstellationMessage::LoadFinished { aborted });
+            .send_to_constellation(ScriptToConstellationMessage::LoadFinished {
+                aborted,
+                initial_about_blank: self.is_initial_about_blank.get(),
+            });
     }
 
     pub(crate) fn set_current_parser(&self, script: Option<&ServoParser>, reason: SetParserReason) {
@@ -4814,7 +4832,10 @@ impl Document {
                 .and_then(|resource_fetch_timing| match name {
                     "redirectStart" => resource_fetch_timing.redirect_start,
                     "redirectEnd" => resource_fetch_timing.redirect_end,
-                    "secureConnectionStart" => resource_fetch_timing.secure_connection_start,
+                    "secureConnectionStart" => resource_fetch_timing
+                        .final_connection_timing_info
+                        .as_ref()
+                        .and_then(|info| info.secure_connection_start_time),
                     "responseEnd" => resource_fetch_timing.response_end,
                     _ => None,
                 }),
@@ -5630,9 +5651,13 @@ impl Document {
             .unwrap_or_else(|| self.creation_sandboxing_flag_set())
     }
 
-    pub(crate) fn viewport_scrolling_box(&self, flags: ScrollContainerQueryFlags) -> ScrollingBox {
+    pub(crate) fn viewport_scrolling_box(
+        &self,
+        cx: &mut JSContext,
+        flags: ScrollContainerQueryFlags,
+    ) -> ScrollingBox {
         self.window()
-            .scrolling_box_query(None, flags)
+            .scrolling_box_query(cx, None, flags)
             .expect("We should always have a ScrollingBox for the Viewport")
     }
 

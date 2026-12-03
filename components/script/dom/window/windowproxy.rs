@@ -213,6 +213,7 @@ impl WindowProxy {
         parent: Option<&WindowProxy>,
         opener: Option<BrowsingContextId>,
         creator: CreatorBrowsingContextInfo,
+        pipeline_id: PipelineId,
     ) -> DomRoot<WindowProxy> {
         unsafe {
             let handler = window.windowproxy_handler();
@@ -233,11 +234,10 @@ impl WindowProxy {
 
             // Create a new browsing context.
 
-            let current = Some(window.upcast::<GlobalScope>().pipeline_id());
             let window_proxy = Box::new(WindowProxy::new_inherited(
                 browsing_context_id,
                 webview_id,
-                current,
+                Some(pipeline_id),
                 frame_element,
                 parent,
                 opener,
@@ -401,7 +401,7 @@ impl WindowProxy {
         let new_window_proxy = ScriptThread::find_document(response.new_pipeline_id)
             .and_then(|doc| doc.browsing_context())?;
         if !name.eq_ignore_ascii_case("_blank") {
-            new_window_proxy.set_name(name);
+            new_window_proxy.set_name(&name);
         }
         // Step 2. If opener is null, then set document to the second return value
         // of creating a new top-level browsing context and document.
@@ -1135,8 +1135,8 @@ impl WindowProxy {
         self.name.borrow().clone().root()
     }
 
-    pub(crate) fn set_name(&self, name: DOMString) {
-        *self.name.borrow_mut() = name.traced();
+    pub(crate) fn set_name(&self, name: &TracedDOMString) {
+        *self.name.borrow_mut() = name.clone();
     }
 }
 

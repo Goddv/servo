@@ -1106,8 +1106,12 @@ impl HTMLInputElement {
 }
 
 impl<'dom> LayoutDom<'dom, HTMLInputElement> {
-    /// Textual input, specifically text entry and domain specific input has
-    /// a default preferred size.
+    /// If the input type supports the `size` attribute, returns its value
+    /// parsed as a non-negative integer greater than zero, falling back
+    /// to `DEFAULT_INPUT_SIZE` if necessary. This is used during layout
+    /// to determine the intrinsic inline size of the input.
+    ///
+    /// If the input type doesn't support `size`, this returns None.
     ///
     /// <https://html.spec.whatwg.org/multipage/#the-input-element-as-a-text-entry-widget>
     /// <https://html.spec.whatwg.org/multipage/#the-input-element-as-domain-specific-widgets>
@@ -1115,8 +1119,14 @@ impl<'dom> LayoutDom<'dom, HTMLInputElement> {
     //                       for domain specific input widgets correctly.
     // FIXME(#4378): Implement the calculation of average character width for
     //               textual input correctly.
-    pub(crate) fn size_for_layout(self) -> u32 {
-        self.unsafe_get().size.get()
+    pub(crate) fn size_for_layout(self) -> Option<u32> {
+        let element = self.unsafe_get();
+        if !element.is_textual_or_password.get() {
+            return None;
+        }
+        let size = element.size.get();
+        debug_assert!(size > 0, "Size should be positive");
+        Some(size)
     }
 
     pub(crate) fn selection_for_layout(self) -> Option<RangeAny<Utf32CodeUnits>> {
@@ -1124,8 +1134,16 @@ impl<'dom> LayoutDom<'dom, HTMLInputElement> {
         if !element.is_textual_or_password.get() {
             return None;
         }
-        let text_input = element.text_input.borrow_mut();
-        text_input.selection_for_layout
+
+        let selection = element.text_input.borrow().selection_for_layout;
+        selection.map(|selection| {
+            let state = self.upcast::<Element>().get_state_for_layout();
+            if state.contains(ElementState::PLACEHOLDER_SHOWN) {
+                RangeAny::collapsed_at(Utf32CodeUnits(0))
+            } else {
+                selection
+            }
+        })
     }
 
     pub(crate) fn width(self) -> LengthOrPercentageOrAuto {
@@ -1185,6 +1203,10 @@ impl TextControlElement for HTMLInputElement {
                 InputType::Tel(_) |
                 InputType::Password(_)
         )
+    }
+
+    fn has_active_composition(&self) -> bool {
+        self.is_textual_or_password() && self.text_input.borrow().has_active_composition()
     }
 
     // https://html.spec.whatwg.org/multipage/#concept-input-apply
@@ -1269,6 +1291,7 @@ impl TextControlElement for HTMLInputElement {
         self.update_placeholder_shown_state(cx.no_gc());
         self.upcast::<Node>()
             .dirty(cx.no_gc(), NodeDamage::ContentOrHeritage);
+        self.maybe_queue_compositionend_event_for_interrupted_composition();
     }
 
     fn handle_key_reaction(&self, cx: &mut JSContext, action: KeyReaction) {
@@ -1280,6 +1303,10 @@ impl TextControlElement for HTMLInputElement {
                 self.queue_input_event(text, input_type);
                 self.value_dirty.set(true);
                 self.handle_text_content_changed(cx);
+                self.maybe_update_shared_selection();
+            },
+            KeyReaction::DispatchCompositionEnd(text) => {
+                self.queue_composition_event(atom!("compositionend"), text);
                 self.maybe_update_shared_selection();
             },
             KeyReaction::RedrawSelection => {
@@ -2387,6 +2414,7 @@ impl HTMLInputElement {
         if self.upcast::<Node>().is_connected() {
             self.input_type().as_specific().update_shadow_tree(cx, self);
         }
+        self.maybe_queue_compositionend_event_for_interrupted_composition();
     }
 
     /// Fire the events a value change asks for, in spec order.
@@ -2469,12 +2497,11 @@ impl HTMLInputElement {
     }
 
     fn handle_focus_event(&self, cx: &mut JSContext, event: &FocusEvent) {
-        let event_type = event.upcast::<Event>().type_();
-        let document = self.owner_document();
-
         // This hides the control if the input element has lost focus, but doesn't do this for
         // file selection dialogs, which are often modal dialogs that may be represented as
         // separate windows.
+        let event_type = event.upcast::<Event>().type_();
+        let document = self.owner_document();
         if *event_type == *"blur" && !matches!(&*self.input_type(), InputType::File(..)) {
             document
                 .embedder_controls()
@@ -2582,8 +2609,16 @@ impl VirtualMethods for HTMLInputElement {
                     .perform_validation_and_update(cx, ValidationFlags::all());
             },
             local_name!("size") => {
-                let size = mutation.new_value(attr).map(|value| value.as_uint());
-                self.size.set(size.unwrap_or(DEFAULT_INPUT_SIZE));
+                let new_size = mutation
+                    .new_value(attr)
+                    .map(|value| value.as_uint())
+                    .unwrap_or(DEFAULT_INPUT_SIZE);
+                let old_size = self.size.replace(new_size);
+                if old_size != new_size && self.is_textual_or_password.get() {
+                    // We need to recalculate the intrinsic inline size.
+                    self.upcast::<Node>()
+                        .dirty(cx.no_gc(), NodeDamage::ContentOrHeritage);
+                }
             },
             local_name!("type") => {
                 let element = self.upcast::<Element>();
@@ -2698,6 +2733,7 @@ impl VirtualMethods for HTMLInputElement {
                 self.update_default_state_indirectly(cx.no_gc());
                 element.set_focusring_state(cx.no_gc(), element.focus_state());
                 self.update_required_and_optional_state(cx.no_gc());
+                self.maybe_queue_compositionend_event_for_interrupted_composition();
             },
             local_name!("value") if !self.value_dirty.get() => {
                 // This is only run when the `value` or `defaultValue` attribute is set. It
@@ -2711,6 +2747,7 @@ impl VirtualMethods for HTMLInputElement {
                     .safe_borrow_mut(cx.no_gc())
                     .set_content(value);
                 self.update_placeholder_shown_state(cx.no_gc());
+                self.maybe_queue_compositionend_event_for_interrupted_composition();
             },
             local_name!("maxlength") if self.does_minmaxlength_apply() => match *attr.value() {
                 AttrValue::Int(_, value) => {

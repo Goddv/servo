@@ -28,11 +28,12 @@ use crate::fragment_tree::{
     BaseFragment, BaseFragmentInfo, BoxFragment, Fragment, FragmentAndLogicalRect,
     FragmentChildren, FragmentFlags, PhysicalBoxSides, TextFragment, WithLogicalRect,
 };
-use crate::geom::{LogicalRect, LogicalSides, LogicalVec2, PhysicalRect};
+use crate::geom::{LogicalRect, LogicalSides, LogicalVec2, PhysicalSize};
 use crate::positioned::{
     AbsolutelyPositionedBox, PositioningContext, PositioningContextLength, StaticPositionRect,
     relative_adjustement,
 };
+use crate::style_ext::ComputedValuesExt;
 
 pub(super) struct LineMetrics {
     /// The block offset of the line start in the containing
@@ -448,29 +449,30 @@ impl LineItemLayout<'_, '_> {
         }
         let pbm_sums = padding + border + margin;
 
+        let content_size = LogicalVec2 {
+            inline: inner_state.inline_advance,
+            block: if self.is_phantom_line {
+                Au::zero()
+            } else {
+                inline_box_state.base.font_metrics.line_height
+            },
+        };
         // Make `content_rect` relative to the parent Fragment.
         let content_rect = LogicalRect {
             start_corner: LogicalVec2 {
                 inline: self.current_state.inline_advance + pbm_sums.inline_start,
                 block: inner_state.parent_offset.block - self.current_state.parent_offset.block,
             } + inner_state.relative_offset,
-            size: LogicalVec2 {
-                inline: inner_state.inline_advance,
-                block: if self.is_phantom_line {
-                    Au::zero()
-                } else {
-                    inline_box_state.base.font_metrics.line_gap
-                },
-            },
+            size: content_size,
         };
 
         let mut fragment = BoxFragment::new_with_writing_mode_override(
             inline_box.base.base_fragment_info,
             inline_box.base.style.clone(),
-            FragmentChildren::Logical(inner_state.fragments_and_logical_rect),
+            FragmentChildren(inner_state.fragments_and_logical_rect),
             // Previously all the fragment's children were positioned relative to the linebox,
             // but they need to be made relative to this fragment.
-            content_rect.as_physical_deprecated(containing_block),
+            content_size.to_physical_size(containing_block_writing_mode),
             PhysicalBoxSides::from_logical(padding, border, margin, containing_block_writing_mode),
             None, /* specific_layout_info */
             containing_block_writing_mode,
@@ -520,7 +522,7 @@ impl LineItemLayout<'_, '_> {
         };
         let font_metrics = &inline_box_state.base.font_metrics;
         let style = &inline_box_state.base.style;
-        let line_gap = font_metrics.line_gap;
+        let line_gap = font_metrics.line_height;
 
         // The baseline offset that we have in `Self::baseline_offset` is relative to the line
         // baseline, so we need to make it relative to the line block start.
@@ -568,7 +570,13 @@ impl LineItemLayout<'_, '_> {
         // The block start of the TextRun is often zero (meaning it has the same font metrics as the
         // inline box's strut), but for children of the inline formatting context root or for
         // fallback fonts that use baseline relative alignment, it might be different.
-        let font_metrics = text_item.info.font_info.font.metrics();
+        let metrics_type = text_item
+            .text_fragment_run_data
+            .inline_styles
+            .style
+            .borrow()
+            .font_metrics_type();
+        let font_metrics = text_item.info.font_info.font.metrics(metrics_type);
         let start_corner = LogicalVec2 {
             inline: self.current_state.inline_advance,
             block: self.current_state.baseline_offset -
@@ -578,12 +586,13 @@ impl LineItemLayout<'_, '_> {
         let content_rect = LogicalRect {
             start_corner,
             size: LogicalVec2 {
-                block: font_metrics.line_gap,
+                block: font_metrics.line_height,
                 inline: inline_advance,
             },
         };
 
-        let font_key = text_item.info.font_info.font.key(
+        let font = text_item.info.font_info.font.clone();
+        let font_key = font.key(
             self.layout.layout_context.painter_id,
             &self.layout.layout_context.font_context,
         );
@@ -593,9 +602,9 @@ impl LineItemLayout<'_, '_> {
             .fragments_and_logical_rect
             .push(FragmentAndLogicalRect::new(
                 Fragment::Text(Arc::new(TextFragment {
-                    base: BaseFragment::new(text_item.base_fragment_info, PhysicalRect::zero()),
+                    base: BaseFragment::new(text_item.base_fragment_info, PhysicalSize::zero()),
                     run_data: text_item.text_fragment_run_data,
-                    font_metrics: font_metrics.clone(),
+                    font,
                     font_key,
                     glyphs: text_item.text,
                     justification_adjustment: self.justification_adjustment,

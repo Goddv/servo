@@ -51,7 +51,7 @@ use webgpu_traits::{WebGPU, WebGPUAdapterResponse};
 use crate::structured_data::{BroadcastChannelMsg, StructuredSerializedData};
 use crate::{
     LogEntry, MessagePortMsg, PortMessageTask, PortTransferInfo, SessionHistoryTraversalRequest,
-    WindowSizeType,
+    SharedWorkerConnect, WindowSizeType,
 };
 
 pub type ScriptToConstellationSender =
@@ -103,7 +103,7 @@ pub enum ServiceWorkerManagerMsg {
 
 /// <https://w3c.github.io/ServiceWorker/#dfn-state>
 /// A service worker has an associated state, which is one of:
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub enum ServiceWorkerState {
     /// "parsed".
     /// It is initially "parsed".
@@ -676,6 +676,7 @@ pub enum ConstellationInterest {
 /// Messages from the script to the constellation.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum ScriptToConstellationMessage {
+    ConnectSharedWorker(Box<SharedWorkerConnect>),
     ServiceWorkerStateUpdateDone(ServiceWorkerId, PipelineId),
     ServiceWorkerAlgorithm(ServiceWorkerAlgorithm),
     /// Request to complete the transfer of a set of ports to a router.
@@ -803,6 +804,7 @@ pub enum ScriptToConstellationMessage {
     /// aborted this indicates that the pipeline's `load` event has already been dispatched.
     LoadFinished {
         aborted: bool,
+        initial_about_blank: bool,
     },
     /// A new load has been requested, with an option to replace the current entry once loaded
     /// instead of adding a new entry.

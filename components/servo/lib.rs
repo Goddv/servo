@@ -44,6 +44,8 @@
 mod clipboard_delegate;
 #[cfg(feature = "gamepad")]
 mod gamepad_delegate;
+#[cfg(all(feature = "geolocation", target_os = "linux", not(target_env = "ohos")))]
+mod geoclue;
 mod geolocation_delegate;
 #[cfg(all(
     feature = "media-gstreamer",
@@ -67,9 +69,7 @@ pub use accesskit;
 pub use embedder_traits::user_contents::UserScript;
 pub use embedder_traits::{submit_resource_reader, *};
 pub use image::RgbaImage;
-pub use keyboard_types::{
-    Code, CompositionEvent, CompositionState, Key, KeyState, Location, Modifiers, NamedKey,
-};
+pub use keyboard_types::{Code, Key, KeyState, Location, Modifiers, NamedKey};
 pub use media::{
     GlApi as MediaGlApi, GlContext as MediaGlContext, NativeDisplay as MediaNativeDisplay,
 };
@@ -126,7 +126,7 @@ pub use crate::webview_delegate::{
     AlertDialog, AllowOrDenyRequest, AuthenticationRequest, BluetoothDeviceSelectionRequest,
     ColorPicker, ConfirmDialog, ContextMenu, CreateNewWebViewRequest, EmbedderControl, FilePicker,
     InputMethodControl, NavigationRequest, PermissionRequest, PromptDialog, SelectElement,
-    SimpleDialog, UnsupportedResponse, WebResourceLoad, WebViewDelegate,
+    SimpleDialog, TooltipControl, UnsupportedResponse, WebResourceLoad, WebViewDelegate,
 };
 
 #[cfg(feature = "webxr")]
