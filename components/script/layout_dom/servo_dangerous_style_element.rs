@@ -464,8 +464,32 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         self.element.namespace()
     }
 
-    fn query_container_size(&self, _display: &Display) -> Size2D<Option<app_units::Au>> {
-        todo!();
+    fn query_container_size(&self, display: &Display) -> Size2D<Option<app_units::Au>> {
+        // Size containment does not apply to elements without a principal box, inline
+        // boxes, tables, internal table and ruby boxes. An element in a `display: none`
+        // subtree may still hold its box from an earlier layout.
+        let in_display_none_subtree = || {
+            let mut ancestor = self.traversal_parent();
+            while let Some(element) = ancestor {
+                let display_none = element.borrow_data().is_some_and(|data| {
+                    data.styles
+                        .get_primary()
+                        .is_some_and(|style| style.get_box().display.is_none())
+                });
+                if display_none {
+                    return true;
+                }
+                ancestor = element.traversal_parent();
+            }
+            false
+        };
+        if !layout_api::is_eligible_for_size_containment(*display) || in_display_none_subtree() {
+            return Size2D::new(None, None);
+        }
+        self.element
+            .upcast::<Node>()
+            .layout_data()
+            .map_or(Size2D::new(None, None), |data| data.query_container_size())
     }
 
     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {

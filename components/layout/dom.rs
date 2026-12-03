@@ -4,15 +4,18 @@
 
 use std::cell::OnceCell;
 use std::marker::PhantomData;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use app_units::Au;
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
+use euclid::default::Size2D;
 use layout_api::{
     GenericLayoutDataTrait, LayoutDataTrait, LayoutElement, LayoutElementType, LayoutNode,
     LayoutNodeType as ScriptLayoutNodeType, NodeRenderingType, SVGElementData, SvgPaintOverrides,
     SvgPaintSnapshot, SvgRootPaint,
 };
 use malloc_size_of_derive::MallocSizeOf;
+use parking_lot::Mutex;
 use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
 use servo_base::text::{AssumeUnder4GB, RangeAny, Utf32CodeUnits};
@@ -135,6 +138,18 @@ impl InnerDOMLayoutData {
         let self_box = self.self_box.borrow();
         let layout_box = self_box.as_ref()?;
         layout_box.with_base(|base| callback(&base.fragments()))
+    }
+
+    /// The content-box size of this node's first box fragment from the last layout.
+    fn container_size(&self) -> Size2D<Option<Au>> {
+        self.with_fragments(|fragments| match fragments.first() {
+            Some(Fragment::Box(fragment) | Fragment::Float(fragment)) => {
+                let size = fragment.content_rect().size;
+                Size2D::new(Some(size.width), Some(size.height))
+            },
+            _ => Size2D::new(None, None),
+        })
+        .unwrap_or(Size2D::new(None, None))
     }
 
     fn repair_style(&self, node: &ServoLayoutNode, context: &SharedStyleContext) {
@@ -444,7 +459,43 @@ impl WeakLayoutBox {
 /// structure interior mutability, as we will need to mutate the layout data of
 /// non-mutable DOM nodes.
 #[derive(Default, MallocSizeOf)]
-pub struct DOMLayoutData(AtomicRefCell<InnerDOMLayoutData>);
+pub struct DOMLayoutData(
+    AtomicRefCell<InnerDOMLayoutData>,
+    /// The size most recently reported to a container size query, if any. Style threads
+    /// may query the same container concurrently.
+    #[ignore_malloc_size_of = "Plain data"]
+    Mutex<Option<Size2D<Option<Au>>>>,
+);
+
+/// Counts container size queries so that layout can tell whether a style traversal
+/// evaluated any. Other documents may also bump it; that only costs an extra check.
+pub(crate) static CONTAINER_SIZE_QUERY_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+impl DOMLayoutData {
+    /// If a container size query used this box and its size has since changed in a
+    /// selected axis, forget the queried size and return true.
+    pub(crate) fn take_changed_container_size(
+        &self,
+        eligible: bool,
+        width: bool,
+        height: bool,
+    ) -> bool {
+        let mut queried = self.1.lock();
+        let Some(old) = *queried else {
+            return false;
+        };
+        let new = if eligible {
+            self.0.borrow().container_size()
+        } else {
+            Size2D::new(None, None)
+        };
+        if (width && old.width != new.width) || (height && old.height != new.height) {
+            *queried = None;
+            return true;
+        }
+        false
+    }
+}
 
 // The implementation of this trait allows the data to be stored in the DOM.
 impl LayoutDataTrait for DOMLayoutData {}
@@ -492,6 +543,13 @@ impl GenericLayoutDataTrait for DOMLayoutData {
                 Some(independent_formatting_context.set_selection(selected))
             })
             .unwrap_or(false)
+    }
+
+    fn query_container_size(&self) -> Size2D<Option<Au>> {
+        let size = self.0.borrow().container_size();
+        *self.1.lock() = Some(size);
+        CONTAINER_SIZE_QUERY_COUNT.fetch_add(1, Ordering::Relaxed);
+        size
     }
 
     fn rendered_text(&self, range: RangeAny<Utf32CodeUnits>) -> Option<String> {

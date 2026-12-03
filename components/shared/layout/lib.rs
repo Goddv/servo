@@ -111,9 +111,35 @@ pub trait GenericLayoutDataTrait: Any + MallocSizeOfTrait + Send + Sync + 'stati
     /// Get the text rendered by this node, if it is a `CharacterData` node and produces
     /// a `TextRun` in the box tree.
     fn rendered_text(&self, range: RangeAny<Utf32CodeUnits>) -> Option<String>;
+
+    /// Return the content-box size of this element's box from the most recent layout, for
+    /// use in container size queries. Layout remembers the size it reported, so that it can
+    /// restyle the container's descendants if the size changes during the next layout.
+    fn query_container_size(&self) -> euclid::default::Size2D<Option<Au>>;
 }
 
 pub trait LayoutDataTrait: GenericLayoutDataTrait + Default {}
+
+/// Whether size containment, and so a container size query, can apply to an element with
+/// this `display`. It does not apply to elements without a principal box, non-atomic
+/// inline boxes, tables, or internal table and ruby boxes.
+pub fn is_eligible_for_size_containment(display: style::values::computed::Display) -> bool {
+    use style::values::specified::box_::{DisplayInside, DisplayOutside};
+    match (display.outside(), display.inside()) {
+        (DisplayOutside::InternalTable | DisplayOutside::InternalRuby, _) => false,
+        (DisplayOutside::Inline, DisplayInside::Flow) => false,
+        (_, DisplayInside::Flow) => true,
+        (
+            _,
+            DisplayInside::FlowRoot |
+            DisplayInside::Flex |
+            DisplayInside::Grid |
+            DisplayInside::GridLanes |
+            DisplayInside::WebkitBox,
+        ) => true,
+        _ => false,
+    }
+}
 pub type GenericLayoutData = dyn GenericLayoutDataTrait;
 
 #[derive(Default, MallocSizeOf)]
