@@ -7,7 +7,8 @@ use std::cell::LazyCell;
 
 use atomic_refcell::{AtomicRef, AtomicRefCell};
 use dom_struct::dom_struct;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
+use layout_api::TextHighlight;
 use script_bindings::codegen::InheritTypes::{CharacterDataTypeId, NodeTypeId, TextTypeId};
 use servo_base::text::{AssumeUnder4GB, RangeAny, Utf16CodeUnits, Utf32CodeUnits};
 
@@ -36,6 +37,9 @@ pub(crate) struct CharacterData {
     node: Node,
     #[no_trace]
     data: AtomicRefCell<String>,
+    /// Ranges of this text painted as highlights, such as matches found in the page.
+    #[no_trace]
+    highlights: AtomicRefCell<Vec<TextHighlight>>,
 }
 
 impl CharacterData {
@@ -43,6 +47,7 @@ impl CharacterData {
         CharacterData {
             node: Node::new_inherited(document),
             data: AtomicRefCell::new(String::from(data)),
+            highlights: Default::default(),
         }
     }
 
@@ -83,6 +88,8 @@ impl CharacterData {
     }
 
     fn content_changed(&self, cx: &mut JSContext) {
+        // Highlighted offsets no longer describe the new text.
+        self.highlights.safe_borrow_mut(cx.no_gc()).clear();
         let node = self.upcast::<Node>();
         node.dirty(cx.no_gc(), NodeDamage::Other);
 
@@ -118,6 +125,36 @@ impl CharacterData {
             .is_some_and(|layout_data| {
                 layout_data.set_text_run_selection(new_range, new_paints_caret)
             })
+    }
+
+    /// Paint `highlights` behind this text. Returns whether a new display list is
+    /// enough to show them; otherwise the node has been marked for layout.
+    pub(crate) fn set_highlights(&self, no_gc: &NoGC, highlights: Vec<TextHighlight>) -> bool {
+        let unchanged = {
+            let current = self.highlights.borrow();
+            current.len() == highlights.len() &&
+                current
+                    .iter()
+                    .zip(&highlights)
+                    .all(|(old, new)| old.range == new.range && old.color == new.color)
+        };
+        if unchanged {
+            return false;
+        }
+        *self.highlights.safe_borrow_mut(no_gc) = highlights;
+        let updated = self
+            .upcast::<Node>()
+            .layout_data()
+            .borrow()
+            .as_ref()
+            .is_some_and(|layout_data| {
+                layout_data.set_text_run_highlights(&self.highlights.borrow())
+            });
+        if !updated {
+            self.upcast::<Node>()
+                .dirty(no_gc, NodeDamage::ContentOrHeritage);
+        }
+        updated
     }
 
     /// Returns the rendered text for this [`CharacterData`].
@@ -351,6 +388,11 @@ impl<'dom> LayoutDom<'dom, CharacterData> {
     #[inline]
     pub(crate) fn data_for_layout(self) -> AtomicRef<'dom, str> {
         AtomicRef::map(self.unsafe_get().data.borrow(), |data| &**data)
+    }
+
+    #[inline]
+    pub(crate) fn highlights_for_layout(self) -> Vec<TextHighlight> {
+        self.unsafe_get().highlights.borrow().clone()
     }
 }
 

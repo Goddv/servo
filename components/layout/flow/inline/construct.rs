@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use atomic_refcell::AtomicRefCell;
 use icu_properties::CodePointMapData;
 use icu_properties::props::BidiClass;
-use layout_api::LayoutNode;
+use layout_api::{LayoutNode, TextHighlight};
 use servo_base::text::{AssumeUnder4GB, RangeAny, Utf8CodeUnits, Utf32CodeUnits};
 use style::computed_values::direction::T as Direction;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
@@ -332,14 +332,14 @@ impl InlineFormattingContextBuilder {
     ) -> bool {
         let selection = info.node.text_node_selection();
         if !self.should_process_first_letter || !container_info.pseudo_element_chain().is_empty() {
-            self.push_text(text, info, selection);
+            self.push_text(text, info, selection, info.node.text_node_highlights());
             return false;
         }
 
         let Some(first_letter_info) =
             container_info.with_pseudo_element(layout_context, PseudoElement::FirstLetter)
         else {
-            self.push_text(text, info, selection);
+            self.push_text(text, info, selection, info.node.text_node_highlights());
             return false;
         };
 
@@ -366,6 +366,7 @@ impl InlineFormattingContextBuilder {
                 Cow::Borrowed(&text[leading_whitespace_range]).into(),
                 info,
                 leading_whitespace_selection_range,
+                Vec::new(),
             );
         }
 
@@ -387,6 +388,7 @@ impl InlineFormattingContextBuilder {
             first_letter_text.into(),
             &first_letter_info,
             first_letter_selection_range,
+            Vec::new(),
         );
         self.end_inline_box();
         self.should_process_first_letter = false;
@@ -403,6 +405,7 @@ impl InlineFormattingContextBuilder {
             Cow::Borrowed(&text[first_letter_range.end..]).into(),
             info,
             remaining_selection_range,
+            Vec::new(),
         );
 
         true
@@ -413,6 +416,7 @@ impl InlineFormattingContextBuilder {
         text: BoxTreeString<'dom>,
         info: &NodeAndStyleInfo<'dom>,
         selection: Option<RangeAny<Utf32CodeUnits>>,
+        highlights: Vec<TextHighlight>,
     ) {
         let mut offset_map = self.offset_map.borrow_mut();
         let original_size_before = offset_map.total_original_size();
@@ -493,6 +497,7 @@ impl InlineFormattingContextBuilder {
                 character_range_in_ifc_text: new_character_range,
                 original_offset: original_size_before,
                 selection: AtomicRefCell::new(selection),
+                highlights: AtomicRefCell::new(highlights),
                 needs_caret_placeholder,
                 paints_caret: info.node.text_node_paints_caret().into(),
                 offset_map: self.offset_map.clone(),

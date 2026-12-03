@@ -59,7 +59,7 @@ use js::jsapi::{GCReason, JSContext as UnsafeJSContext};
 use js::jsval::UndefinedValue;
 use js::rust::ParentRuntime;
 use js::rust::wrappers2::{JS_AddInterruptCallback, JS_GC, SetWindowProxyClass};
-use layout_api::{LayoutConfig, LayoutFactory, RestyleReason, ScriptThreadFactory};
+use layout_api::{LayoutConfig, LayoutFactory, RestyleReason, ScriptThreadFactory, TextHighlight};
 use media::WindowGLContext;
 use metrics::MAX_TASK_NS;
 use net_traits::blob_url_store::UrlWithBlobClaim;
@@ -92,6 +92,7 @@ use servo_base::id::{
     BrowsingContextId, HistoryStateId, PipelineId, PipelineNamespace, ScriptEventLoopId,
     ServiceWorkerId, WebViewId, WorkerId,
 };
+use servo_base::text::{RangeAny, Utf16CodeUnits};
 use servo_base::threadboost::{BoostAffinity, ThreadPriority};
 use servo_base::{Epoch, generic_channel};
 #[cfg(feature = "webgl")]
@@ -128,12 +129,13 @@ use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::NavigatorBinding::NavigatorMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::conversions::{
-    ConversionResult, FromJSValConvertible, StringificationBehavior,
+    ConversionResult, FromJSValConvertible, StringificationBehavior, get_property_jsval,
 };
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::{LivePromiseReferences, Trusted};
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::characterdata::CharacterData;
 use crate::dom::csp::{CspReporting, GlobalCspReporting, Violation};
 use crate::dom::customelementregistry::{
     CallbackReaction, CustomElementDefinition, CustomElementReactionStack,
@@ -145,6 +147,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmliframeelement::{HTMLIFrameElement, IframeContext, ProcessingMode};
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::{Node, NodeTraits};
+use crate::dom::range::Range;
 use crate::dom::servoparser::{ParserContext, ServoParser};
 #[cfg(feature = "devtools")]
 use crate::dom::types::DebuggerGlobalScope;
@@ -4645,12 +4648,94 @@ impl ScriptThread {
             return;
         };
 
+        if return_value.is_object() {
+            self.apply_text_highlights(cx, webview_id, return_value.handle());
+        }
+
         let result = jsval_to_webdriver(cx, global_scope, return_value.handle());
         let _ = self.senders.pipeline_to_constellation_sender.send((
             webview_id,
             pipeline_id,
             ScriptToConstellationMessage::FinishJavaScriptEvaluation(evaluation_id, result),
         ));
+    }
+
+    /// When the result of script the embedder evaluated has a `textHighlights` array of
+    /// ranges, each within one text node, and a `textHighlightColors` array of RGBA
+    /// components from 0 to 1, four for each range, those replace the highlights painted
+    /// in the WebView's documents on this thread. Find in page uses this. Defining both
+    /// as non-enumerable properties keeps them out of the evaluation's result.
+    fn apply_text_highlights(
+        &self,
+        cx: &mut JSContext,
+        webview_id: WebViewId,
+        value: js::rust::HandleValue,
+    ) {
+        rooted!(&in(cx) let object = value.to_object());
+        rooted!(&in(cx) let mut ranges = UndefinedValue());
+        rooted!(&in(cx) let mut colors = UndefinedValue());
+        if get_property_jsval(cx, object.handle(), c"textHighlights", ranges.handle_mut()).is_err() ||
+            ranges.is_undefined() ||
+            get_property_jsval(
+                cx,
+                object.handle(),
+                c"textHighlightColors",
+                colors.handle_mut(),
+            )
+            .is_err()
+        {
+            return;
+        }
+        let Ok(ConversionResult::Success(ranges)) =
+            Vec::<DomRoot<Range>>::from_jsval(cx, ranges.handle(), ())
+        else {
+            return;
+        };
+        let Ok(ConversionResult::Success(colors)) = Vec::<f64>::from_jsval(cx, colors.handle(), ())
+        else {
+            return;
+        };
+
+        let mut documents: Vec<_> = self
+            .documents
+            .borrow()
+            .iter()
+            .filter(|(_, document)| document.webview_id() == webview_id)
+            .map(|(_, document)| (document, Vec::new()))
+            .collect();
+        for (range, color) in ranges.iter().zip(colors.chunks_exact(4)) {
+            let node = range.start_container();
+            if node != range.end_container() {
+                continue;
+            }
+            let Some(text) = node.downcast::<CharacterData>() else {
+                continue;
+            };
+            let highlight = {
+                let data = text.data();
+                let start = Utf16CodeUnits(range.start_offset()).to_utf32_code_units_in(&data);
+                let end = Utf16CodeUnits(range.end_offset()).to_utf32_code_units_in(&data);
+                TextHighlight {
+                    range: RangeAny::new(Some(start), Some(end)),
+                    color: webrender_api::ColorF::new(
+                        color[0] as f32,
+                        color[1] as f32,
+                        color[2] as f32,
+                        color[3] as f32,
+                    ),
+                }
+            };
+            let owner = node.owner_doc();
+            if let Some((_, list)) = documents
+                .iter_mut()
+                .find(|(document, _)| *document == owner)
+            {
+                list.push((DomRoot::from_ref(text), highlight));
+            }
+        }
+        for (document, list) in documents {
+            document.set_text_highlights(cx.no_gc(), list);
+        }
     }
 
     fn handle_refresh_cursor(&self, cx: &mut JSContext, pipeline_id: PipelineId) {

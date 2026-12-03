@@ -12,7 +12,7 @@ use euclid::default::Size2D;
 use layout_api::{
     GenericLayoutDataTrait, LayoutDataTrait, LayoutElement, LayoutElementType, LayoutNode,
     LayoutNodeType as ScriptLayoutNodeType, NodeRenderingType, SVGElementData, SvgPaintOverrides,
-    SvgPaintSnapshot, SvgRootPaint,
+    SvgPaintSnapshot, SvgRootPaint, TextHighlight,
 };
 use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::Mutex;
@@ -526,6 +526,23 @@ impl GenericLayoutDataTrait for DOMLayoutData {
                 .run_data
                 .paints_caret
                 .store(new_paints_caret, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn set_text_run_highlights(&self, highlights: &[TextHighlight]) -> bool {
+        let inner = self.0.borrow();
+        if inner
+            .pseudo_boxes
+            .iter()
+            .any(|pseudo_box| matches!(pseudo_box.pseudo, PseudoElement::FirstLetter))
+        {
+            return false;
+        }
+        if let Some(LayoutBox::Text(text_run)) = &*inner.self_box.borrow() {
+            *text_run.borrow().run_data.highlights.borrow_mut() = highlights.to_vec();
             true
         } else {
             false

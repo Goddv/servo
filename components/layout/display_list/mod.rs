@@ -1268,6 +1268,7 @@ impl Fragment {
             );
         }
 
+        Self::build_display_list_for_text_highlights(fragment, builder, state, line_box_rect);
         Self::build_display_list_for_text_selection(fragment, builder, state, line_box_rect);
 
         for decoration in [
@@ -1522,6 +1523,79 @@ impl Fragment {
                 do_aa: true,
             }),
         );
+    }
+
+    /// Paint the highlighted ranges of a text run, such as matches found in the page,
+    /// behind its text. Like the selection below, this does not yet handle vertical or
+    /// right-to-left text.
+    fn build_display_list_for_text_highlights(
+        fragment: &TextFragment,
+        builder: &mut DisplayListBuilder<'_>,
+        state: &TraversalState,
+        line_box_rect: &PhysicalRect<Au>,
+    ) {
+        let run_data = &fragment.run_data;
+        let highlights = run_data.highlights.borrow();
+        if highlights.is_empty() || fragment.is_empty_for_text_cursor {
+            return;
+        }
+        let parent_style = fragment.style();
+        let fragment_rect = fragment.base.rect();
+        for highlight in highlights.iter() {
+            let range = run_data.map_dom_range_to_transformed_range(highlight.range);
+            if range.is_empty() ||
+                fragment.character_range_in_dom_node.start >= range.end ||
+                fragment.character_range_in_dom_node.end <= range.start
+            {
+                continue;
+            }
+
+            let mut current_character_index = fragment.character_range_in_dom_node.start;
+            let mut current_advance = Au::zero();
+            let mut start_advance = None;
+            let mut end_advance = None;
+            'glyphs: for glyph_store in fragment.glyphs.iter() {
+                let glyph_store_character_count = glyph_store.character_count();
+                if current_character_index + glyph_store_character_count < range.start {
+                    current_advance += glyph_store.total_advance() +
+                        (fragment.justification_adjustment *
+                            glyph_store.total_word_separators() as i32);
+                    current_character_index += glyph_store_character_count;
+                    continue;
+                }
+                for glyph in glyph_store.glyphs() {
+                    if current_character_index >= range.end {
+                        break 'glyphs;
+                    }
+                    if current_character_index >= range.start {
+                        start_advance = start_advance.or(Some(current_advance));
+                    }
+                    current_character_index += glyph.character_count();
+                    current_advance += glyph.advance();
+                    if glyph.char_is_word_separator() {
+                        current_advance += fragment.justification_adjustment;
+                    }
+                    if current_character_index <= range.end {
+                        end_advance = Some(current_advance);
+                    }
+                }
+            }
+            let (Some(start_x), Some(end_x)) = (start_advance, end_advance) else {
+                continue;
+            };
+            if end_x <= start_x {
+                continue;
+            }
+
+            let origin = state.origin + fragment_rect.origin.to_vector();
+            let rect = Rect::new(
+                Point2D::new(origin.x + start_x, line_box_rect.min_y()),
+                Size2D::new(end_x - start_x, line_box_rect.height()),
+            )
+            .to_webrender();
+            let common = builder.common_properties(state, rect, &parent_style);
+            builder.wr().push_rect(&common, rect, highlight.color);
+        }
     }
 
     // TODO: This caret/text selection implementation currently does not account for vertical text

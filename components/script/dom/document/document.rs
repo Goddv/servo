@@ -40,7 +40,7 @@ use js::realm::CurrentRealm;
 use js::rust::{HandleObject, HandleValue};
 use layout_api::{
     ContainerTimingRecord, LCPCandidate, PendingRestyle, ReflowGoal, ReflowPhasesRun,
-    ReflowStatistics, RestyleReason, ScrollContainerQueryFlags, TrustedNodeAddress,
+    ReflowStatistics, RestyleReason, ScrollContainerQueryFlags, TextHighlight, TrustedNodeAddress,
 };
 use malloc_size_of::MallocSizeOfOps;
 use metrics::{InteractiveFlag, InteractiveWindow, ProgressiveWebMetrics};
@@ -142,6 +142,7 @@ use crate::dom::bindings::trace::{HashMapTracedValues, NoTrace};
 use crate::dom::bindings::weakref::DOMTracker;
 use crate::dom::bindings::xmlname::matches_name_production;
 use crate::dom::cdatasection::CDATASection;
+use crate::dom::characterdata::CharacterData;
 use crate::dom::comment::Comment;
 use crate::dom::compositionevent::CompositionEvent;
 use crate::dom::css::cssstylesheet::CSSStyleSheet;
@@ -176,10 +177,10 @@ use crate::dom::focusevent::FocusEvent;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::hashchangeevent::HashChangeEvent;
 use crate::dom::history::History;
+use crate::dom::html::htmlallcollection::HTMLAllCollection;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlareaelement::HTMLAreaElement;
 use crate::dom::html::htmlbaseelement::HTMLBaseElement;
-use crate::dom::html::htmlallcollection::HTMLAllCollection;
 use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlembedelement::HTMLEmbedElement;
@@ -631,6 +632,8 @@ pub(crate) struct Document {
     /// A set of dirty HTML canvas elements that need their WebRender images updated the
     /// next time the rendering is updated.
     dirty_canvases: DomRefCell<Vec<Dom<HTMLCanvasElement>>>,
+    /// Text nodes with highlights painted in them, such as matches found in the page.
+    highlighted_text: DomRefCell<Vec<Dom<CharacterData>>>,
     /// Whether or not animated images need to have their contents updated.
     has_pending_animated_image_update: Cell<bool>,
     /// <https://w3c.github.io/slection-api/#dfn-selection>
@@ -3399,6 +3402,45 @@ impl Document {
     /// Whether or not this [`Document`] needs a rendering update, due to changed
     /// contents or pending events. This is used to decide whether or not to schedule
     /// a call to the "update the rendering" algorithm.
+    /// Replace the highlights painted in this document's text with `highlights`, each
+    /// within one text node.
+    pub(crate) fn set_text_highlights(
+        &self,
+        no_gc: &NoGC,
+        highlights: Vec<(DomRoot<CharacterData>, TextHighlight)>,
+    ) {
+        let mut grouped: Vec<(DomRoot<CharacterData>, Vec<TextHighlight>)> = Vec::new();
+        for (text, highlight) in highlights {
+            match grouped
+                .iter_mut()
+                .rev()
+                .find(|(known, _)| std::ptr::eq(&**known, &*text))
+            {
+                Some((_, list)) => list.push(highlight),
+                None => grouped.push((text, vec![highlight])),
+            }
+        }
+
+        let mut display_list = false;
+        let previous = std::mem::take(&mut *self.highlighted_text.borrow_mut());
+        for text in previous {
+            if !grouped
+                .iter()
+                .any(|(known, _)| std::ptr::eq(&**known, &*text))
+            {
+                display_list |= text.set_highlights(no_gc, Vec::new());
+            }
+        }
+        let mut highlighted = self.highlighted_text.borrow_mut();
+        for (text, list) in grouped {
+            display_list |= text.set_highlights(no_gc, list);
+            highlighted.push(Dom::from_ref(&*text));
+        }
+        if display_list {
+            self.window().layout().set_needs_new_display_list();
+        }
+    }
+
     pub(crate) fn needs_rendering_update(&self, no_gc: &NoGC) -> bool {
         if !self.is_fully_active() {
             return false;
@@ -4496,6 +4538,7 @@ impl Document {
             shadow_roots_styles_changed: Cell::new(false),
             media_controls: DomRefCell::new(HashMap::new()),
             dirty_canvases: DomRefCell::new(Default::default()),
+            highlighted_text: DomRefCell::new(Default::default()),
             has_pending_animated_image_update: Cell::new(false),
             selection: MutNullableDom::new(None),
             timeline: Dom::from_ref(timeline),
@@ -6816,7 +6859,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-all>
     fn All(&self, cx: &mut JSContext) -> DomRoot<HTMLAllCollection> {
-        self.all.or_init(|| HTMLAllCollection::new(cx, &self.window, self.upcast()))
+        self.all
+            .or_init(|| HTMLAllCollection::new(cx, &self.window, self.upcast()))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-images>

@@ -27,6 +27,7 @@ use style::selector_parser::PseudoElement;
 
 use super::ServoLayoutElement;
 use crate::dom::bindings::root::LayoutDom;
+use crate::dom::characterdata::CharacterData;
 use crate::dom::element::Element;
 use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
@@ -259,6 +260,16 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
         }
 
         self.node.selection_for_text_node()
+    }
+
+    fn text_node_highlights(&self) -> Vec<layout_api::TextHighlight> {
+        if !self.pseudo_element_chain.is_empty() {
+            return Vec::new();
+        }
+        self.node
+            .downcast::<CharacterData>()
+            .map(|text| text.highlights_for_layout())
+            .unwrap_or_default()
     }
 
     fn text_node_paints_caret(&self) -> bool {

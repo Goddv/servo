@@ -94,6 +94,15 @@ use webrender_api::{ExternalScrollId, ImageKey};
 
 pub use crate::writing_mode_ext::WritingModeExt;
 
+/// A range of a text node painted behind its text in a colour of its own, such as
+/// a match found in the page. Offsets are counted in `char`s of the node's text.
+#[derive(Clone, Copy, Debug, MallocSizeOf)]
+pub struct TextHighlight {
+    pub range: RangeAny<Utf32CodeUnits>,
+    #[ignore_malloc_size_of = "Plain colour"]
+    pub color: webrender_api::ColorF,
+}
+
 pub trait GenericLayoutDataTrait: Any + MallocSizeOfTrait + Send + Sync + 'static {
     fn as_any(&self) -> &dyn Any;
 
@@ -107,6 +116,9 @@ pub trait GenericLayoutDataTrait: Any + MallocSizeOfTrait + Send + Sync + 'stati
     /// Set whether or not this node is selected when it is an element. Returns `true`
     /// if anything changed that requires a new display list.
     fn set_element_selection(&self, selected: bool) -> bool;
+
+    /// Returns whether `highlights` were successfully set on an existing text run
+    fn set_text_run_highlights(&self, highlights: &[TextHighlight]) -> bool;
 
     /// Get the text rendered by this node, if it is a `CharacterData` node and produces
     /// a `TextRun` in the box tree.
@@ -269,11 +281,11 @@ impl SvgPaintOverrides {
             })
             .then(|| svg.stroke_dashoffset.to_css_string());
 
-        if fill.is_none()
-            && stroke.is_none()
-            && width.is_none()
-            && dash_array.is_none()
-            && dash_offset.is_none()
+        if fill.is_none() &&
+            stroke.is_none() &&
+            width.is_none() &&
+            dash_array.is_none() &&
+            dash_offset.is_none()
         {
             return None;
         }
