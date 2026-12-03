@@ -1631,17 +1631,30 @@ impl InlineFormattingContextLayout<'_> {
         };
 
         let ceiling = self.current_line_block_start_considering_placement_among_floats();
+        let can_wrap = self.root_nesting_level.style.get_inherited_text().text_wrap_mode ==
+            TextWrapMode::Wrap ||
+            self.text_wrap_mode == TextWrapMode::Wrap;
         let mut placement = PlacementAmongFloats::new(
             &sequential_layout_state.floats,
             ceiling + ifc_offset_in_float_container.block,
             LogicalVec2 {
-                inline: potential_line_size.inline,
+                // A non-wrapping line overflows beside a leading float instead of
+                // moving down to make room for the full line.
+                inline: if can_wrap {
+                    potential_line_size.inline
+                } else {
+                    Au::zero()
+                },
                 block: potential_line_size.block,
             },
             &PaddingBorderMargin::zero(),
         );
 
-        let mut placement_rect = placement.place();
+        let mut placement_rect = if can_wrap {
+            placement.place()
+        } else {
+            placement.place_allowing_inline_overflow()
+        };
         placement_rect.start_corner -= ifc_offset_in_float_container;
         placement_rect
     }

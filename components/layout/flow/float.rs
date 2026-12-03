@@ -191,12 +191,12 @@ impl<'a> PlacementAmongFloats<'a> {
         inline_end - inline_start
     }
 
-    fn try_place_once(&mut self) -> Option<LogicalRect<Au>> {
+    fn try_place_once(&mut self, allow_inline_overflow: bool) -> Option<LogicalRect<Au>> {
         assert!(!self.current_bands.is_empty());
         self.accumulate_enough_bands_for_block_size();
         let (inline_start, inline_end) = self.calculate_inline_start_and_end();
         let available_inline_size = inline_end - inline_start;
-        if available_inline_size < self.object_size.inline {
+        if !allow_inline_overflow && available_inline_size < self.object_size.inline {
             return None;
         }
         Some(LogicalRect {
@@ -205,7 +205,11 @@ impl<'a> PlacementAmongFloats<'a> {
                 block: self.top_of_bands().unwrap(),
             },
             size: LogicalVec2 {
-                inline: available_inline_size,
+                inline: if allow_inline_overflow {
+                    available_inline_size.max(Au::zero())
+                } else {
+                    available_inline_size
+                },
                 block: self.current_bands_height(),
             },
         })
@@ -228,7 +232,7 @@ impl<'a> PlacementAmongFloats<'a> {
     pub(crate) fn place(&mut self) -> LogicalRect<Au> {
         debug_assert!(self.has_bands_or_at_end());
         while !self.current_bands.is_empty() {
-            if let Some(result) = self.try_place_once() {
+            if let Some(result) = self.try_place_once(false) {
                 return result;
             }
             self.pop_front_band_ensuring_has_bands_or_at_end();
@@ -250,6 +254,14 @@ impl<'a> PlacementAmongFloats<'a> {
                 block: MAX_AU,
             },
         }
+    }
+
+    /// Place content beside floats even when their inline edges leave no room.
+    pub(crate) fn place_allowing_inline_overflow(&mut self) -> LogicalRect<Au> {
+        if self.current_bands.is_empty() {
+            return self.place();
+        }
+        self.try_place_once(true).unwrap()
     }
 
     /// After placing an object with `height: auto` (and using the minimum inline and
