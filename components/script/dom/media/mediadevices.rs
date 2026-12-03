@@ -5,7 +5,10 @@
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::realm::CurrentRealm;
+use js::rust::HandleObject;
+use script_bindings::interfaces::MediaDevicesHelpers;
 use script_bindings::reflector::reflect_dom_object;
+use servo_config::pref;
 use servo_media::ServoMedia;
 use servo_media::streams::MediaStreamType;
 use servo_media::streams::capture::{Constrain, ConstrainRange, MediaTrackConstraintSet};
@@ -30,6 +33,12 @@ use crate::dom::promise::{Promise, RootedPromise};
 #[dom_struct]
 pub(crate) struct MediaDevices {
     eventtarget: EventTarget,
+}
+
+impl MediaDevicesHelpers for MediaDevices {
+    fn is_enabled(_: &mut JSContext, _: HandleObject) -> bool {
+        pref!(dom_webrtc_enabled) && pref!(dom_media_devices_enabled)
+    }
 }
 
 impl MediaDevices {

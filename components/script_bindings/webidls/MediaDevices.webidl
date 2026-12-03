@@ -4,16 +4,14 @@
 
 // https://w3c.github.io/mediacapture-main/#dom-mediadevices
 
-[Exposed=Window,
-SecureContext, Pref="dom_webrtc_enabled"]
+[Exposed=Window, SecureContext, Func="MediaDevices::is_enabled"]
 interface MediaDevices : EventTarget {
     //                attribute EventHandler ondevicechange;
     Promise<sequence<MediaDeviceInfo>> enumerateDevices();
 };
 
 partial interface Navigator {
-    // [SameObject, SecureContext]
-    [Pref="dom_webrtc_enabled"] readonly        attribute MediaDevices mediaDevices;
+    [SecureContext, Func="MediaDevices::is_enabled"] readonly attribute MediaDevices mediaDevices;
 };
 
 partial interface MediaDevices {

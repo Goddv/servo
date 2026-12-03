@@ -259,6 +259,8 @@ pub struct Preferences {
     pub dom_webgl2_enabled: bool,
     // feature: WebRTC | #41396 | Web/API/WebRTC_API
     pub dom_webrtc_enabled: bool,
+    /// Allow WebRTC builds to expose device enumeration and capture.
+    pub dom_media_devices_enabled: bool,
     // feature: WebRTC Transceiver | #41396 | Web/API/RTCRtpTransceiver
     pub dom_webrtc_transceiver_enabled: bool,
     pub dom_webxr_enabled: bool,
@@ -537,6 +539,7 @@ impl Preferences {
             dom_webgpu_wgpu_backend: String::new(),
             dom_media_source_enabled: false,
             dom_webrtc_enabled: false,
+            dom_media_devices_enabled: true,
             dom_webrtc_transceiver_enabled: false,
             dom_webxr_enabled: true,
             dom_webxr_first_person_observer_view: false,
