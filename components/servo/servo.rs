@@ -683,6 +683,13 @@ impl ServoInner {
                     webview.set_load_status(load_status);
                 }
             },
+            EmbedderMsg::NotifyLoadFailed(webview_id, url, failure) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview
+                        .delegate()
+                        .notify_load_failed(webview, url.into_url(), failure);
+                }
+            },
             EmbedderMsg::NotifyFullscreenStateChanged(webview_id, fullscreen) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview

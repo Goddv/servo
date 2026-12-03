@@ -9,10 +9,11 @@ use embedder_traits::{
     AlertResponse, AllowOrDeny, AuthenticationResponse, BluetoothDeviceDescription,
     ConfirmResponse, ConsoleLogLevel, ContextMenuAction, ContextMenuElementInformation,
     ContextMenuItem, Cursor, EmbedderControlId, EmbedderControlResponse, FilePickerRequest,
-    FilterPattern, InputEventId, InputEventResult, InputMethodType, LoadStatus, MediaSessionEvent,
-    NewWebViewDetails, Notification, PermissionFeature, PromptResponse, RgbColor, ScreenGeometry,
-    SelectElementOptionOrOptgroup, SelectElementRequest, SimpleDialogRequest, TraversalId,
-    WebResourceRequest, WebResourceResponse, WebResourceResponseMsg,
+    FilterPattern, InputEventId, InputEventResult, InputMethodType, LoadFailure, LoadStatus,
+    MediaSessionEvent, NewWebViewDetails, Notification, PermissionFeature, PromptResponse,
+    RgbColor, ScreenGeometry, SelectElementOptionOrOptgroup, SelectElementRequest,
+    SimpleDialogRequest, TraversalId, WebResourceRequest, WebResourceResponse,
+    WebResourceResponseMsg,
 };
 use paint_api::rendering_context::RenderingContext;
 use servo_base::generic_channel::{GenericCallback, GenericSender, SendError};
@@ -952,6 +953,9 @@ pub trait WebViewDelegate {
     /// The `LoadStatus` of the currently loading or loaded page in this [`WebView`] has changed. The new
     /// status can accessed via [`WebView::load_status`].
     fn notify_load_status_changed(&self, _webview: WebView, _status: LoadStatus) {}
+    /// The top-level page at `url` in this [`WebView`] failed to load, for the given reason.
+    /// The engine shows its own error page in its place; an embedder can show another.
+    fn notify_load_failed(&self, _webview: WebView, _url: Url, _failure: LoadFailure) {}
     /// The [`Cursor`] of the currently loaded page in this [`WebView`] has changed. The new
     /// cursor can be accessed via [`WebView::cursor`].
     fn notify_cursor_changed(&self, _webview: WebView, _cursor: Cursor) {}
@@ -1124,7 +1128,9 @@ impl std::fmt::Debug for UnsupportedResponse {
 
 impl UnsupportedResponse {
     pub fn is_pending(&self) -> bool {
-        self.responder.as_ref().is_some_and(|responder| !responder.is_closed())
+        self.responder
+            .as_ref()
+            .is_some_and(|responder| !responder.is_closed())
     }
 
     pub fn accept(&mut self) -> Option<crate::DownloadStream> {

@@ -1401,7 +1401,18 @@ impl NetworkError {
     }
 
     pub fn from_hyper_error(error: &HyperError, certificate: Option<CertificateDer>) -> Self {
-        let error_string = error.to_string();
+        // The client's own message is only its outermost layer, such as "client error
+        // (Connect)". Its causes say what actually happened, such as a DNS failure.
+        let mut error_string = error.to_string();
+        let mut source = std::error::Error::source(error);
+        while let Some(cause) = source {
+            let cause_string = cause.to_string();
+            if !error_string.contains(&cause_string) {
+                error_string.push_str(": ");
+                error_string.push_str(&cause_string);
+            }
+            source = cause.source();
+        }
         match certificate {
             Some(certificate) => NetworkError::SslValidation(error_string, certificate.to_vec()),
             _ => NetworkError::HttpError(error_string),
@@ -1538,8 +1549,8 @@ fn decode_extended_filename(value: &str) -> Option<String> {
     let _language = parts.next()?;
     let encoded = parts.next()?;
     for (index, byte) in encoded.bytes().enumerate() {
-        if byte == b'%'
-            && !encoded
+        if byte == b'%' &&
+            !encoded
                 .as_bytes()
                 .get(index + 1..index + 3)
                 .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))

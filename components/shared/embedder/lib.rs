@@ -518,6 +518,9 @@ pub enum EmbedderMsg {
     NotifyFullscreenStateChanged(WebViewId, bool),
     /// The [`LoadStatus`] of the Given `WebView` has changed.
     NotifyLoadStatusChanged(WebViewId, LoadStatus),
+    /// The top-level page of the `WebView` failed to load. The engine shows its own
+    /// error page in its place.
+    NotifyLoadFailed(WebViewId, ServoUrl, LoadFailure),
     /// Open dialog to select bluetooth device.
     GetSelectedBluetoothDevice(
         WebViewId,
@@ -838,6 +841,58 @@ pub enum LoadStatus {
     /// The current load was stopped, either by the embedder or by script on the page
     /// (for instance, by calling `window.stop()`).
     Stopped,
+}
+
+/// Why the top-level page of a `WebView` failed to load, as far as the network can
+/// tell. Embedders can use this to show their own error pages.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum LoadFailure {
+    /// The server's certificate could not be verified. Holds the TLS error.
+    Certificate(String),
+    /// The host name did not resolve.
+    HostNotFound(String),
+    /// Connecting to or hearing back from the server took too long.
+    TimedOut(String),
+    /// The server could not be reached, or it dropped the connection.
+    ConnectionFailed(String),
+    /// Any other network error, described for a person to read.
+    Other(String),
+}
+
+impl LoadFailure {
+    /// Classify a network error message, which includes the chain of causes from the
+    /// HTTP client and the operating system.
+    pub fn classify(message: &str) -> Self {
+        let lower = message.to_ascii_lowercase();
+        let has = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
+        if has(&[
+            "dns error",
+            "failed to lookup address",
+            "nodename nor servname",
+            "name or service not known",
+            "no address associated",
+            "no such host",
+        ]) {
+            LoadFailure::HostNotFound(message.to_owned())
+        } else if has(&["timed out", "timeout", "deadline has elapsed"]) {
+            LoadFailure::TimedOut(message.to_owned())
+        } else if has(&[
+            "connection refused",
+            "connection reset",
+            "connection aborted",
+            "network is unreachable",
+            "host is down",
+            "no route to host",
+            "connect error",
+            "client error (connect)",
+            "broken pipe",
+            "unexpected eof",
+        ]) {
+            LoadFailure::ConnectionFailed(message.to_owned())
+        } else {
+            LoadFailure::Other(message.to_owned())
+        }
+    }
 }
 
 /// Data that could be used to display a desktop notification to the end user

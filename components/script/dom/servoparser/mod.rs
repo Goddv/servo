@@ -18,6 +18,7 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use devtools_traits::ScriptToDevtoolsControlMsg;
 use dom_struct::dom_struct;
 use embedder_traits::resources::{self, Resource};
+use embedder_traits::{EmbedderMsg, LoadFailure};
 use encoding_rs::{Encoding, UTF_8};
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::tendril::StrTendril;
@@ -1554,6 +1555,28 @@ impl ParserContext {
         // navigationParams's navigable, navigationParams's id, navigationParams's navigation timing type,
         // and navigationParams's user involvement.
         if let Some(error) = error {
+            if document.window().is_top_level() {
+                let failure = match &error {
+                    NetworkError::SslValidation(reason, _) => {
+                        Some(LoadFailure::Certificate(reason.clone()))
+                    },
+                    NetworkError::HttpError(reason) | NetworkError::ResourceLoadError(reason) => {
+                        Some(LoadFailure::classify(reason))
+                    },
+                    NetworkError::ConnectionFailure => {
+                        Some(LoadFailure::ConnectionFailed(format!("{error:?}")))
+                    },
+                    NetworkError::LoadCancelled | NetworkError::Crash(..) => None,
+                    other => Some(LoadFailure::Other(format!("{other:?}"))),
+                };
+                if let Some(failure) = failure {
+                    document.send_to_embedder(EmbedderMsg::NotifyLoadFailed(
+                        document.webview_id(),
+                        self.url.clone(),
+                        failure,
+                    ));
+                }
+            }
             let page = match error {
                 NetworkError::SslValidation(reason, bytes) => {
                     let bytes_resource = resources::read_bytes(Resource::BadCertHTML);
