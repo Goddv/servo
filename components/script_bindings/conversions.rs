@@ -528,7 +528,7 @@ where
 }
 
 /// Returns whether `value` is an array-like object (Array, FileList,
-/// HTMLCollection, HTMLFormControlsCollection, HTMLOptionsCollection,
+/// HTMLAllCollection, HTMLCollection, HTMLFormControlsCollection, HTMLOptionsCollection,
 /// NodeList, DOMTokenList).
 pub fn is_array_like<D: crate::DomTypes>(cx: &mut JSContext, value: HandleValue) -> bool {
     let mut is_array = false;
@@ -543,7 +543,9 @@ pub fn is_array_like<D: crate::DomTypes>(cx: &mut JSContext, value: HandleValue)
     };
 
     unsafe {
-        // TODO: HTMLAllCollection
+        if root_from_object::<D::HTMLAllCollection>(cx, object).is_ok() {
+            return true;
+        }
         if root_from_object::<D::DOMTokenList>(cx, object).is_ok() {
             return true;
         }

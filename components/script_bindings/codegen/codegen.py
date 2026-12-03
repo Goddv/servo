@@ -3463,7 +3463,9 @@ class CGWrapMethod(CGAbstractMethod):
         else:
             proxy_handler = "None"
         proto_object_fn = "GetProtoObject::<D>"
-        if self.descriptor.proxy:
+        if self.descriptor.name == "HTMLAllCollection":
+            c = "Some(HTMLAllCollectionProxyClass.get())"
+        elif self.descriptor.proxy:
             c = "None"
         else:
             c = "Some(&Class.get().base)"
@@ -4303,6 +4305,12 @@ class CGDefineProxyHandler(CGAbstractMethod):
         ):
             getOwnEnumerablePropertyKeys = "getOwnEnumerablePropertyKeys::<D>"
 
+        call = "None"
+        isCallable = "None"
+        if self.descriptor.name == "HTMLAllCollection":
+            call = "Some(call_html_all_collection::<D>)"
+            isCallable = "Some(crate::proxyhandler::always_callable)"
+
         return CGGeneric(f"""
 init_proxy_handler_dom_class::<D>();
 
@@ -4322,7 +4330,7 @@ let traps = ProxyTraps {{
     has: None,
     get: Some(get::<D>),
     set: {customSet},
-    call: None,
+    call: {call},
     construct: None,
     hasOwn: Some(hasOwn::<D>),
     getOwnEnumerablePropertyKeys: Some({getOwnEnumerablePropertyKeys}),
@@ -4335,7 +4343,7 @@ let traps = ProxyTraps {{
     trace: Some({TRACE_HOOK_NAME}::<D>),
     finalize: Some({FINALIZE_HOOK_NAME}::<D>),
     objectMoved: None,
-    isCallable: None,
+    isCallable: {isCallable},
     isConstructor: None,
 }};
 
@@ -7567,6 +7575,31 @@ class CGDOMJSProxyHandler_className(CGAbstractExternMethod):
         return CGGeneric(self.getBody())
 
 
+class CGHTMLAllCollectionCall(CGAbstractExternMethod):
+    """The HTMLAllCollection [[Call]] hook uses the collection as its receiver."""
+
+    def __init__(self, descriptor: Descriptor) -> None:
+        args = [
+            Argument("*mut RawJSContext", "cx"),
+            Argument("RawHandleObject", "proxy"),
+            Argument("*const CallArgs", "args"),
+        ]
+        super().__init__(descriptor, "call_html_all_collection", "bool", args, templateArgs=["D: DomTypes"])
+
+    def definition_body(self) -> CGThing:
+        method = next(m for m in self.descriptor.interface.members if m.identifier.name == "item")
+        return CGWrapper(
+            CGMethodCall([], "Item", False, self.descriptor, method),
+            pre=(
+                "let mut cx = JSContext::from_ptr(ptr::NonNull::new(cx).unwrap());\n"
+                "let cx = &mut cx;\n"
+                "let this = &*UnwrapProxy::<D>(proxy);\n"
+                "let args = &*args;\n"
+                "let argc = args.argc_;\n"
+            ),
+        )
+
+
 class CGAbstractClassHook(CGAbstractExternMethod):
     """
     Meant for implementing JSClass hooks, like Finalize or Trace. Does very raw
@@ -7727,11 +7760,26 @@ class CGDOMJSProxyHandlerDOMClass(CGThing):
         self.descriptor = descriptor
 
     def define(self) -> str:
+        proxy_class = ""
+        init_proxy_class = ""
+        if self.descriptor.name == "HTMLAllCollection":
+            proxy_class = """
+static HTMLAllCollectionProxyClass: ThreadUnsafeOnceLock<JSClass> = ThreadUnsafeOnceLock::new();
+"""
+            init_proxy_class = """
+    // [[IsHTMLDDA]] makes document.all falsy, loosely equal to
+    // undefined and null, and report "undefined" from typeof.
+    let mut class = unsafe { js::jsapi::ProxyClass };
+    class.flags |= js::jsapi::JSCLASS_EMULATES_UNDEFINED;
+    HTMLAllCollectionProxyClass.set(class);
+"""
         return f"""
 pub static Class: ThreadUnsafeOnceLock<DOMClass> = ThreadUnsafeOnceLock::new();
+{proxy_class}
 
 pub(crate) fn init_proxy_handler_dom_class<D: DomTypes>() {{
     Class.set({DOMClass(self.descriptor)});
+{init_proxy_class}
 }}
 """
 
@@ -8088,6 +8136,8 @@ class CGDescriptor(CGThing):
                 # cgThings.append(CGProxyIsProxy(descriptor))
                 cgThings.append(CGProxyUnwrap(descriptor))
                 cgThings.append(CGDOMJSProxyHandlerDOMClass(descriptor))
+                if descriptor.name == "HTMLAllCollection":
+                    cgThings.append(CGHTMLAllCollectionCall(descriptor))
                 cgThings.append(CGDOMJSProxyHandler_ownPropertyKeys(descriptor))
                 if (
                     descriptor.interface.getExtendedAttribute("LegacyUnenumerableNamedProperties")

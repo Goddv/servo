@@ -94,7 +94,7 @@ unsafe fn wrap_object(
                     handler,
                     Handle::undefined(),
                     canonical_proto.get(),
-                    ptr::null(),
+                    config.class.map_or(ptr::null(), ptr::from_ref),
                     false,
                 ));
             };

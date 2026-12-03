@@ -53,6 +53,10 @@ use crate::principals::ServoJSPrincipalsRef;
 use crate::reflector::DomObject;
 use crate::str::DOMString;
 
+pub(crate) unsafe extern "C" fn always_callable(_: *mut JSObject) -> bool {
+    true
+}
+
 /// In WindowProxy and ProxyObject, the second slot is reserved for the
 /// cross-origin property holder weak map. This is a weak map between the realm
 /// and a property holder which stores objects that are used in cross origin
