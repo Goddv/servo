@@ -319,7 +319,7 @@ impl MouseEvent {
 
     /// Create a PointerEvent from this MouseEvent.
     /// <https://w3c.github.io/pointerevents/#the-primary-pointer>
-    /// For mouse, the pointer ID is always -1, and is_primary is always true.
+    /// Mouse events use a stable pointer ID and always have is_primary set.
     pub(crate) fn to_pointer_event(
         &self,
         cx: &mut JSContext,
@@ -337,7 +337,7 @@ impl MouseEvent {
             0.0
         };
 
-        let button = if is_pointer_down || is_pointer_up {
+        let button = if is_pointer_down || is_pointer_up || matches!(&*event_type, "click" | "auxclick") {
             self.button.get()
         } else {
             MouseButton::None
@@ -367,7 +367,7 @@ impl MouseEvent {
             self.buttons.get(),
             self.GetRelatedTarget().as_deref(),
             self.point_in_target.get(),
-            PointerId::Mouse as i32, // Mouse pointer ID is always -1
+            PointerId::Mouse as i32, // pointer_id
             1,                       // width
             1,                       // height
             pressure,

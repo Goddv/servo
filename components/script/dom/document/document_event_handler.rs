@@ -1346,7 +1346,7 @@ impl DocumentEventHandler {
         let mut dispatch_button_event = |event_name: Atom, click_count: usize| {
             let mouse_event = MouseEvent::for_platform_button_event(
                 cx,
-                event_name,
+                event_name.clone(),
                 event,
                 input_event.pressed_mouse_buttons,
                 &self.window,
@@ -1354,7 +1354,15 @@ impl DocumentEventHandler {
                 input_event.active_keyboard_modifiers,
                 click_count,
             );
-            let event = mouse_event.upcast::<Event>();
+            // https://w3c.github.io/pointerevents/#the-click-auxclick-and-contextmenu-events
+            let dispatch_as_pointer = !event.is_compatibility_event_for_touch &&
+                matches!(&*event_name, "click" | "auxclick");
+            let event: DomRoot<Event> = if dispatch_as_pointer {
+                DomRoot::upcast(mouse_event.to_pointer_event(cx, event_name))
+            } else {
+                DomRoot::upcast(mouse_event)
+            };
+            event.set_trusted(true);
             event.dispatch(cx, element.upcast(), false);
             event.flags()
         };
