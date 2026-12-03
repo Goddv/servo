@@ -48,7 +48,11 @@ impl GStreamerWebRtcDataChannel {
         }
 
         let channel = webrtc
-            .emit_by_name::<WebRTCDataChannel>("create-data-channel", &[&label, &init_struct]);
+            .emit_by_name::<Option<WebRTCDataChannel>>(
+                "create-data-channel",
+                &[&label, &init_struct],
+            )
+            .ok_or_else(|| "GStreamer did not create the data channel".to_owned())?;
 
         GStreamerWebRtcDataChannel::from(servo_channel_id, channel, thread)
     }

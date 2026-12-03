@@ -91,20 +91,8 @@ impl RTCDataChannel {
         peer_connection: &RTCPeerConnection,
         label: USVString,
         options: &RTCDataChannelInit,
-        servo_media_id: Option<DataChannelId>,
+        servo_media_id: DataChannelId,
     ) -> RTCDataChannel {
-        let mut init: DataChannelInit = options.convert();
-        init.label = label.0.clone();
-
-        let controller = peer_connection.get_webrtc_controller().borrow();
-        let servo_media_id = servo_media_id.unwrap_or(
-            controller
-                .as_ref()
-                .unwrap()
-                .create_data_channel(init)
-                .expect("Expected data channel id"),
-        );
-
         RTCDataChannel {
             eventtarget: EventTarget::new_inherited(),
             label,
@@ -127,7 +115,7 @@ impl RTCDataChannel {
         peer_connection: &RTCPeerConnection,
         label: USVString,
         options: &RTCDataChannelInit,
-        servo_media_id: Option<DataChannelId>,
+        servo_media_id: DataChannelId,
     ) -> DomRoot<RTCDataChannel> {
         let rtc_data_channel = reflect_dom_object(
             cx,

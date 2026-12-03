@@ -16,9 +16,9 @@ use servo_media::ServoMedia;
 use servo_media::streams::MediaStreamType;
 use servo_media::streams::registry::MediaStreamId;
 use servo_media::webrtc::{
-    BundlePolicy, DataChannelEvent, DataChannelId, DataChannelState, GatheringState, IceCandidate,
-    IceConnectionState, SdpType, SessionDescription, SignalingState, WebRtcController,
-    WebRtcSignaller,
+    BundlePolicy, DataChannelEvent, DataChannelId, DataChannelInit, DataChannelState,
+    GatheringState, IceCandidate, IceConnectionState, SdpType, SessionDescription, SignalingState,
+    WebRtcController, WebRtcSignaller,
 };
 
 use crate::conversions::Convert;
@@ -293,7 +293,7 @@ impl RTCPeerConnection {
                     self,
                     USVString::from(String::new()),
                     &RTCDataChannelInit::empty(),
-                    Some(channel_id),
+                    channel_id,
                 );
 
                 let event = RTCDataChannelEvent::new(
@@ -787,8 +787,28 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         cx: &mut JSContext,
         label: USVString,
         init: &RTCDataChannelInit,
-    ) -> DomRoot<RTCDataChannel> {
-        RTCDataChannel::new(cx, &self.global(), self, label, init, None)
+    ) -> Fallible<DomRoot<RTCDataChannel>> {
+        if self.closed.get() {
+            return Err(Error::InvalidState(None));
+        }
+        let mut options: DataChannelInit = init.convert();
+        options.label = label.0.clone();
+        let channel_id = self
+            .controller
+            .borrow()
+            .as_ref()
+            .and_then(|controller| controller.create_data_channel(options))
+            .ok_or_else(|| {
+                Error::Operation(Some("Could not create a WebRTC data channel".into()))
+            })?;
+        Ok(RTCDataChannel::new(
+            cx,
+            &self.global(),
+            self,
+            label,
+            init,
+            channel_id,
+        ))
     }
 
     /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-addtransceiver>

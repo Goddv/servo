@@ -80,7 +80,7 @@ impl WebRtcController {
         let _ = self
             .sender
             .send(RtcThreadEvent::CreateDataChannel(init, sender));
-        receiver.recv().unwrap()
+        receiver.recv().ok().flatten()
     }
     pub fn send_data_channel_message(&self, id: &DataChannelId, message: DataChannelMessage) {
         let _ = self

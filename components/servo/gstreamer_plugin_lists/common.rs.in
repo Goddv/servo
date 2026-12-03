@@ -40,6 +40,8 @@
 "gstproxy",
 "gstvideoparsersbad",
 "gstwebrtc",
+"gstsctp",
+"gstsrtp",
 // gst-libav
 "gstlibav",
 ]
