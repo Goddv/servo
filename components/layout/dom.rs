@@ -150,7 +150,6 @@ impl InnerDOMLayoutData {
             },
             _ => Size2D::new(None, None),
         })
-        .unwrap_or(Size2D::new(None, None))
     }
 
     fn repair_style(&self, node: &ServoLayoutNode, context: &SharedStyleContext) {
