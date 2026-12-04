@@ -28,7 +28,7 @@ use layout_api::{
     IFrameSizes, Layout, LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory, LayoutNode,
     NodeRenderingType, OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun,
     ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult,
-    ReflowStatistics, ScrollContainerQueryFlags, ScrollContainerResponse, SegmentGranularity,
+    ReflowStatistics, RelativeSelectorMutation, ScrollContainerQueryFlags, ScrollContainerResponse, SegmentGranularity,
     TrustedNodeAddress, with_layout_state,
 };
 use log::{debug, warn};
@@ -106,7 +106,7 @@ use crate::query::{
 };
 use crate::selection::PositionInInlineFormattingContext;
 use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
-use crate::{BoxTree, FragmentTree};
+use crate::{BoxTree, FragmentTree, relative_selectors};
 
 // This mutex is necessary due to syncronisation issues between two different types of thread-local storage
 // which manifest themselves when the layout thread tries to layout iframes in parallel with the main page
@@ -377,6 +377,20 @@ impl Layout for LayoutThread {
                 return NodeRenderingType::NotRendered;
             };
             node.rendering_type()
+        })
+    }
+
+    fn invalidate_relative_selectors(
+        &self,
+        element: TrustedNodeAddress,
+        mutation: RelativeSelectorMutation,
+    ) -> Vec<UntrustedNodeAddress> {
+        with_layout_state(|| {
+            let Some(element) = (unsafe { ServoLayoutNode::new(&element) }).as_element() else {
+                return Vec::new();
+            };
+            let element = unsafe { element.dangerous_style_element() };
+            relative_selectors::invalidate_for_mutation(&self.stylist, element, mutation)
         })
     }
 
@@ -1335,7 +1349,7 @@ impl LayoutThread {
         mut accessibility_damage: Option<&mut AccessibilityDamageMap<'dom>>,
     ) -> (ReflowPhasesRun, IFrameSizes, WebFontSetDifference) {
         let mut snapshot_map = SnapshotMap::new();
-        let _snapshot_setter = match reflow_request.restyle.as_mut() {
+        let snapshot_setter = match reflow_request.restyle.as_mut() {
             Some(restyle) => SnapshotSetter::new(restyle, &mut snapshot_map),
             None => return Default::default(),
         };
@@ -1374,6 +1388,13 @@ impl LayoutThread {
         stylist_update
             .invalidation_set
             .process_style(dangerous_root_element, Some(&snapshot_map));
+        for element in &snapshot_setter.elements_with_snapshot {
+            relative_selectors::invalidate_for_snapshot(
+                &self.stylist,
+                unsafe { element.dangerous_style_element() },
+                &snapshot_map,
+            );
+        }
 
         if self.previously_highlighted_dom_node.get() != reflow_request.highlighted_dom_node {
             // Need to manually force layout to build a new display list regardless of whether the box tree
@@ -1422,6 +1443,13 @@ impl LayoutThread {
                 .unwrap()
                 .dangerous_style_element()
         };
+        // Relative selector invalidation may have dirtied elements outside of the
+        // subtree of the dirty root, in which case the traversal must start from the
+        // root of the document.
+        if style_root != dangerous_root_element && dangerous_root_element.has_dirty_descendants() {
+            relative_selectors::note_dirty_ancestors(style_root);
+            style_root = dangerous_root_element;
+        }
         let mut damage_from_environment = if device_has_changed {
             LayoutDamage::Relayout
         } else {
@@ -2204,21 +2232,23 @@ impl SnapshotSetter<'_> {
         for (element, restyle) in restyles {
             let element = unsafe { ServoLayoutNode::new(&element).as_element().unwrap() };
 
+            // Snapshots of unstyled elements are still needed for relative selector
+            // invalidation.
+            if let Some(s) = restyle.snapshot {
+                element.set_has_snapshot();
+                snapshot_map.insert(element.as_node().opaque(), s);
+            }
+
             // If we haven't styled this node yet, we don't need to track a
             // restyle.
             let Some(mut style_data) = element
                 .style_data()
                 .map(|data| data.element_data.borrow_mut())
             else {
-                element.unset_snapshot_flags();
                 continue;
             };
 
             debug!("Noting restyle for {:?}: {:?}", element, style_data);
-            if let Some(s) = restyle.snapshot {
-                element.set_has_snapshot();
-                snapshot_map.insert(element.as_node().opaque(), s);
-            }
 
             // Stash the data on the element for processing by the style system.
             style_data.hint.insert(restyle.hint);
