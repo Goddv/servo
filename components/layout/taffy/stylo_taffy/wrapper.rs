@@ -89,8 +89,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
         let fixed = self
             .style
             .establishes_containing_block_for_all_descendants(self.fragment_flags);
-        let absolute = fixed ||
-            self.style
+        let absolute = fixed
+            || self
+                .style
                 .establishes_containing_block_for_absolute_descendants(self.fragment_flags);
         taffy::ContainingBlockClaims { absolute, fixed }
     }

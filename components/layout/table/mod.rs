@@ -218,8 +218,8 @@ impl Table {
         for fragment in base.fragments.borrow().iter() {
             if let Some(children) = fragment.children() {
                 for child_fragment in &*children {
-                    if let Fragment::Box(box_fragment) = child_fragment &&
-                        Arc::ptr_eq(&self.grid_style, &box_fragment.style.borrow())
+                    if let Fragment::Box(box_fragment) = child_fragment
+                        && Arc::ptr_eq(&self.grid_style, &box_fragment.style.borrow())
                     {
                         child_fragment.repair_style(&new_grid_style);
                     }

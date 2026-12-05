@@ -147,6 +147,39 @@ pub enum InternalRequest {
     No,
 }
 
+/// Servo-internal. Indicates whether fetch of the HTTP response body shoulld be throttled.
+///
+/// By default, all HTTP response bodies are streamed into memory as fast as the underlying
+/// connection is capable of. This is generally the desired outcome, particularly if the response
+/// is being consumed in-memory. In some cases, a consumer may wish to control the flow of data
+/// being drained from the HTTP connection. This could for instance be to constrain memory usage
+/// while a file is being written.
+///
+/// # Usage instructions
+/// Applying backpressure on a fetch might look something like this:
+/// 1. A requester requests a HTTP [`crate::CoreResourceMsg::Fetch`] with
+///    [`BackpressureMode::Controlled`] with an initial number of bytes.
+/// 2. Intermediate responses such as automatic redirects are handled like normal.
+/// 3. `net` starts emitting response body chunks. At least one chunk is always emitted, unless the
+///    response body was empty.
+/// 4. Response handling gets suspended if more bytes than requested are ever emitted from the
+///    body. To continue receiving chunks, a new limit must be set by sending
+///    [`crate::CoreResourceMsg::SetResponseBackpressure`].
+///
+/// Care must be taken to eventually request more bytes or to cancel the request to avoid deadlock.
+///
+/// As always, remote servers may close the connection at any time. A server implementation might
+/// close the connection if they deem that we are reading too slowly.
+#[derive(Clone, Copy, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub enum BackpressureMode {
+    /// Bytes are forwarded to the fetch target as soon as possible.
+    #[default]
+    Disabled,
+    /// Requests up to a certain number of HTTP response bytes before backpressure kicks in.
+    /// See [BackpressureMode].
+    Controlled { initial_bytes: u64 },
+}
+
 /// <https://html.spec.whatwg.org/multipage/#preload-key>
 #[derive(Clone, Debug, Eq, Hash, Deserialize, MallocSizeOf, Serialize, PartialEq)]
 pub struct PreloadKey {
@@ -554,6 +587,8 @@ pub struct RequestBuilder {
     pub download_handling: Option<DownloadHandling>,
     /// Filename proposed by the page, i.e. the value of `<a download="...">`.
     pub download_filename: Option<String>,
+/// Servo internal: Whether the response body is potentially throttled
+    pub backpressure_mode: BackpressureMode,
 }
 
 impl RequestBuilder {
@@ -600,6 +635,7 @@ impl RequestBuilder {
             crash: None,
             download_handling: None,
             download_filename: None,
+            backpressure_mode: BackpressureMode::Disabled,
         }
     }
 
@@ -782,6 +818,11 @@ impl RequestBuilder {
         self
     }
 
+    pub fn backpressure_mode(mut self, backpressure_mode: BackpressureMode) -> RequestBuilder {
+        self.backpressure_mode = backpressure_mode;
+        self
+    }
+
     pub fn build(self) -> Request {
         let mut request = Request::new(
             self.id,
@@ -827,6 +868,7 @@ impl RequestBuilder {
         request.is_internal_request = self.is_internal_request;
         request.download_handling = self.download_handling;
         request.download_filename = self.download_filename.clone();
+        request.backpressure_mode = self.backpressure_mode;
         request
     }
 
@@ -924,6 +966,8 @@ pub struct Request {
     pub download_handling: Option<DownloadHandling>,
     /// Filename proposed by the page, i.e. the value of `<a download="...">`.
     pub download_filename: Option<String>,
+    /// Servo internal: Whether the response body is potentially throttled
+    pub backpressure_mode: BackpressureMode,
 }
 
 impl Request {
@@ -975,6 +1019,7 @@ impl Request {
             crash: None,
             download_handling: None,
             download_filename: None,
+            backpressure_mode: BackpressureMode::Disabled,
         }
     }
 

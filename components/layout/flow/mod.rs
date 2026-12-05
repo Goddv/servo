@@ -284,8 +284,8 @@ impl BlockLevelBox {
             BlockLevelBox::SameFormattingContextBlock(same_formatting_context_block) => {
                 same_formatting_context_block.layout_style()
             },
-            BlockLevelBox::OutOfFlowAbsolutelyPositionedBox(_) |
-            BlockLevelBox::OutOfFlowFloatBox(_) => return true,
+            BlockLevelBox::OutOfFlowAbsolutelyPositionedBox(_)
+            | BlockLevelBox::OutOfFlowFloatBox(_) => return true,
             BlockLevelBox::OutsideMarker(_) => return false,
             BlockLevelBox::Independent(context) => {
                 // FIXME: If the element doesn't fit next to floats, it will get clearance.
@@ -378,8 +378,8 @@ impl BlockLevelBox {
             return false;
         }
 
-        if !tentative_block_size.definite_or_min().is_zero() ||
-            !pbm.padding_border_sums.block.is_zero()
+        if !tentative_block_size.definite_or_min().is_zero()
+            || !pbm.padding_border_sums.block.is_zero()
         {
             return false;
         }
@@ -461,9 +461,9 @@ impl OutsideMarker {
         };
         let content_rect = LogicalRect {
             start_corner: LogicalVec2 {
-                inline: -max_inline_size -
-                    (pbm_of_list_item.border.inline_start +
-                        pbm_of_list_item.padding.inline_start),
+                inline: -max_inline_size
+                    - (pbm_of_list_item.border.inline_start
+                        + pbm_of_list_item.padding.inline_start),
                 block: Zero::zero(),
             },
             size: content_size,
@@ -571,9 +571,9 @@ impl BlockFormattingContext {
             sequential_layout_state.calculate_clearance(Clear::Both, &CollapsedMargin::zero())
         });
 
-        let content_block_size = flow_layout.content_block_size +
-            flow_layout.collapsible_margins_in_children.end.solve() +
-            clearance.unwrap_or_default();
+        let content_block_size = flow_layout.content_block_size
+            + flow_layout.collapsible_margins_in_children.end.solve()
+            + clearance.unwrap_or_default();
 
         let intrinsic_block_size = (|| match &self.kind.0 {
             BlockFormattingContextKindInner::TextArea(textarea_size) => {
@@ -813,8 +813,8 @@ fn compute_inline_content_sizes_for_block_level_boxes(
 ) -> InlineContentSizesResult {
     let get_box_info = |box_: &ArcRefCell<BlockLevelBox>| {
         match &*box_.borrow() {
-            BlockLevelBox::OutOfFlowAbsolutelyPositionedBox(_) |
-            BlockLevelBox::OutsideMarker { .. } => None,
+            BlockLevelBox::OutOfFlowAbsolutelyPositionedBox(_)
+            | BlockLevelBox::OutsideMarker { .. } => None,
             BlockLevelBox::OutOfFlowFloatBox(float_box) => {
                 let inline_content_sizes_result = float_box.contents.outer_inline_content_sizes(
                     layout_context,
@@ -1427,9 +1427,9 @@ impl IndependentFormattingContext {
         let content_rect = LogicalRect {
             start_corner: LogicalVec2 {
                 block: pbm.padding.block_start + pbm.border.block_start,
-                inline: pbm.padding.inline_start +
-                    pbm.border.inline_start +
-                    effective_margin_inline_start,
+                inline: pbm.padding.inline_start
+                    + pbm.border.inline_start
+                    + effective_margin_inline_start,
             },
             size: content_size,
         };
@@ -1769,8 +1769,8 @@ impl IndependentFormattingContext {
         // prevent margin collapse.
         let has_clearance = clear_position.is_some() || placement_rect.start_corner.block > ceiling;
         let clearance = has_clearance.then(|| {
-            placement_rect.start_corner.block -
-                sequential_layout_state
+            placement_rect.start_corner.block
+                - sequential_layout_state
                     .position_with_zero_clearance(&collapsed_margin_block_start)
         });
 
@@ -1807,12 +1807,12 @@ impl IndependentFormattingContext {
 
         let content_rect = LogicalRect {
             start_corner: LogicalVec2 {
-                block: pbm.padding.block_start +
-                    pbm.border.block_start +
-                    clearance.unwrap_or_else(Au::zero),
-                inline: pbm.padding.inline_start +
-                    pbm.border.inline_start +
-                    effective_margin_inline_start,
+                block: pbm.padding.block_start
+                    + pbm.border.block_start
+                    + clearance.unwrap_or_else(Au::zero),
+                inline: pbm.padding.inline_start
+                    + pbm.border.inline_start
+                    + effective_margin_inline_start,
             },
             size: content_size,
         };
@@ -2102,8 +2102,8 @@ fn automatic_inline_size<T>(
                 .base
                 .base_fragment_info
                 .flags
-                .intersects(FragmentFlags::IS_REPLACED | FragmentFlags::IS_WIDGET) ||
-                context.is_table()
+                .intersects(FragmentFlags::IS_REPLACED | FragmentFlags::IS_WIDGET)
+                || context.is_table()
         })
     };
     match justify_self {
@@ -2126,8 +2126,8 @@ fn automatic_block_size<T>(layout_context: &LayoutContext, base: &LayoutBoxBase)
     // from Blink and WebKit which stretch every body element.
     //
     // Note that Gecko doesn't have these quirks, but then it needs other replacements.
-    if layout_context.style_context.quirks_mode() == QuirksMode::Quirks &&
-        base.base_fragment_info.flags.intersects(
+    if layout_context.style_context.quirks_mode() == QuirksMode::Quirks
+        && base.base_fragment_info.flags.intersects(
             FragmentFlags::IS_ROOT_ELEMENT | FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT,
         )
     {
@@ -2441,8 +2441,8 @@ impl<'container> PlacementState<'container> {
                 // the static position rectangle does not matter.
                 let rect = LogicalRect {
                     start_corner: LogicalVec2 {
-                        block: (self.current_margin.solve() +
-                            self.current_block_direction_position),
+                        block: (self.current_margin.solve()
+                            + self.current_block_direction_position),
                         inline: Au::zero(),
                     },
                     size: LogicalVec2::zero(),
@@ -2660,10 +2660,10 @@ fn skippable_for_block_percentage_quirk(
     // This logic doesn't match the algorithm in the spec, but it should be roughly
     // equivalent to the desired behavior. The spec is written with a CSS2 mindset
     // that ignores modern features, and browsers aren't fully interoperable.
-    layout_context.style_context.quirks_mode() == QuirksMode::Quirks &&
-        !base
+    layout_context.style_context.quirks_mode() == QuirksMode::Quirks
+        && !base
             .base_fragment_info
             .flags
-            .contains(FragmentFlags::IS_WIDGET) &&
-        context.is_none_or(|context| context.is_block_container())
+            .contains(FragmentFlags::IS_WIDGET)
+        && context.is_none_or(|context| context.is_block_container())
 }

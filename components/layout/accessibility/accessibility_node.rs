@@ -250,8 +250,8 @@ impl AccessibilityNode {
         // Iterate over existing children and DOM children while they match. No action is necessary
         // for these nodes.
         let mut unchanged_count = 0usize;
-        while let Some(&old_id) = old_child_ids.peek() &&
-            let Some(dom_child) = remaining_dom_children.peek()
+        while let Some(&old_id) = old_child_ids.peek()
+            && let Some(dom_child) = remaining_dom_children.peek()
         {
             if tree.existing_id_for_opaque(dom_child.opaque()) == Some(*old_id) {
                 update.insert_dom_node(*old_id, *dom_child);
@@ -334,6 +334,13 @@ impl AccessibilityNode {
 
         let mut local_damage = LocalAccessibilityDamage::empty();
 
+        // An empty ID is equivalent to the element having no ID.
+        // See https://dom.spec.whatwg.org/#concept-id
+        match element.attribute(&ns!(), &local_name!("id")) {
+            Some(id) if !id.is_empty() => self.set_html_id(id),
+            _ => self.clear_html_id(),
+        }
+
         let role = if let Some(aria_role) = role_from_role_attribute(element) {
             // Role from `role` attribute takes precedence.
             Some(aria_role)
@@ -349,12 +356,12 @@ impl AccessibilityNode {
             local_name!("a") => {
                 local_damage.insert(self.set_properties_from_anchor_element(element, role));
             },
-            local_name!("h1") |
-            local_name!("h2") |
-            local_name!("h3") |
-            local_name!("h4") |
-            local_name!("h5") |
-            local_name!("h6") => {
+            local_name!("h1")
+            | local_name!("h2")
+            | local_name!("h3")
+            | local_name!("h4")
+            | local_name!("h5")
+            | local_name!("h6") => {
                 local_damage.insert(self.set_properties_from_heading_element(local_name, role));
             },
             _ => local_damage.insert(self.set_role(role.unwrap_or(Role::GenericContainer))),
@@ -451,8 +458,8 @@ impl AccessibilityNode {
             return local_damage;
         }
 
-        if let Some(dom_element) = dom_node.as_element() &&
-            dom_element.style_data().is_some()
+        if let Some(dom_element) = dom_node.as_element()
+            && dom_element.style_data().is_some()
         {
             let data = dom_element.element_data();
             let style = data.styles.primary();
@@ -463,9 +470,9 @@ impl AccessibilityNode {
                 local_damage.insert(self.clear_hidden());
             }
         } else if dom_node.is_text_node() {
-            if let Some(layout_data) = dom_node.layout_data() &&
-                let Some(rendered_text) = layout_data.rendered_text(RangeAny::new(None, None)) &&
-                !rendered_text.is_empty()
+            if let Some(layout_data) = dom_node.layout_data()
+                && let Some(rendered_text) = layout_data.rendered_text(RangeAny::new(None, None))
+                && !rendered_text.is_empty()
             {
                 trace!("node text content = {rendered_text:?}");
                 // FIXME: this should take into account editing selection units (grapheme clusters?)
@@ -534,8 +541,8 @@ impl AccessibilityNode {
 
         update.counters.nodes_updated_from_tree += 1;
 
-        if local_damage.contains(LocalAccessibilityDamage::SubtreeChanged) ||
-            local_damage.contains(LocalAccessibilityDamage::RoleChanged)
+        if local_damage.contains(LocalAccessibilityDamage::SubtreeChanged)
+            || local_damage.contains(LocalAccessibilityDamage::RoleChanged)
         {
             if let Some(text) = self.label_from_descendants() {
                 new_damage.insert(self.set_label(text.as_str()));
@@ -713,6 +720,22 @@ impl AccessibilityNode {
         self.dirty_state |= DirtyState::Updated;
     }
 
+    fn set_html_id(&mut self, html_id: &str) {
+        if Some(html_id) == self.accesskit_node.html_id() {
+            return;
+        }
+        self.accesskit_node.set_html_id(html_id);
+        self.dirty_state |= DirtyState::Updated;
+    }
+
+    fn clear_html_id(&mut self) {
+        if self.accesskit_node.html_id().is_none() {
+            return;
+        }
+        self.accesskit_node.clear_html_id();
+        self.dirty_state |= DirtyState::Updated;
+    }
+
     fn value(&self) -> Option<&str> {
         self.accesskit_node.value()
     }
@@ -798,8 +821,8 @@ impl AccessibilityNode {
     }
 
     fn set_url(&mut self, url: &str) {
-        if let Some(existing_url) = self.accesskit_node.url() &&
-            existing_url == url
+        if let Some(existing_url) = self.accesskit_node.url()
+            && existing_url == url
         {
             return;
         }
@@ -902,6 +925,9 @@ impl Debug for AccessibilityNode {
         }
         if let Some(html_tag) = self.html_tag() {
             write!(f, " (html_tag: {html_tag:?})")?;
+        }
+        if let Some(html_id) = self.accesskit_node.html_id() {
+            write!(f, " (html_id: {html_id:?})")?;
         }
         if let Some(label) = self.label() {
             write!(f, "\nlabel: ")?;

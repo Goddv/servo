@@ -20,6 +20,7 @@ use style::computed_values::border_collapse::T as BorderCollapse;
 use style::computed_values::overflow_x::T as ComputedOverflow;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
+use style::values::computed::OutlineStyle;
 
 use super::{BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, FragmentFlags};
 use crate::SharedStyle;
@@ -494,8 +495,8 @@ impl BoxFragment {
         let content_rect = self.content_rect();
 
         let overflow = with_style.style().effective_overflow(self.base.flags);
-        let overflow = (overflow.x != ComputedOverflow::Visible ||
-            overflow.y != ComputedOverflow::Visible)
+        let overflow = (overflow.x != ComputedOverflow::Visible
+            || overflow.y != ComputedOverflow::Visible)
             .then(|| format!("overflow={overflow:?}"));
 
         let scrollable_overflow = PrintableRect(with_style.scrollable_overflow());
@@ -787,8 +788,8 @@ impl<'a> BoxFragmentWithStyle<'a> {
         // TODO: For input elements, we also disable the padding in the inline direction, as we
         // do not have a way to scroll the textual input element in inline direction yet.
         let should_include_additional_padding =
-            self.style().establishes_scroll_container(self.base.flags) &&
-                !self.base.flags.intersects(FragmentFlags::IS_INPUT_ELEMENT);
+            self.style().establishes_scroll_container(self.base.flags)
+                && !self.base.flags.intersects(FragmentFlags::IS_INPUT_ELEMENT);
 
         if should_include_additional_padding {
             scrollable_overflow = self
@@ -846,6 +847,8 @@ impl<'a> BoxFragmentWithStyle<'a> {
     pub(crate) fn has_outline(&self) -> bool {
         let style = self.style();
         let outline = style.get_outline();
-        !outline.outline_style.none_or_hidden() && !outline.outline_width.0.is_zero()
+        !outline.outline_style.none_or_hidden()
+            && (matches!(outline.outline_style, OutlineStyle::Auto)
+                || !outline.outline_width.0.is_zero())
     }
 }

@@ -189,11 +189,11 @@ impl FlexLineItem<'_> {
             item_margin.main_start + self.item.border.main_start + self.item.padding.main_start;
         let item_content_main_start_position = *main_position_cursor;
 
-        *main_position_cursor += item_used_size.main +
-            self.item.padding.main_end +
-            self.item.border.main_end +
-            item_margin.main_end +
-            item_main_interval;
+        *main_position_cursor += item_used_size.main
+            + self.item.padding.main_end
+            + self.item.border.main_end
+            + item_margin.main_end
+            + item_main_interval;
 
         // https://drafts.csswg.org/css-flexbox/#algo-cross-align
         let item_content_cross_start_position = self.item.align_along_cross_axis(
@@ -226,10 +226,10 @@ impl FlexLineItem<'_> {
         );
 
         let adjust_baseline = |baseline: Au| {
-            baseline + item_content_cross_start_position -
-                self.item.border.cross_start -
-                self.item.padding.cross_start -
-                item_margin.cross_start
+            baseline + item_content_cross_start_position
+                - self.item.border.cross_start
+                - self.item.padding.cross_start
+                - item_margin.cross_start
         };
 
         let baselines = self
@@ -574,8 +574,8 @@ impl FlexContainer {
             // > floored by the min main size.
             // > 5. The flex container’s max-content size is the largest sum (among all the lines) of the
             // > afore-calculated sizes of all items within a single line.
-            container_max_content_size += (*outer_flex_base_size +
-                Au::from_f32_px(
+            container_max_content_size += (*outer_flex_base_size
+                + Au::from_f32_px(
                     max_flex_factors.flex_grow_or_shrink_factor * chosen_max_flex_fraction,
                 ))
             .clamp_between_extremums(*outer_min_main_size, *outer_max_main_size);
@@ -591,8 +591,8 @@ impl FlexContainer {
             // > base size if the item is not shrinkable, and then further clamped by the item’s
             // > min and max main sizes.
             if self.config.flex_wrap == FlexWrap::NOWRAP {
-                container_min_content_size += (*outer_flex_base_size +
-                    Au::from_f32_px(
+                container_min_content_size += (*outer_flex_base_size
+                    + Au::from_f32_px(
                         min_flex_factors.flex_grow_or_shrink_factor * chosen_min_flex_fraction,
                     ))
                 .clamp_between_extremums(*outer_min_main_size, *outer_max_main_size);
@@ -726,8 +726,8 @@ impl FlexContainer {
         let content_cross_size = initial_line_layouts
             .iter()
             .map(|layout| layout.line_size.cross)
-            .sum::<Au>() +
-            gap_sum(cross_gap, line_count);
+            .sum::<Au>()
+            + gap_sum(cross_gap, line_count);
         let content_block_size = match self.config.flex_axis {
             FlexAxis::Row => content_cross_size,
             FlexAxis::Column => container_main_size,
@@ -842,10 +842,10 @@ impl FlexContainer {
                 );
 
                 let line_cross_start_position = cross_start_position_cursor;
-                cross_start_position_cursor = line_cross_start_position +
-                    final_line_cross_size +
-                    space_to_add_after_line +
-                    cross_gap;
+                cross_start_position_cursor = line_cross_start_position
+                    + final_line_cross_size
+                    + space_to_add_after_line
+                    + cross_gap;
 
                 let flow_relative_line_position =
                     match (self.config.flex_axis, flex_wrap_is_reversed) {
@@ -854,9 +854,9 @@ impl FlexContainer {
                             inline: Au::zero(),
                         },
                         (FlexAxis::Row, true) => LogicalVec2 {
-                            block: container_cross_size -
-                                line_cross_start_position -
-                                final_line_layout.cross_size,
+                            block: container_cross_size
+                                - line_cross_start_position
+                                - final_line_layout.cross_size,
                             inline: Au::zero(),
                         },
                         (FlexAxis::Column, false) => LogicalVec2 {
@@ -865,9 +865,9 @@ impl FlexContainer {
                         },
                         (FlexAxis::Column, true) => LogicalVec2 {
                             block: Au::zero(),
-                            inline: container_cross_size -
-                                line_cross_start_position -
-                                final_line_cross_size,
+                            inline: container_cross_size
+                                - line_cross_start_position
+                                - final_line_cross_size,
                         },
                     };
 
@@ -1131,9 +1131,9 @@ fn item_with_auto_cross_size_stretches_to_line_size(
     align_self: AlignItems,
     margin: &FlexRelativeSides<AuOrAuto>,
 ) -> bool {
-    align_self.0.value() == AlignFlags::STRETCH &&
-        !margin.cross_start.is_auto() &&
-        !margin.cross_end.is_auto()
+    align_self.0.value() == AlignFlags::STRETCH
+        && !margin.cross_start.is_auto()
+        && !margin.cross_end.is_auto()
 }
 
 /// "Collect flex items into flex lines"
@@ -1316,8 +1316,8 @@ impl InitialFlexLineLayout<'_> {
                     item.box_.style().get_position().flex_shrink.0
                 };
 
-                let is_inflexible = flex_factor == 0. ||
-                    if grow {
+                let is_inflexible = flex_factor == 0.
+                    || if grow {
                         item.flex_base_size > item.hypothetical_main_size
                     } else {
                         item.flex_base_size < item.hypothetical_main_size
@@ -1357,8 +1357,8 @@ impl InitialFlexLineLayout<'_> {
             let items_size = items
                 .iter()
                 .map(|item| {
-                    item.item.pbm_auto_is_zero.main +
-                        if all_items_frozen || item.frozen.get() {
+                    item.item.pbm_auto_is_zero.main
+                        + if all_items_frozen || item.frozen.get() {
                             item.target_main_size.get()
                         } else {
                             item.item.flex_base_size
@@ -1426,11 +1426,11 @@ impl InitialFlexLineLayout<'_> {
                         unfrozen_items().map(scaled_shrink_factor).sum();
                     if scaled_shrink_factors_sum > Au::zero() {
                         for item in unfrozen_items() {
-                            let ratio = scaled_shrink_factor(item).0 as f32 /
-                                scaled_shrink_factors_sum.0 as f32;
+                            let ratio = scaled_shrink_factor(item).0 as f32
+                                / scaled_shrink_factors_sum.0 as f32;
                             item.target_main_size.set(
-                                item.item.flex_base_size -
-                                    remaining_free_space.abs().scale_by(ratio),
+                                item.item.flex_base_size
+                                    - remaining_free_space.abs().scale_by(ratio),
                             );
                         }
                     }
@@ -1549,8 +1549,8 @@ impl InitialFlexLineLayout<'_> {
             .items
             .iter()
             .map(|item| {
-                item.item.margin.main_start.is_auto() as u32 +
-                    item.item.margin.main_end.is_auto() as u32
+                item.item.margin.main_start.is_auto() as u32
+                    + item.item.margin.main_end.is_auto() as u32
             })
             .sum::<u32>();
         let (space_distributed_to_auto_main_margins, free_space_in_main_axis) =
@@ -1608,8 +1608,8 @@ impl InitialFlexLineLayout<'_> {
                         Size::Initial => item.item.automatic_cross_size == Size::Stretch,
                         Size::Stretch => true,
                         _ => false,
-                    }) && Some(used_cross_size) != layout.containing_block_size.block_size() &&
-                        layout.depends_on_block_constraints
+                    }) && Some(used_cross_size) != layout.containing_block_size.block_size()
+                        && layout.depends_on_block_constraints
                 },
                 LogicalAxis::Inline => used_cross_size != layout.containing_block_size.inline_size,
             };
@@ -1888,9 +1888,9 @@ impl FlexItem<'_> {
             // after the grid is sized.
             // <https://drafts.csswg.org/css-grid-1/#layout-algorithm>
             let is_grid = self.box_.independent_formatting_context.is_grid();
-            let main_size = if is_grid ||
-                self.flex_base_size_is_definite ||
-                flex_context
+            let main_size = if is_grid
+                || self.flex_base_size_is_definite
+                || flex_context
                     .container_inner_size_constraint
                     .main
                     .is_definite()
@@ -1960,9 +1960,9 @@ impl FlexItem<'_> {
             item_inline_axis_is_horizontal == container_main_axis_is_horizontal;
 
         let content_baselines_relative_to_margin_box = content_box_baselines.offset(
-            self.margin.cross_start.auto_is(Au::zero) +
-                self.padding.cross_start +
-                self.border.cross_start,
+            self.margin.cross_start.auto_is(Au::zero)
+                + self.padding.cross_start
+                + self.border.cross_start,
         );
 
         let content_baselines_for_parent_relative_to_margin_box =
@@ -2018,9 +2018,9 @@ impl FlexItem<'_> {
             // in https://drafts.csswg.org/css-writing-modes-4/#logical-to-physical.
             // FIXME: This needs to handle "writing-mode: sideways-lr" once that is
             // enabled in stylo.
-            let line_under_edge_is_on_same_side_as_cross_start = (writing_mode.is_horizontal() &&
-                config.flex_wrap_is_reversed) ||
-                (writing_mode.is_vertical_lr() != config.flex_wrap_is_reversed);
+            let line_under_edge_is_on_same_side_as_cross_start = (writing_mode.is_horizontal()
+                && config.flex_wrap_is_reversed)
+                || (writing_mode.is_vertical_lr() != config.flex_wrap_is_reversed);
             if line_under_edge_is_on_same_side_as_cross_start {
                 // line-under edge is the bottom border edge and cross axis goes bottom->top
                 // OR
@@ -2034,10 +2034,10 @@ impl FlexItem<'_> {
                 // line-under edge is the right border edge and cross axis goes left->right
                 // OR
                 // line-under edge is the left border edge and cross axis goes right->left
-                content_size +
-                    self.margin.cross_start.auto_is(Au::zero) +
-                    self.padding.cross_sum() +
-                    self.border.cross_sum()
+                content_size
+                    + self.margin.cross_start.auto_is(Au::zero)
+                    + self.padding.cross_sum()
+                    + self.border.cross_sum()
             }
         };
 
@@ -2223,8 +2223,8 @@ impl FlexItem<'_> {
             // but it would prevent stretching. So we only recognize tables in the inline axis.
             // The interaction of collapsed table tracks and the flexbox algorithms is unclear,
             // see https://github.com/w3c/csswg-drafts/issues/11408.
-            self.box_.independent_formatting_context.is_table() &&
-                cross_axis == LogicalAxis::Inline,
+            self.box_.independent_formatting_context.is_table()
+                && cross_axis == LogicalAxis::Inline,
             || ratio_dependent_block_size,
         )
     }
@@ -2321,8 +2321,8 @@ impl FlexItemBox {
                 preferred_size_computes_to_auto.inline,
             ),
         };
-        let automatic_cross_size = if cross_size_computes_to_auto &&
-            item_with_auto_cross_size_stretches_to_line_size(align_self, &margin)
+        let automatic_cross_size = if cross_size_computes_to_auto
+            && item_with_auto_cross_size_stretches_to_line_size(align_self, &margin)
         {
             Size::Stretch
         } else {

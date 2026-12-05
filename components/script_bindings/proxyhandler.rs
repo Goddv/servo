@@ -30,10 +30,11 @@ use js::jsval::{ObjectValue, UndefinedValue};
 use js::realm::{AutoRealm, CurrentRealm};
 use js::rust::wrappers2::{
     AppendToIdVector, Call, GetObjectProto, GetRealmKeyObject, GetWeakMapEntry, GetWellKnownSymbol,
-    JS_AlreadyHasOwnPropertyById, JS_AtomizeAndPinString, JS_DefineFunctions, JS_DefineProperties,
-    JS_DefinePropertyById, JS_DeletePropertyById, JS_ValueToId, JS_ValueToSource, JS_WrapObject,
-    JS_WrapValue, NewWeakMapObject, RUST_INTERNED_STRING_TO_JSID, RUST_JSID_IS_VOID,
-    SetDataPropertyDescriptor, SetPropertyIgnoringNamedGetter, SetWeakMapEntry, int_to_jsid,
+    JS_AlreadyHasOwnPropertyById, JS_AtomizeAndPinString, JS_AtomizeUCStringN, JS_DefineFunctions,
+    JS_DefineProperties, JS_DefinePropertyById, JS_DeletePropertyById, JS_StringToId,
+    JS_ValueToSource, JS_WrapObject, JS_WrapValue, NewWeakMapObject, RUST_INTERNED_STRING_TO_JSID,
+    RUST_JSID_IS_VOID, SetDataPropertyDescriptor, SetPropertyIgnoringNamedGetter, SetWeakMapEntry,
+    int_to_jsid,
 };
 use js::rust::{
     Handle, HandleId, HandleObject, HandleValue, IntoHandle, MutableHandle, MutableHandleObject,
@@ -430,8 +431,8 @@ pub(crate) fn cross_origin_has_own<D: DomTypes>(
         return false;
     }
 
-    if is_none &&
-        !cross_origin_property_fallback::<D>(
+    if is_none
+        && !cross_origin_property_fallback::<D>(
             cx,
             proxy,
             id,
@@ -628,15 +629,15 @@ fn ensure_cross_origin_property_holder(
     // holder in our current Realm.
     out_holder.set(JS_NewObjectWithGivenProto(cx, None, HandleObject::null()));
 
-    if out_holder.get().is_null() ||
-        !unsafe {
+    if out_holder.get().is_null()
+        || !unsafe {
             JS_DefineProperties(
                 cx,
                 out_holder.handle(),
                 cross_origin_properties.attributes.as_ptr(),
             )
-        } ||
-        !unsafe {
+        }
+        || !unsafe {
             JS_DefineFunctions(
                 cx,
                 out_holder.handle(),
@@ -1038,13 +1039,16 @@ where
         }
 
         if let Some(properties) = config.supported_named_properties {
-            rooted!(&in(cx) let mut value = UndefinedValue());
-            rooted!(&in(cx) let mut id: jsid);
             for name in properties(unwrapped_proxy, &mut cx) {
-                name.to_jsval(&mut cx, value.handle_mut());
-                if !JS_ValueToId(&mut cx, value.handle(), id.handle_mut()) ||
-                    !AppendToIdVector(props, id.handle())
+                let name: Vec<u16> = name.str().encode_utf16().collect();
+                rooted!(&in(cx) let rooted = JS_AtomizeUCStringN(&cx, name.as_ptr(), name.len()));
+                rooted!(&in(cx) let mut rooted_jsid: jsid);
+                if rooted.is_null()
+                    || !JS_StringToId(&mut cx, rooted.handle(), rooted_jsid.handle_mut())
                 {
+                    return false;
+                }
+                if !AppendToIdVector(props, rooted_jsid.handle()) {
                     return false;
                 }
             }
@@ -1053,8 +1057,8 @@ where
         rooted!(&in(cx) let mut expando = ptr::null_mut::<JSObject>());
         get_expando_object(proxy, expando.handle_mut());
 
-        if !expando.is_null() &&
-            !GetPropertyKeys(
+        if !expando.is_null()
+            && !GetPropertyKeys(
                 &mut cx,
                 expando.handle(),
                 JSITER_OWNONLY | JSITER_HIDDEN | JSITER_SYMBOLS,
@@ -1118,8 +1122,8 @@ where
 
         rooted!(&in(cx) let mut expando = ptr::null_mut::<JSObject>());
         get_expando_object(proxy, expando.handle_mut());
-        if !expando.is_null() &&
-            !GetPropertyKeys(
+        if !expando.is_null()
+            && !GetPropertyKeys(
                 &mut cx,
                 expando.handle(),
                 JSITER_OWNONLY | JSITER_HIDDEN | JSITER_SYMBOLS,

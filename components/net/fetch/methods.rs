@@ -44,8 +44,8 @@ use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::CallbackSetter;
 use servo_base::id::PipelineId;
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
-use tokio::sync::Mutex as TokioMutex;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::futures::OwnedNotified;
+use tokio::sync::{Mutex as TokioMutex, Notify, mpsc, watch};
 
 use crate::connector::CACertificates;
 #[cfg(feature = "devtools")]
@@ -58,16 +58,18 @@ use crate::fetch::fetch_params::{
     ConsumePreloadedResources, FetchParams, SharedPreloadedResources,
 };
 use crate::filemanager_thread::FileManager;
-use crate::http_loader::{HttpState, determine_requests_referrer, http_fetch, set_default_accept};
+use crate::http_loader::{
+    BackpressureGuard, HttpState, determine_requests_referrer, http_fetch, set_default_accept,
+};
 use crate::protocols::{ProtocolRegistry, is_url_potentially_trustworthy};
 use crate::request_interceptor::RequestInterceptor;
 use crate::subresource_integrity::is_response_integrity_valid;
 
 pub type Target<'a> = &'a mut (dyn FetchTaskTarget + Send);
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone)]
 pub enum Data {
-    Payload(bytes::Bytes),
+    Payload(bytes::Bytes, Option<BackpressureGuard>),
     ContentLength(usize),
     Done,
     Cancelled,
@@ -109,6 +111,7 @@ pub struct FetchContext {
     pub file_token: FileTokenCheck,
     pub request_interceptor: Arc<TokioMutex<RequestInterceptor>>,
     pub cancellation_listener: Arc<CancellationListener>,
+    pub backpressure_listener: Option<BackpressureListener>,
     pub protocols: Arc<ProtocolRegistry>,
     pub websocket_chan: Option<Arc<Mutex<WebSocketChannel>>>,
     pub ca_certificates: CACertificates<'static>,
@@ -117,10 +120,12 @@ pub struct FetchContext {
     pub in_flight_keep_alive_records: SharedInflightKeepAliveRecords,
 }
 
+pub type BackpressureListener = watch::Receiver<u64>;
+
 #[derive(Default)]
 pub struct CancellationListener {
     cancelled: AtomicBool,
-    changed: Notify,
+    notify: Arc<Notify>,
 }
 
 impl CancellationListener {
@@ -128,13 +133,27 @@ impl CancellationListener {
         self.cancelled.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-        self.changed.notify_waiters();
+    /// Returns a Tokio OwnedNotified which completes after cancellation.
+    /// The OwnedNotified is guaranteed to complete immediately if this listener
+    /// has already been cancelled.
+    pub(crate) fn cancellation_notified(self: Arc<Self>) -> OwnedNotified {
+        let future = self.notify.clone().notified_owned();
+        // If this CancellationListener is already cancelled, immediately notify the
+        // newly created OwnedNotified
+        if self.cancelled() {
+            self.notify.notify_waiters();
+        }
+        future
     }
 
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.notify.notify_waiters();
+    }
+
+    /// Completes once this listener is cancelled, at once if it already is.
     pub(crate) async fn wait_cancelled(&self) {
-        let notified = self.changed.notified();
+        let notified = self.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         if !self.cancelled() {
@@ -177,11 +196,11 @@ pub(crate) fn transfers_request_body_stream_to_later_manual_redirect(
     request: &Request,
     response: &Response,
 ) -> bool {
-    request.mode == RequestMode::Navigate &&
-        request.redirect_mode == RedirectMode::Manual &&
-        request.body.is_some() &&
-        !response.is_network_error() &&
-        response
+    request.mode == RequestMode::Navigate
+        && request.redirect_mode == RedirectMode::Manual
+        && request.body.is_some()
+        && !response.is_network_error()
+        && response
             .actual_response()
             .status
             .try_code()
@@ -208,8 +227,8 @@ pub(crate) fn explicit_download_applies(request: &Request, url: &ServoUrl) -> bo
     match request.download_handling {
         Some(DownloadHandling::FromEmbedder) => true,
         Some(DownloadHandling::FromLink) => {
-            matches!(url.scheme(), "data" | "blob") ||
-                matches!(&request.client, Some(client) if
+            matches!(url.scheme(), "data" | "blob")
+                || matches!(&request.client, Some(client) if
                     matches!(&client.origin, Origin::Origin(origin) if *origin == url.origin()))
         },
         _ => false,
@@ -496,8 +515,8 @@ pub async fn main_fetch(
 
     // Step 3: If request’s local-URLs-only flag is set and request’s
     // current URL is not local, then set response to a network error.
-    if request.local_urls_only &&
-        !matches!(
+    if request.local_urls_only
+        && !matches!(
             request.current_url().scheme(),
             "about" | "blob" | "data" | "filesystem"
         )
@@ -525,8 +544,8 @@ pub async fn main_fetch(
 
     // Step 5. Upgrade request to a potentially trustworthy URL, if appropriate.
     // Step 6. Upgrade a mixed content request to a potentially trustworthy URL, if appropriate.
-    if should_upgrade_request_to_potentially_trustworthy(request, context) ||
-        should_upgrade_mixed_content_request(request, &context.protocols)
+    if should_upgrade_request_to_potentially_trustworthy(request, context)
+        || should_upgrade_mixed_content_request(request, &context.protocols)
     {
         trace!(
             "upgrading {} targeting {:?}",
@@ -688,10 +707,10 @@ pub async fn main_fetch(
                 }
             } else if !matches!(current_scheme, "http" | "https") {
                 Response::network_error(NetworkError::UnsupportedScheme)
-            } else if request.use_cors_preflight ||
-                (request.unsafe_request &&
-                    (!is_cors_safelisted_method(&request.method) ||
-                        request.headers.iter().any(|(name, value)| {
+            } else if request.use_cors_preflight
+                || (request.unsafe_request
+                    && (!is_cors_safelisted_method(&request.method)
+                        || request.headers.iter().any(|(name, value)| {
                             !is_cors_safelisted_request_header(&name, &value)
                         })))
             {
@@ -748,8 +767,8 @@ pub async fn main_fetch(
                 // Step 14.1.2. If request’s credentials mode is not "include" and headerNames
                 // contains `*`, then set response’s CORS-exposed header-name list to all unique
                 // header names in response’s header list.
-                if request.credentials_mode != CredentialsMode::Include &&
-                    list.iter().any(|header| header == "*")
+                if request.credentials_mode != CredentialsMode::Include
+                    && list.iter().any(|header| header == "*")
                 {
                     response.cors_exposed_header_name_list = response
                         .headers
@@ -778,12 +797,12 @@ pub async fn main_fetch(
     let internal_error = {
         // Tests for steps 17 and 18, before step 15 for borrowing concerns.
         let response_is_network_error = response.is_network_error();
-        let should_replace_with_nosniff_error = !response_is_network_error &&
-            should_be_blocked_due_to_nosniff(request.destination, &response.headers);
-        let should_replace_with_mime_type_error = !response_is_network_error &&
-            should_be_blocked_due_to_mime_type(request.destination, &response.headers);
-        let should_replace_with_mixed_content = !response_is_network_error &&
-            should_response_be_blocked_as_mixed_content(request, &response, &context.protocols);
+        let should_replace_with_nosniff_error = !response_is_network_error
+            && should_be_blocked_due_to_nosniff(request.destination, &response.headers);
+        let should_replace_with_mime_type_error = !response_is_network_error
+            && should_be_blocked_due_to_mime_type(request.destination, &response.headers);
+        let should_replace_with_mixed_content = !response_is_network_error
+            && should_response_be_blocked_as_mixed_content(request, &response, &context.protocols);
         let should_replace_with_csp_error = csp_request.is_some_and(|csp_request| {
             let (check_result, violations) = should_response_be_blocked_by_csp(
                 &csp_request,
@@ -863,11 +882,11 @@ pub async fn main_fetch(
         // contain `Range`, then set response and internalResponse to a network error.
         // Also checking if internal response is a network error to prevent crash from attemtping to
         // read status of a network error if we blocked the request above.
-        let internal_response = if !internal_response.is_network_error() &&
-            response_is_opaque &&
-            internal_response.status.is_a_range_status() &&
-            internal_response.range_requested &&
-            !request.headers.contains_key(RANGE)
+        let internal_response = if !internal_response.is_network_error()
+            && response_is_opaque
+            && internal_response.status.is_a_range_status()
+            && internal_response.range_requested
+            && !request.headers.contains_key(RANGE)
         {
             // Defer rebinding result
             blocked_error_response =
@@ -882,9 +901,9 @@ pub async fn main_fetch(
         // disregard any enqueuing toward it (if any).
         // NOTE: We check `internal_response` since we did not mutate `response` in the previous steps.
         let not_network_error = !response_is_network_error && !internal_response.is_network_error();
-        if not_network_error &&
-            (is_null_body_status(&internal_response.status) ||
-                matches!(request.method, Method::HEAD | Method::CONNECT))
+        if not_network_error
+            && (is_null_body_status(&internal_response.status)
+                || matches!(request.method, Method::HEAD | Method::CONNECT))
         {
             // when Fetch is used only asynchronously, we will need to make sure
             // that nothing tries to write to the body at this point
@@ -909,8 +928,8 @@ pub async fn main_fetch(
 
         // Step 19.2.
         let integrity_metadata = &request.integrity_metadata;
-        if response.termination_reason.is_none() &&
-            !is_response_integrity_valid(integrity_metadata, &response)
+        if response.termination_reason.is_none()
+            && !is_response_integrity_valid(integrity_metadata, &response)
         {
             Response::network_error(NetworkError::SubresourceIntegrity)
         } else {
@@ -1043,7 +1062,12 @@ async fn wait_for_response(
                 Some(Data::ContentLength(length)) => {
                     target.process_response_length_hint(request, length);
                 },
-                Some(Data::Payload(bytes)) => {
+                Some(Data::Payload(bytes, backpressure_guard)) => {
+                    if let Some(guard) = backpressure_guard
+                        && target.accept_backpressure()
+                    {
+                        guard.disarm();
+                    }
                     #[cfg(feature = "devtools")]
                     if let Some(body) = devtools_body.as_mut() {
                         body.append_chunk(&bytes);
@@ -1143,8 +1167,8 @@ impl RangeRequestBounds {
     pub fn get_final(&self, len: Option<u64>) -> Result<RelativePos, &'static str> {
         match self {
             RangeRequestBounds::Final(pos) => {
-                if let Some(len) = len &&
-                    pos.start <= len as i64
+                if let Some(len) = len
+                    && pos.start <= len as i64
                 {
                     return Ok(*pos);
                 }
@@ -1297,10 +1321,10 @@ async fn scheme_fetch(
 fn is_null_body_status(status: &HttpStatus) -> bool {
     matches!(
         status.try_code(),
-        Some(StatusCode::SWITCHING_PROTOCOLS) |
-            Some(StatusCode::NO_CONTENT) |
-            Some(StatusCode::RESET_CONTENT) |
-            Some(StatusCode::NOT_MODIFIED)
+        Some(StatusCode::SWITCHING_PROTOCOLS)
+            | Some(StatusCode::NO_CONTENT)
+            | Some(StatusCode::RESET_CONTENT)
+            | Some(StatusCode::NOT_MODIFIED)
     )
 }
 
@@ -1376,8 +1400,8 @@ fn should_be_blocked_due_to_mime_type(
     //    - mimeType’s essence starts with "audio/", "image/", or "video/".
     //    - mimeType’s essence is "text/csv".
     // Step 5: Return allowed.
-    destination.is_script_like() &&
-        match mime_type.type_() {
+    destination.is_script_like()
+        && match mime_type.type_() {
             mime::AUDIO | mime::VIDEO | mime::IMAGE => true,
             mime::TEXT if mime_type.subtype() == mime::CSV => true,
             _ => false,
@@ -1408,8 +1432,8 @@ pub fn should_request_be_blocked_as_mixed_content(
     // Step 1. Return allowed if one or more of the following conditions are met:
     // 1.1. Does settings prohibit mixed security contexts?
     // returns "Does Not Restrict Mixed Security Contexts" when applied to request’s client.
-    if do_settings_prohibit_mixed_security_contexts(request) ==
-        MixedSecurityProhibited::NotProhibited
+    if do_settings_prohibit_mixed_security_contexts(request)
+        == MixedSecurityProhibited::NotProhibited
     {
         return false;
     }
@@ -1440,8 +1464,8 @@ pub fn should_response_be_blocked_as_mixed_content(
     // Step 1. Return allowed if one or more of the following conditions are met:
     // 1.1. Does settings prohibit mixed security contexts? returns Does Not Restrict Mixed Content
     // when applied to request’s client.
-    if do_settings_prohibit_mixed_security_contexts(request) ==
-        MixedSecurityProhibited::NotProhibited
+    if do_settings_prohibit_mixed_security_contexts(request)
+        == MixedSecurityProhibited::NotProhibited
     {
         return false;
     }
@@ -1521,8 +1545,8 @@ fn should_upgrade_request_to_potentially_trustworthy(
 
         // Step 2.4 If tuple is contained in client's upgrade insecure navigations set,
         // then skip the remaining substeps, and continue upgrading request.
-        if let Some(tuple) = tuple &&
-            request
+        if let Some(tuple) = tuple
+            && request
                 .client
                 .as_ref()
                 .is_some_and(|client| client.upgrade_insecure_navigations_set.contains(&tuple))
@@ -1540,8 +1564,8 @@ fn should_upgrade_request_to_potentially_trustworthy(
         // request’s header list if any of the following criteria are met:
         // * request’s URL is not a potentially trustworthy URL
         // * request’s URL's host is not a preloadable HSTS host
-        if !is_url_potentially_trustworthy(&context.protocols, &request.current_url()) ||
-            request
+        if !is_url_potentially_trustworthy(&context.protocols, &request.current_url())
+            || request
                 .current_url()
                 .host_str()
                 .is_none_or(|host| context.state.hsts_list.read().is_host_secure(host))
@@ -1617,8 +1641,8 @@ fn should_upgrade_mixed_content_request(
     }
 
     // Step 1.3
-    if do_settings_prohibit_mixed_security_contexts(request) ==
-        MixedSecurityProhibited::NotProhibited
+    if do_settings_prohibit_mixed_security_contexts(request)
+        == MixedSecurityProhibited::NotProhibited
     {
         return false;
     }

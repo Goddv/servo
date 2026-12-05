@@ -136,9 +136,9 @@ impl BoxTree {
         base_style: ServoArc<ComputedValues>,
         writing_mode_source_style: &ServoArc<ComputedValues>,
     ) -> ServoArc<ComputedValues> {
-        if base_style.writing_mode == writing_mode_source_style.writing_mode &&
-            base_style.get_direction() == writing_mode_source_style.get_direction() &&
-            base_style.get_text_orientation() == writing_mode_source_style.get_text_orientation()
+        if base_style.writing_mode == writing_mode_source_style.writing_mode
+            && base_style.get_direction() == writing_mode_source_style.get_direction()
+            && base_style.get_text_orientation() == writing_mode_source_style.get_text_orientation()
         {
             return base_style;
         }
@@ -203,9 +203,9 @@ impl BoxTree {
 
         root_box.borrow_mut().with_base_mut(|base| {
             let root_overflow = AxesOverflow::from(&*base.style);
-            if root_overflow.x == Overflow::Visible &&
-                root_overflow.y == Overflow::Visible &&
-                let Some(body_overflow) = propagate_from_body()
+            if root_overflow.x == Overflow::Visible
+                && root_overflow.y == Overflow::Visible
+                && let Some(body_overflow) = propagate_from_body()
             {
                 return body_overflow;
             }

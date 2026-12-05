@@ -8,6 +8,7 @@
 //! and <http://tools.ietf.org/html/rfc7232>.
 
 use std::ops::Bound;
+use std::path::PathBuf;
 use std::sync::Arc as StdArc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
@@ -275,10 +276,10 @@ type QuickCachePlaceholderGuard<'a> = PlaceholderGuard<
 >;
 
 /// Is this state assigned to the private or public side.
-#[derive(Debug, MallocSizeOf, PartialEq)]
+#[derive(Debug)]
 pub enum HttpCacheAssignment {
-    /// Public Cache State, possibly stored to disk.
-    Public,
+    /// Public Cache State, possibly stored to disk at the given path.
+    Public(PathBuf),
     /// Private Cache State, not stored to disk.
     Private,
 }
@@ -305,8 +306,9 @@ impl MallocSizeOf for HttpCache {
         self.entries
             .iter()
             .map(|(_key, entry)| entry.blocking_read().size_of(ops))
-            .sum::<usize>() +
-            self.disk_cache
+            .sum::<usize>()
+            + self
+                .disk_cache
                 .as_ref()
                 .map(|data| data.size_of(ops))
                 .unwrap_or(0)
@@ -319,13 +321,21 @@ impl HttpCache {
         let size = pref!(network_http_cache_size)
             .try_into()
             .expect("http_cache_size needs to fit into u64");
-        let (disk_cache, lifecycle) = DiskCache::new(assignment);
+
+        let disk_cache = if pref!(network_http_disk_cache_enabled)
+            && let HttpCacheAssignment::Public(cache_directory) = assignment
+        {
+            DiskCache::new(cache_directory)
+        } else {
+            None
+        };
+
         let memory_cache = Cache::with(
             size,
             size as u64,
             UnitWeighter,
             DefaultHashBuilder::default(),
-            lifecycle,
+            MemoryCacheLifecycle::new(disk_cache.clone()),
         );
 
         Self {
@@ -360,8 +370,8 @@ pub struct MemoryCacheLifecycle {
 }
 
 impl MemoryCacheLifecycle {
-    pub(crate) fn empty() -> MemoryCacheLifecycle {
-        MemoryCacheLifecycle { disk_cache: None }
+    pub(crate) fn new(disk_cache: Option<StdArc<DiskCache>>) -> Self {
+        Self { disk_cache }
     }
 }
 
@@ -418,9 +428,9 @@ fn response_is_cacheable(metadata: &Metadata) -> bool {
     // 1. check for absence of private response directive <https://tools.ietf.org/html/rfc7234#section-5.2.2.6>
     // 2. check for absence of the Authorization header field.
     let mut is_cacheable = false;
-    if headers.contains_key(header::EXPIRES) ||
-        headers.contains_key(header::LAST_MODIFIED) ||
-        headers.contains_key(header::ETAG)
+    if headers.contains_key(header::EXPIRES)
+        || headers.contains_key(header::LAST_MODIFIED)
+        || headers.contains_key(header::ETAG)
     {
         is_cacheable = true;
     }
@@ -428,17 +438,17 @@ fn response_is_cacheable(metadata: &Metadata) -> bool {
         if directive.no_store() {
             return false;
         }
-        if directive.public() ||
-            directive.s_max_age().is_some() ||
-            directive.max_age().is_some() ||
-            directive.no_cache()
+        if directive.public()
+            || directive.s_max_age().is_some()
+            || directive.max_age().is_some()
+            || directive.no_cache()
         {
             // If cache-control is understood, we can use it and ignore pragma.
             return true;
         }
     }
-    if let Some(pragma) = headers.typed_get::<Pragma>() &&
-        pragma.is_no_cache()
+    if let Some(pragma) = headers.typed_get::<Pragma>()
+        && pragma.is_no_cache()
     {
         return false;
     }
@@ -524,8 +534,8 @@ fn get_response_expiry(response: &Response) -> ApproxDuration {
             return heuristic_freshness;
         }
         // Other status codes can only use heuristic freshness if the public cache directive is present.
-        if let Some(ref directives) = response.headers.typed_get::<CacheControl>() &&
-            directives.public()
+        if let Some(ref directives) = response.headers.typed_get::<CacheControl>()
+            && directives.public()
         {
             return heuristic_freshness;
         }
@@ -674,9 +684,9 @@ fn create_cached_response(
         ValidationStatus::Valid
     } else {
         ValidationStatus::Stale {
-            revalidate_in_background: within_stale_while_revalidate_window &&
-                !cached_resource.stale_while_revalidate.is_zero() &&
-                !request_demands_revalidation(request),
+            revalidate_in_background: within_stale_while_revalidate_window
+                && !cached_resource.stale_while_revalidate.is_zero()
+                && !request_demands_revalidation(request),
         }
     };
 
@@ -885,7 +895,7 @@ pub(crate) fn construct_response(
     done_chan: &mut DoneChannel,
     cache_result: &[CachedResource],
 ) -> Option<CachedResponse> {
-    if pref!(network_http_cache_disabled) {
+    if !pref!(network_http_cache_enabled) {
         return None;
     }
 
@@ -1186,7 +1196,7 @@ pub enum CachedResourcesOrGuard<'a> {
 impl<'a> CachedResourcesOrGuard<'a> {
     /// Insert into the cache according to http spec
     pub fn insert(self, request: &Request, response: &Response) {
-        if pref!(network_http_cache_disabled) {
+        if !pref!(network_http_cache_enabled) {
             return;
         }
 
@@ -1240,9 +1250,9 @@ impl<'a> CachedResourcesOrGuard<'a> {
                 // named in the `Vary` header.
                 if response.status == StatusCode::OK {
                     cached_resources.retain(|cached_resource| {
-                        cached_resource.status != StatusCode::OK ||
-                            !cached_resource.is_done() ||
-                            !cached_resource.vary_header_matches(&request.headers)
+                        cached_resource.status != StatusCode::OK
+                            || !cached_resource.is_done()
+                            || !cached_resource.vary_header_matches(&request.headers)
                     });
                 }
 

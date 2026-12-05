@@ -204,9 +204,9 @@ impl IndependentFormattingContext {
 
                 // Some replaced elements can have inner widgets, e.g. `<video controls>`.
                 let node = node_and_style_info.node;
-                let should_make_widget = node.pseudo_element_chain().is_empty() &&
-                    node.is_root_of_user_agent_widget() &&
-                    !contents.is_content_replacement;
+                let should_make_widget = node.pseudo_element_chain().is_empty()
+                    && node.is_root_of_user_agent_widget()
+                    && !contents.is_content_replacement;
                 let widget = should_make_widget.then(|| {
                     Self::construct_for_widget(context, node_and_style_info, propagated_data)
                 });
@@ -654,9 +654,9 @@ impl IndependentFormattingContext {
             // Aspect ratio on tables is underspecified.
             // https://github.com/w3c/csswg-drafts/issues/11419
             IndependentFormattingContextContents::Table(_) => None,
-            IndependentFormattingContextContents::Flow(_) |
-            IndependentFormattingContextContents::Flex(_) |
-            IndependentFormattingContextContents::Grid(_) => self
+            IndependentFormattingContextContents::Flow(_)
+            | IndependentFormattingContextContents::Flex(_)
+            | IndependentFormattingContextContents::Grid(_) => self
                 .style()
                 .preferred_aspect_ratio_for_non_replaced(padding_border_sums),
         }

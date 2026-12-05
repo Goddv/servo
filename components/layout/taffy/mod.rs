@@ -241,10 +241,10 @@ impl SpecificTaffyGridInfo {
         let containing_block_padding = containing_block_fragment.padding();
         PhysicalRect::new(
             PhysicalPoint::new(
-                Au::from_f32_px(area.left) -
-                    (containing_block_border.left + containing_block_padding.left),
-                Au::from_f32_px(area.top) -
-                    (containing_block_border.top + containing_block_padding.top),
+                Au::from_f32_px(area.left)
+                    - (containing_block_border.left + containing_block_padding.left),
+                Au::from_f32_px(area.top)
+                    - (containing_block_border.top + containing_block_padding.top),
             ),
             PhysicalSize::new(
                 Au::from_f32_px(area.right - area.left),

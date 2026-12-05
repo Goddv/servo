@@ -224,8 +224,8 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                 });
 
                 // Return early if only inline content sizes are requested
-                if inputs.run_mode == RunMode::ComputeSize &&
-                    inputs.axis == RequestedAxis::Horizontal
+                if inputs.run_mode == RunMode::ComputeSize
+                    && inputs.axis == RequestedAxis::Horizontal
                 {
                     return taffy::LayoutOutput::from_outer_size(taffy::Size {
                         width: inline_size + pb_sum.inline,
@@ -578,16 +578,16 @@ impl TaffyContainer {
                         ) - content_box_offset.y,
                     },
                     taffy::Size {
-                        width: layout.size.width -
-                            layout.padding.left -
-                            layout.padding.right -
-                            layout.border.left -
-                            layout.border.right,
-                        height: layout.size.height -
-                            layout.padding.top -
-                            layout.padding.bottom -
-                            layout.border.top -
-                            layout.border.bottom,
+                        width: layout.size.width
+                            - layout.padding.left
+                            - layout.padding.right
+                            - layout.border.left
+                            - layout.border.right,
+                        height: layout.size.height
+                            - layout.padding.top
+                            - layout.padding.bottom
+                            - layout.border.top
+                            - layout.border.bottom,
                     }
                     .map(Au::from_f32_px),
                 );

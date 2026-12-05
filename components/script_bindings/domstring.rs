@@ -677,8 +677,8 @@ impl TracedDOMString {
 
     /// <https://html.spec.whatwg.org/multipage/#valid-floating-point-number>
     pub fn is_valid_floating_point_number_string(&self) -> bool {
-        is_valid_floating_point_number_string(self.0.borrow_mut().ensure_rust_string()) &&
-            self.parse_floating_point_number().is_some()
+        is_valid_floating_point_number_string(self.0.borrow_mut().ensure_rust_string())
+            && self.parse_floating_point_number().is_some()
     }
 
     pub fn parse<T: FromStr>(&self) -> Result<T, <T as FromStr>::Err> {

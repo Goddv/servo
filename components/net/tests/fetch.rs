@@ -180,7 +180,7 @@ fn test_fetch_blob() {
         fn process_response_length_hint(&mut self, _: &Request, _: usize) {}
     }
 
-    let context = new_fetch_context(None, None);
+    let context = new_fetch_context(None, None, None);
 
     let bytes = b"content";
     let blob_buf = BlobBuf {
@@ -251,7 +251,7 @@ fn test_file() {
     .policy_container(Default::default())
     .build();
 
-    let mut context = new_fetch_context(None, None);
+    let mut context = new_fetch_context(None, None, None);
     let fetch_response = fetch_with_context(request, &mut context);
 
     // We should see an opaque-filtered response.
@@ -330,8 +330,8 @@ fn test_cors_preflight_fetch() {
     let handler =
         move |request: HyperRequest<Incoming>,
               response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
-            if request.method() == Method::OPTIONS &&
-                state.clone().fetch_add(1, Ordering::SeqCst) == 0
+            if request.method() == Method::OPTIONS
+                && state.clone().fetch_add(1, Ordering::SeqCst) == 0
             {
                 assert!(
                     request
@@ -402,8 +402,8 @@ fn test_cors_preflight_cache_fetch() {
     let handler =
         move |request: HyperRequest<Incoming>,
               response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
-            if request.method() == Method::OPTIONS &&
-                state.clone().fetch_add(1, Ordering::SeqCst) == 0
+            if request.method() == Method::OPTIONS
+                && state.clone().fetch_add(1, Ordering::SeqCst) == 0
             {
                 assert!(
                     request
@@ -477,8 +477,8 @@ fn test_cors_preflight_fetch_network_error() {
     let handler =
         move |request: HyperRequest<Incoming>,
               response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
-            if request.method() == Method::OPTIONS &&
-                state.clone().fetch_add(1, Ordering::SeqCst) == 0
+            if request.method() == Method::OPTIONS
+                && state.clone().fetch_add(1, Ordering::SeqCst) == 0
             {
                 assert!(
                     request
@@ -787,6 +787,7 @@ fn test_fetch_with_hsts() {
         file_token: FileTokenCheck::NotRequired,
         request_interceptor: Arc::new(TokioMutex::new(RequestInterceptor::new(embedder_proxy))),
         cancellation_listener: Arc::new(Default::default()),
+        backpressure_listener: Default::default(),
         protocols: Arc::new(ProtocolRegistry::default()),
         websocket_chan: None,
         ca_certificates: CACertificates::Default,
@@ -850,6 +851,7 @@ fn test_load_adds_host_to_hsts_list_when_url_is_https() {
         file_token: FileTokenCheck::NotRequired,
         request_interceptor: Arc::new(TokioMutex::new(RequestInterceptor::new(embedder_proxy))),
         cancellation_listener: Arc::new(Default::default()),
+        backpressure_listener: Default::default(),
         protocols: Arc::new(ProtocolRegistry::default()),
         websocket_chan: None,
         ca_certificates: CACertificates::Default,
@@ -918,6 +920,7 @@ fn test_fetch_self_signed() {
         file_token: FileTokenCheck::NotRequired,
         request_interceptor: Arc::new(TokioMutex::new(RequestInterceptor::new(embedder_proxy))),
         cancellation_listener: Arc::new(Default::default()),
+        backpressure_listener: Default::default(),
         protocols: Arc::new(ProtocolRegistry::default()),
         websocket_chan: None,
         ca_certificates: CACertificates::Default,
@@ -1301,7 +1304,7 @@ fn test_response_cache_status_is_local() {
         .build();
 
     // Use the same HttpCache for both fetches.
-    let mut context = new_fetch_context(None, None);
+    let mut context = new_fetch_context(None, None, None);
 
     // Cold request - response should come from the server.
     let initial_response = fetch_with_context(request.clone(), &mut context);
@@ -1342,7 +1345,7 @@ fn test_response_cache_status_is_validated() {
         .build();
 
     // Use the same HttpCache for both fetches.
-    let mut context = new_fetch_context(None, None);
+    let mut context = new_fetch_context(None, None, None);
 
     // Cold request - response should come from the server.
     let initial_response = fetch_with_context(request.clone(), &mut context);
@@ -1570,6 +1573,7 @@ fn test_fetch_request_intercepted() {
         file_token: FileTokenCheck::NotRequired,
         request_interceptor: Arc::new(TokioMutex::new(RequestInterceptor::new(embedder_proxy))),
         cancellation_listener: Arc::new(Default::default()),
+        backpressure_listener: Default::default(),
         protocols: Arc::new(ProtocolRegistry::default()),
         websocket_chan: None,
         ca_certificates: CACertificates::Default,
@@ -1644,7 +1648,7 @@ fn download_uses_the_redirected_response_and_its_filename() {
         },
     );
     let (proxy, messages) = create_generic_embedder_proxy_and_receiver();
-    let mut context = new_fetch_context(None, Some(proxy));
+    let mut context = new_fetch_context(None, Some(proxy), None);
     let download = std::thread::spawn(move || {
         loop {
             if let NetToEmbedderMsg::OfferUnsupportedResponse {
@@ -1689,6 +1693,10 @@ fn download_reports_truncation_and_can_cancel_a_stalled_server() {
     use net::embedder::{DownloadStream, NetToEmbedderMsg};
     use net_traits::request::DownloadHandling;
 
+    // This test serves by hand rather than through `make_server`, which is
+    // what normally starts the shared runtime.
+    let _ = net::test_util::create_embedder_proxy();
+
     for cancel in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = ServoUrl::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
@@ -1709,7 +1717,7 @@ fn download_reports_truncation_and_can_cancel_a_stalled_server() {
         });
 
         let (proxy, messages) = create_generic_embedder_proxy_and_receiver();
-        let mut context = new_fetch_context(None, Some(proxy));
+        let mut context = new_fetch_context(None, Some(proxy), None);
         let download = std::thread::spawn(move || {
             loop {
                 if let NetToEmbedderMsg::OfferUnsupportedResponse {
@@ -1789,7 +1797,7 @@ fn download_requested_by_embedder_saves_an_inline_response() {
         },
     );
     let (proxy, messages) = create_generic_embedder_proxy_and_receiver();
-    let mut context = new_fetch_context(None, Some(proxy));
+    let mut context = new_fetch_context(None, Some(proxy), None);
     let download = std::thread::spawn(move || {
         loop {
             if let NetToEmbedderMsg::OfferUnsupportedResponse {

@@ -46,8 +46,8 @@ impl<Boundaries: Iterator<Item = usize>> Iterator for BoundaryIterator<'_, Bound
         }
 
         let start = self.previous_boundary_in_characters;
-        let end = start +
-            Utf32CodeUnits::length_of(
+        let end = start
+            + Utf32CodeUnits::length_of(
                 AssumeUnder4GB,
                 &self.text[self.previous_boundary..next_boundary],
             );

@@ -64,14 +64,14 @@ impl EllipsisLayout {
         let style = containing_block.style;
         let inline_size = containing_block.inline_size();
         let text_overflow = &style.get_text().text_overflow;
-        if inline_end <= inline_size ||
-            !style.writing_mode.is_horizontal() ||
-            !matches!(
+        if inline_end <= inline_size
+            || !style.writing_mode.is_horizontal()
+            || !matches!(
                 style.get_box().overflow_x,
                 Overflow::Hidden | Overflow::Clip
-            ) ||
-            !text_overflow.sides_are_logical ||
-            text_overflow.second != TextOverflowSide::Ellipsis
+            )
+            || !text_overflow.sides_are_logical
+            || text_overflow.second != TextOverflowSide::Ellipsis
         {
             return None;
         }
@@ -518,9 +518,9 @@ impl LineItemLayout<'_, '_> {
         };
 
         let parent_offset = LogicalVec2 {
-            inline: self.current_state.inline_advance +
-                self.current_state.parent_offset.inline +
-                leading_pbm,
+            inline: self.current_state.inline_advance
+                + self.current_state.parent_offset.inline
+                + leading_pbm,
             block: block_start_offset,
         };
 
@@ -675,26 +675,27 @@ impl LineItemLayout<'_, '_> {
                 self.line_metrics.block_size - line_height + half_leading
             },
             _ => {
-                self.line_metrics.baseline_block_offset + inline_box_state.base.baseline_offset -
-                    space_above_baseline
+                self.line_metrics.baseline_block_offset + inline_box_state.base.baseline_offset
+                    - space_above_baseline
             },
         }
     }
 
     fn layout_text_run(&mut self, text_item: TextRunLineItem) {
-        if text_item.text.is_empty() && !text_item.is_empty_for_text_cursor {
+        if text_item.shaped_text_slice.is_none() && !text_item.is_empty_for_text_cursor {
             return;
         }
 
-        let mut number_of_justification_opportunities = 0;
-        let mut inline_advance = text_item
-            .text
-            .iter()
+        let (mut inline_advance, number_of_justification_opportunities) = text_item
+            .shaped_text_slice
+            .as_ref()
             .map(|shaped_text_slice| {
-                number_of_justification_opportunities += shaped_text_slice.total_word_separators();
-                shaped_text_slice.total_advance()
+                (
+                    shaped_text_slice.total_advance(),
+                    shaped_text_slice.total_word_separators(),
+                )
             })
-            .sum();
+            .unwrap_or_default();
 
         if !self.justification_adjustment.is_zero() {
             inline_advance += self
@@ -714,9 +715,9 @@ impl LineItemLayout<'_, '_> {
         let font_metrics = text_item.info.font_info.font.metrics(metrics_type);
         let start_corner = LogicalVec2 {
             inline: self.current_state.inline_advance,
-            block: self.current_state.baseline_offset -
-                font_metrics.ascent -
-                self.current_state.parent_offset.block,
+            block: self.current_state.baseline_offset
+                - font_metrics.ascent
+                - self.current_state.parent_offset.block,
         };
         let content_rect = LogicalRect {
             start_corner,
@@ -733,13 +734,13 @@ impl LineItemLayout<'_, '_> {
         );
 
         if let Some(ellipsis) = &mut self.ellipsis {
-            let start = start_corner.inline +
-                self.current_state.parent_offset.inline +
-                self.cumulative_relative_offset.inline;
+            let start = start_corner.inline
+                + self.current_state.parent_offset.inline
+                + self.cumulative_relative_offset.inline;
             ellipsis.consider_text(
                 start,
                 inline_advance,
-                &text_item.text,
+                text_item.shaped_text_slice.as_slice(),
                 self.justification_adjustment,
             );
         }
@@ -752,7 +753,7 @@ impl LineItemLayout<'_, '_> {
                     run_data: text_item.text_fragment_run_data,
                     font,
                     font_key,
-                    glyphs: text_item.text,
+                    shaped_text_slice: text_item.shaped_text_slice,
                     justification_adjustment: self.justification_adjustment,
                     character_range_in_dom_node: text_item.character_range_in_dom_node,
                     is_empty_for_text_cursor: text_item.is_empty_for_text_cursor,
@@ -777,10 +778,10 @@ impl LineItemLayout<'_, '_> {
             );
 
             let mut atomic_offset = LogicalVec2 {
-                inline: self.current_state.inline_advance +
-                    padding_border_margin_sides.inline_start,
-                block: block_start - self.current_state.parent_offset.block +
-                    padding_border_margin_sides.block_start,
+                inline: self.current_state.inline_advance
+                    + padding_border_margin_sides.inline_start,
+                block: block_start - self.current_state.parent_offset.block
+                    + padding_border_margin_sides.block_start,
             };
 
             let style = atomic_fragment.style();
@@ -809,10 +810,10 @@ impl LineItemLayout<'_, '_> {
             .append(positioning_context);
 
         if let Some(ellipsis) = &mut self.ellipsis {
-            let end = self.current_state.inline_advance +
-                self.current_state.parent_offset.inline +
-                self.cumulative_relative_offset.inline +
-                atomic.size.inline;
+            let end = self.current_state.inline_advance
+                + self.current_state.parent_offset.inline
+                + self.cumulative_relative_offset.inline
+                + atomic.size.inline;
             ellipsis.retain_through(end);
         }
         self.current_state.inline_advance += atomic.size.inline;
@@ -841,8 +842,8 @@ impl LineItemLayout<'_, '_> {
         // absolutely positioned element. If it's `inline` it would be placed inline
         // at the top of the line, but if it's block it would be placed in a new
         // block position after the linebox established by this line.
-        let block_position = self.layout.placement_state.current_margin.solve() -
-            self.current_state.parent_offset.block;
+        let block_position = self.layout.placement_state.current_margin.solve()
+            - self.current_state.parent_offset.block;
         let initial_start_corner =
             if style.get_box().original_display.outside() == DisplayOutside::Inline {
                 // Top of the line at the current inline position.
@@ -902,8 +903,8 @@ impl LineItemLayout<'_, '_> {
         let offset = LogicalVec2 {
             inline: Au::zero(),
             block: -self.line_metrics.block_offset,
-        } - self.current_state.parent_offset -
-            self.cumulative_relative_offset;
+        } - self.current_state.parent_offset
+            - self.cumulative_relative_offset;
         float.fragment.logical_rect.start_corner += offset;
 
         self.current_state
@@ -989,7 +990,7 @@ pub(super) struct TextRunLineItem {
     pub text_fragment_run_data: Arc<SharedTextRunData>,
     pub info: FontAndScriptInfo,
     pub base_fragment_info: BaseFragmentInfo,
-    pub text: Vec<Arc<ShapedTextSlice>>,
+    pub shaped_text_slice: Option<Arc<ShapedTextSlice>>,
     /// The range of characters this [`TextRunLineItem`] represents within the text of its
     /// original DOM node (modified by text transformation).
     pub character_range_in_dom_node: Range<Utf32CodeUnits>,
@@ -1001,62 +1002,42 @@ pub(super) struct TextRunLineItem {
 impl TextRunLineItem {
     /// Trim the removable white space at the end of this [`TextRunLineItem`].
     pub(crate) fn trim_removable_white_space_at_end(&mut self) {
-        while let Some(last) = self.text.last_mut() {
-            if last.all_removable() {
-                self.text.pop();
-                continue;
+        if let Some(shaped_text_slice) = self.shaped_text_slice.as_mut() {
+            if shaped_text_slice.all_removable() {
+                self.shaped_text_slice = None;
+            } else {
+                *shaped_text_slice = shaped_text_slice.without_removable_white_space();
             }
-            *last = last.without_removable_white_space();
-            break;
         }
     }
 
     fn trim_whitespace_at_start(&mut self, whitespace_trimmed: &mut Au) -> bool {
-        let index_of_first_non_whitespace = self
-            .text
-            .iter()
-            .position(|slice| !slice.all_removable())
-            .unwrap_or(self.text.len());
-
-        *whitespace_trimmed += self
-            .text
-            .drain(0..index_of_first_non_whitespace)
-            .map(|glyph| glyph.total_advance())
-            .sum();
-
+        if let Some(shaped_text_slice) = &self.shaped_text_slice
+            && shaped_text_slice.all_removable()
+        {
+            *whitespace_trimmed += shaped_text_slice.total_advance();
+            self.shaped_text_slice = None;
+        }
         // Only keep going if we only encountered whitespace.
-        self.text.is_empty()
+        self.shaped_text_slice.is_none()
     }
 
     /// Returns a [`TrailingWhiteSpace`] with the measurement of hanging
     /// and removable white space and boolean saying whether or not there
     /// was preceding content.
     pub(crate) fn trailing_white_space(&self) -> (TrailingWhiteSpace<Au>, bool) {
-        let mut hangable = Au::zero();
-        let mut removable = Au::zero();
-        let mut preceded_by_content = false;
-
-        for slice in self.text.iter().rev() {
-            if hangable.is_zero() {
-                removable += slice.removable_advance();
-            } else {
-                hangable += slice.removable_advance();
-            }
-            hangable += slice.hangable_advance();
-
-            if slice.has_non_hangable_non_removable_content() {
-                preceded_by_content = true;
-                break;
-            }
-        }
-
-        (
-            TrailingWhiteSpace {
-                hangable,
-                removable,
-            },
-            preceded_by_content,
-        )
+        let slice = self.shaped_text_slice.as_ref();
+        slice
+            .map(|slice| {
+                (
+                    TrailingWhiteSpace {
+                        hangable: slice.hangable_advance(),
+                        removable: slice.removable_advance(),
+                    },
+                    slice.has_non_hangable_non_removable_content(),
+                )
+            })
+            .unwrap_or_default()
     }
 }
 

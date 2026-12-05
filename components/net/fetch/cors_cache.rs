@@ -100,10 +100,10 @@ fn network_partition_key_for_request(request: &Request) -> NetworkPartitionKey {
 }
 
 fn match_headers(cors_cache: &CorsCacheEntry, cors_req: &Request) -> bool {
-    cors_cache.origin == cors_req.origin &&
-        cors_cache.url == cors_req.current_url() &&
-        (cors_cache.credentials || cors_req.credentials_mode != CredentialsMode::Include) &&
-        cors_cache.network_partition_key == network_partition_key_for_request(cors_req)
+    cors_cache.origin == cors_req.origin
+        && cors_cache.url == cors_req.current_url()
+        && (cors_cache.credentials || cors_req.credentials_mode != CredentialsMode::Include)
+        && cors_cache.network_partition_key == network_partition_key_for_request(cors_req)
 }
 
 /// A simple, vector-based CORS Cache
