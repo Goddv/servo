@@ -5618,6 +5618,8 @@ impl VirtualMethods for Element {
             s.children_changed(cx, mutation);
         }
 
+        // Relative selector invalidation follows Firefox:
+        // <https://github.com/mozilla-firefox/firefox/blob/3e9b55ee9bf86e8de3b35bab1770b9474f9cf6dc/layout/style/RestyleManager.cpp#L427-L633>
         let no_gc = cx.no_gc();
         let invalidate_relative_selectors = |node: &Node, state| {
             node.invalidate_relative_selectors(
