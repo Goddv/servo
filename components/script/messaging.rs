@@ -520,9 +520,14 @@ impl ScriptThreadReceivers {
                 #[cfg(feature = "webgpu")]
                 {
                     debug_assert_eq!(index, webgpu_index);
-                    MixedMessage::FromWebGPUServer(
-                        operation.recv(&*webgpu_receiver).unwrap().unwrap(),
-                    )
+                    // The WebGPU thread sends `WebGPUMsg::Exit` before it drops its sender, but
+                    // if it goes away without doing so (for instance because it panicked, or
+                    // because it was shut down before this script thread) the channel is
+                    // simply disconnected. Treat that the same as `Exit`, which stops this
+                    // thread from selecting on the channel again.
+                    MixedMessage::FromWebGPUServer(webgpu_message_or_exit(
+                        operation.recv(&*webgpu_receiver),
+                    ))
                 }
                 #[cfg(not(feature = "webgpu"))]
                 unreachable!("select returned an unknown index {index}")
@@ -568,9 +573,41 @@ impl ScriptThreadReceivers {
             return MixedMessage::FromImageCache(message).into();
         }
         #[cfg(feature = "webgpu")]
-        if let Ok(message) = self.webgpu_receiver.borrow().try_recv() {
-            return MixedMessage::FromWebGPUServer(message.unwrap()).into();
+        match self.webgpu_receiver.borrow().try_recv() {
+            Ok(message) => {
+                return MixedMessage::FromWebGPUServer(webgpu_message_or_exit(Ok(message))).into();
+            },
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                return MixedMessage::FromWebGPUServer(webgpu_message_or_exit(Err(
+                    crossbeam_channel::RecvError,
+                )))
+                .into();
+            },
+            Err(crossbeam_channel::TryRecvError::Empty) => {},
         }
         None
+    }
+}
+
+/// Turn the result of receiving from the WebGPU thread's channel into a message for the script
+/// thread. A disconnected channel, or an IPC error routed through it, means the WebGPU thread is
+/// gone, so it becomes [`WebGPUMsg::Exit`] rather than a panic.
+#[cfg(feature = "webgpu")]
+fn webgpu_message_or_exit(
+    result: Result<
+        Result<WebGPUMsg, servo_base::generic_channel::SendError>,
+        crossbeam_channel::RecvError,
+    >,
+) -> WebGPUMsg {
+    match result {
+        Ok(Ok(message)) => message,
+        Ok(Err(error)) => {
+            log::warn!("WebGPU channel error, treating it as WebGPU exit: {error:?}");
+            WebGPUMsg::Exit
+        },
+        Err(crossbeam_channel::RecvError) => {
+            log::warn!("WebGPU channel disconnected without an exit message");
+            WebGPUMsg::Exit
+        },
     }
 }

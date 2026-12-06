@@ -82,9 +82,9 @@ impl WGPU {
                     noop: wgpu_types::NoopBackendOptions::default(),
                 },
 
-                flags: wgpu_types::InstanceFlags::from_build_config() |
-                    wgpu_types::InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION |
-                    wgpu_types::InstanceFlags::STRICT_WEBGPU_COMPLIANCE,
+                flags: wgpu_types::InstanceFlags::from_build_config()
+                    | wgpu_types::InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION
+                    | wgpu_types::InstanceFlags::STRICT_WEBGPU_COMPLIANCE,
                 // TODO(sagudev): firefox actually sets this, but it can cause OOM for us
                 // meaning that we are likely leaking something
                 memory_budget_thresholds: wgpu_types::MemoryBudgetThresholds {
@@ -434,7 +434,10 @@ impl WGPU {
                     },
                     WebGPURequest::DropDevice(device_id) => {
                         self.global.device_remove(device_id);
-                        let pipeline_id = self.devices.remove(&device_id).unwrap();
+                        let Some(pipeline_id) = self.devices.remove(&device_id) else {
+                            warn!("DropDevice for unknown device {device_id:?}");
+                            continue;
+                        };
                         if let Err(e) = self.script_sender.send(WebGPUMsg::FreeDevice {
                             device_id,
                             pipeline_id,
@@ -527,13 +530,15 @@ impl WGPU {
                                 self.global.device_on_uncaptured_error(
                                     device_id,
                                     Arc::new(move |error| {
-                                        sender
-                                            .send(WebGPUMsg::UncapturedError {
-                                                device,
-                                                pipeline_id,
-                                                error: error.into(),
-                                            })
-                                            .unwrap();
+                                        // The script thread may already be gone during
+                                        // shutdown; that must not take this thread down too.
+                                        if let Err(e) = sender.send(WebGPUMsg::UncapturedError {
+                                            device,
+                                            pipeline_id,
+                                            error: error.into(),
+                                        }) {
+                                            warn!("Failed to send WebGPUMsg::UncapturedError: {e}");
+                                        }
                                     }),
                                 );
                                 let mut descriptor = descriptor;
@@ -581,8 +586,8 @@ impl WGPU {
                         buffer_id,
                         buffer_update,
                     } => {
-                        if let BufferUpdate::Write(data, range) = &buffer_update &&
-                            let Ok(mapping) = self.global.buffer_get_mapped_range(
+                        if let BufferUpdate::Write(data, range) = &buffer_update
+                            && let Ok(mapping) = self.global.buffer_get_mapped_range(
                                 buffer_id,
                                 range.start,
                                 Some(range.end - range.start),
