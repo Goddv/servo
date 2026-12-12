@@ -5,7 +5,7 @@
 use std::sync::LazyLock;
 
 use app_units::Au;
-use fonts::FontMetricsType;
+use fonts::TypographicMode;
 use layout_api::{AxesOverflow, LayoutElementType, LayoutNode, LayoutNodeType};
 use malloc_size_of_derive::MallocSizeOf;
 use servo_config::pref;
@@ -27,8 +27,8 @@ use style::values::CSSFloat;
 use style::values::computed::basic_shape::ClipPath;
 use style::values::computed::image::Image as ComputedImageLayer;
 use style::values::computed::{
-    BorderSideWidth, BorderStyle, Inset, ItemPlacement, LengthPercentage, Margin, SelfAlignment,
-    TextWrapMode, TopLayer, WhiteSpaceCollapse,
+    BorderSideWidth, BorderStyle, Inert, Inset, Interactivity, ItemPlacement, LengthPercentage,
+    Margin, PointerEvents, SelfAlignment, TextWrapMode, TopLayer, Visibility, WhiteSpaceCollapse,
 };
 use style::values::generics::box_::Perspective;
 use style::values::generics::position::{GenericAspectRatio, PreferredRatio};
@@ -359,7 +359,11 @@ pub(crate) trait ComputedValuesExt {
     fn effective_z_index(&self, fragment_flags: FragmentFlags) -> i32;
     fn effective_overflow(&self, fragment_flags: FragmentFlags) -> AxesOverflow;
     fn used_transform_style(&self, fragment_flags: FragmentFlags) -> ComputedTransformStyle;
-    fn establishes_block_formatting_context(&self, fragment_flags: FragmentFlags) -> bool;
+    fn establishes_block_formatting_context(
+        &self,
+        fragment_flags: FragmentFlags,
+        parent_box_style: &Self,
+    ) -> bool;
     fn establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_scroll_container(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_or_extends_3d_rendering_context(&self, fragment_flags: FragmentFlags) -> bool;
@@ -400,8 +404,11 @@ pub(crate) trait ComputedValuesExt {
     /// Whether or not this style causes conditional hanging in inline layout
     /// i.e. if it is `white-space-collapse: preserve` and `text-wrap-mode: wrap`.
     fn white_space_may_hang_conditionally(&self) -> bool;
-    /// Get the [`FontMetricsType`] for these [`ComputedValues`] based on the writing mode.
-    fn font_metrics_type(&self) -> FontMetricsType;
+    /// Get the [`TypographicMode`] for these [`ComputedValues`] based on the writing mode.
+    fn typographic_mode(&self) -> TypographicMode;
+    /// Whether this style indicates that a `Fragment` will participate in hit testing
+    /// based on the vairous style properties that affect it.
+    fn participates_in_hit_testing(&self, fragment_flags: FragmentFlags) -> bool;
 }
 
 impl ComputedValuesExt for ComputedValues {
@@ -765,7 +772,11 @@ impl ComputedValuesExt for ComputedValues {
     /// NOTE: This should be kept in sync with the checks in `impl
     /// TElement::compute_layout_damage` for `ServoLayoutElement` in
     /// `components/script/layout_dom/element.rs`.
-    fn establishes_block_formatting_context(&self, fragment_flags: FragmentFlags) -> bool {
+    fn establishes_block_formatting_context(
+        &self,
+        fragment_flags: FragmentFlags,
+        parent_box_style: &Self,
+    ) -> bool {
         if self.establishes_scroll_container(fragment_flags) {
             return true;
         }
@@ -784,6 +795,15 @@ impl ComputedValuesExt for ComputedValues {
         // for block containers, but we do not support subgrid containers yet which is the
         // only other case.
         if self.get_position().align_content.primary() != AlignFlags::NORMAL {
+            return true;
+        }
+
+        // Per <https://www.w3.org/TR/css-writing-modes-4/#block-flow>:
+        // > If a box has a different writing-mode value than its parent box (i.e. nearest
+        // > ancestor without display: contents): [...]
+        // > - If the box is a block container, then it establishes an independent block
+        // >   formatting context.
+        if self.get_writing_mode() != parent_box_style.get_writing_mode() {
             return true;
         }
 
@@ -1220,12 +1240,36 @@ impl ComputedValuesExt for ComputedValues {
             && *self.get_text_wrap_mode() == TextWrapMode::Wrap
     }
 
-    fn font_metrics_type(&self) -> FontMetricsType {
+    /// <https://www.w3.org/TR/css-writing-modes-3/#typographic-mode>
+    fn typographic_mode(&self) -> TypographicMode {
         if self.writing_mode.is_horizontal() || self.writing_mode.is_sideways() {
-            FontMetricsType::Horizontal
+            TypographicMode::Horizontal
         } else {
-            FontMetricsType::Vertical
+            TypographicMode::Vertical
         }
+    }
+
+    fn participates_in_hit_testing(&self, fragment_flags: FragmentFlags) -> bool {
+        if fragment_flags.contains(FragmentFlags::IS_ROOT_ELEMENT) {
+            return true;
+        }
+        if fragment_flags.contains(FragmentFlags::DO_NOT_PAINT) {
+            return false;
+        }
+
+        // <https://drafts.csswg.org/css-ui-4/#inertness>
+        // > Hit-testing must act as if the pointer-events property were set to none.
+        let inherited_ui = self.get_inherited_ui();
+        if inherited_ui.pointer_events == PointerEvents::None ||
+            inherited_ui._moz_inert == Inert::Inert ||
+            inherited_ui.interactivity == Interactivity::Inert
+        {
+            return false;
+        }
+        if self.get_inherited_box().visibility != Visibility::Visible {
+            return false;
+        }
+        true
     }
 }
 

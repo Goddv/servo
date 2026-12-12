@@ -48,6 +48,7 @@ use selectors::matching::ElementSelectorFlags;
 use selectors::parser::SelectorList;
 use selectors::sink::Push;
 use servo_arc::{Arc as ServoArc, ArcBorrow as ServoArcBorrow};
+use servo_url::ServoUrl;
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 use style::context::QuirksMode;
@@ -116,11 +117,15 @@ use crate::dom::bindings::domname::{
     self, is_valid_attribute_local_name, namespace_from_domstring,
 };
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
-use crate::dom::bindings::inheritance::{Castable, ElementTypeId, HTMLElementTypeId, NodeTypeId};
+use crate::dom::bindings::inheritance::{
+    Castable, ElementTypeId, HTMLElementTypeId, NodeTypeId, SVGElementTypeId,
+    SVGGraphicsElementTypeId,
+};
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom, ToLayout};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::bindings::weakref::WeakRef;
 use crate::dom::csp::{CspReporting, InlineCheckType, SourcePosition};
 use crate::dom::customelementregistry::{
     CallbackReaction, CustomElementDefinition, CustomElementReaction, CustomElementRegistry,
@@ -176,6 +181,7 @@ use crate::dom::html::interactive::htmldialogelement::HTMLDialogElement;
 use crate::dom::html::internals::elementinternals::ElementInternals;
 use crate::dom::intersectionobserver::{IntersectionObserver, IntersectionObserverRegistration};
 use crate::dom::iterators::ShadowIncluding;
+use crate::dom::links::htmlhyperlinkelementutils::HyperlinkElement;
 use crate::dom::mathmlelement::MathMLElement;
 use crate::dom::mutationobserver::{Mutation, MutationObserver};
 use crate::dom::namednodemap::NamedNodeMap;
@@ -190,6 +196,7 @@ use crate::dom::raredata::ElementRareData;
 use crate::dom::sanitizer::Sanitizer;
 use crate::dom::servoparser::ServoParser;
 use crate::dom::shadowroot::shadowroot::{IsUserAgentWidget, ShadowRoot};
+use crate::dom::svg::svgaelement::SVGAElement;
 use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::text::Text;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
@@ -3164,7 +3171,7 @@ impl Element {
             .as_ref()?
             .explicitly_set_attr_elements
             .get(attr)
-            .map(|element| element.as_rooted())
+            .and_then(WeakRef::root)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#attr-associated-element>
@@ -3190,7 +3197,9 @@ impl Element {
                 .upcast::<Node>()
                 .inclusive_ancestors(ShadowIncluding::Yes)
                 .skip(1)
-                .any(|ancestor| ancestor.is_ancestor_of(explicitly_set_attr_element_node))
+                .any(|ancestor| {
+                    ancestor.is_ancestor_of(cx.no_gc(), explicitly_set_attr_element_node)
+                })
             {
                 return Some(explicitly_set_attr_element);
             }
@@ -3246,11 +3255,9 @@ impl Element {
         self.set_string_attribute(cx, attr, DOMString::new());
 
         // Step 3. Set this's explicitly set attr-element to a weak reference to the given value.
-        //
-        // FIXME: weak reference
         self.ensure_rare_data(cx.no_gc())
             .explicitly_set_attr_elements
-            .insert(attr.clone(), Dom::from_ref(value));
+            .insert(attr.clone(), WeakRef::new(value));
     }
 }
 
@@ -5676,9 +5683,48 @@ impl Element {
                 let element = self.downcast::<HTMLElement>().unwrap();
                 Some(element as &dyn Activatable)
             },
+            NodeTypeId::Element(ElementTypeId::SVGElement(
+                SVGElementTypeId::SVGGraphicsElement(SVGGraphicsElementTypeId::SVGAElement),
+            )) => {
+                let element = self.downcast::<SVGAElement>().unwrap();
+                Some(element as &dyn Activatable)
+            },
             _ => None,
         };
         element.filter(|elem| elem.is_instance_activatable())
+    }
+
+    /// Get the full URL of the `href` attribute of this hyperlink element, returning
+    /// `None` if the URL could not be parsed against the `Document`'s base URL.
+    pub(crate) fn full_href_url_for_user_interface(&self) -> Option<ServoUrl> {
+        debug_assert!(self.as_maybe_hyperlink().is_some());
+        let href = self.get_attribute_string_ref(&local_name!("href"))?;
+        self.owner_document()
+            .base_url()
+            .join(href.value().as_ref())
+            .ok()
+    }
+
+    pub(crate) fn as_maybe_hyperlink(&self) -> Option<&dyn HyperlinkElement> {
+        match self.upcast::<Node>().type_id() {
+            NodeTypeId::Element(ElementTypeId::HTMLElement(
+                HTMLElementTypeId::HTMLAnchorElement,
+            )) => {
+                let element = self.downcast::<HTMLAnchorElement>().unwrap();
+                Some(element as &dyn HyperlinkElement)
+            },
+            NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLAreaElement)) => {
+                let element = self.downcast::<HTMLAreaElement>().unwrap();
+                Some(element as &dyn HyperlinkElement)
+            },
+            NodeTypeId::Element(ElementTypeId::SVGElement(
+                SVGElementTypeId::SVGGraphicsElement(SVGGraphicsElementTypeId::SVGAElement),
+            )) => {
+                let element = self.downcast::<SVGAElement>().unwrap();
+                Some(element as &dyn HyperlinkElement)
+            },
+            _ => None,
+        }
     }
 
     pub(crate) fn as_stylesheet_owner(&self) -> Option<&dyn StylesheetOwner> {

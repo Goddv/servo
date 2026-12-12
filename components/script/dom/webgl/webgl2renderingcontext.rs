@@ -80,7 +80,6 @@ use crate::dom::webgl::webgltexture::WebGLTexture;
 use crate::dom::webgl::webgltransformfeedback::WebGLTransformFeedback;
 use crate::dom::webgl::webgluniformlocation::WebGLUniformLocation;
 use crate::dom::webgl::webglvertexarrayobject::WebGLVertexArrayObject;
-use crate::dom::window::Window;
 
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 #[derive(JSTraceable, MallocSizeOf)]
@@ -177,17 +176,17 @@ impl WebGL2RenderingContext {
 
     pub(crate) fn new(
         cx: &mut js::context::JSContext,
-        window: &Window,
+        global: &GlobalScope,
         canvas: &RootedHTMLCanvasElementOrOffscreenCanvas,
         size: Size2D<u32>,
         attrs: GLContextAttributes,
     ) -> Option<DomRoot<WebGL2RenderingContext>> {
         let base =
-            WebGLRenderingContext::new(cx, window, canvas, WebGLVersion::WebGL2, size, attrs)?;
+            WebGLRenderingContext::new(cx, global, canvas, WebGLVersion::WebGL2, size, attrs)?;
         Some(reflect_dom_object(
             cx,
             Box::new(WebGL2RenderingContext::new_inherited(&base)),
-            window,
+            global,
         ))
     }
 
@@ -3656,6 +3655,14 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
             Err(_) => return Ok(()),
         };
 
+        if let Err(error) = self
+            .base
+            .validate_tex_image_source_format(internal_format, data_type)
+        {
+            self.base.webgl_error(error);
+            return Ok(());
+        }
+
         let pixels = match self.base.get_image_pixels(no_gc, source)? {
             Some(pixels) => pixels,
             None => return Ok(()),
@@ -4804,7 +4811,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         let (size, ty, name) = receiver.recv().unwrap();
         Some(WebGLActiveInfo::new(
             cx,
-            self.base.global().as_window(),
+            &self.base.global(),
             size,
             ty,
             DOMString::from(name),

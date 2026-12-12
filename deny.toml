@@ -124,6 +124,10 @@ skip = [
     # Duplicated by winit.
     "windows-sys",
 
+    # Duplicated by quite a few crates. The ecosystem seems
+    # to be upgrading slowly.
+    "windows-link",
+
     # Duplicated by gilrs.
     "core-foundation",
 
@@ -216,20 +220,8 @@ skip = [
     "jiff",
     "jiff-core",
 
-    # vello uses old version of wgpu
-    "wgpu-types",
-    "wgpu-naga-bridge",
-    "wgpu-hal",
-    "wgpu-core-deps-emscripten",
-    "wgpu-core-deps-apple",
-    "wgpu-core",
-    "naga-types",
-    "naga",
-
     # duplicated by wgpu
     "glow",
-    "bit-vec",
-    "bit-set",
 ]
 
 # github.com organizations to allow git sources for

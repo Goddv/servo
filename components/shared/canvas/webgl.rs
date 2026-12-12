@@ -125,6 +125,8 @@ pub enum WebGLMsg {
         WebGLContextId,
         Size2D<u32>,
         GenericSender<Result<(), String>>,
+        /// Returns which size it was actually resized to.
+        GenericSender<Size2D<u32>>,
     ),
     /// Drops a WebGLContext.
     RemoveContext(WebGLContextId),
@@ -166,6 +168,8 @@ pub struct WebGLCreateContextResult {
     pub glsl_version: WebGLSLVersion,
     /// The GL API used by the context.
     pub api_type: GlType,
+    /// The size the context choose.
+    pub size: Size2D<u32>,
 }
 
 /// Defines the WebGL version
@@ -228,9 +232,14 @@ impl WebGLMsgSender {
         &self,
         size: Size2D<u32>,
         sender: GenericSender<Result<(), String>>,
+        size_returner: GenericSender<Size2D<u32>>,
     ) -> WebGLSendResult {
-        self.sender
-            .send(WebGLMsg::ResizeContext(self.ctx_id, size, sender))
+        self.sender.send(WebGLMsg::ResizeContext(
+            self.ctx_id,
+            size,
+            sender,
+            size_returner,
+        ))
     }
 
     #[inline]
@@ -1365,6 +1374,53 @@ impl TexFormat {
             TexFormat::CompressedRgbaS3tcDxt5 => &[TexDataType::UnsignedByte][..],
             _ => &[][..],
         }
+    }
+
+    /// Returns the data types a WebGL 2 upload from a `TexImageSource` may use with this internal
+    /// format, or `None` if such uploads cannot use it.
+    /// <https://registry.khronos.org/webgl/specs/latest/2.0/#TEXTURE_TYPES_FORMATS_FROM_DOM_ELEMENTS_TABLE>
+    pub fn tex_image_source_data_types(self) -> Option<&'static [TexDataType]> {
+        let data_types: &'static [TexDataType] = match self {
+            TexFormat::RGB | TexFormat::RGB565 => {
+                &[TexDataType::UnsignedByte, TexDataType::UnsignedShort565]
+            },
+            TexFormat::RGBA => &[
+                TexDataType::UnsignedByte,
+                TexDataType::UnsignedShort4444,
+                TexDataType::UnsignedShort5551,
+            ],
+            TexFormat::LuminanceAlpha |
+            TexFormat::Luminance |
+            TexFormat::Alpha |
+            TexFormat::R8 |
+            TexFormat::R8ui |
+            TexFormat::RG8 |
+            TexFormat::RG8ui |
+            TexFormat::RGB8 |
+            TexFormat::SRGB8 |
+            TexFormat::RGB8ui |
+            TexFormat::RGBA8 |
+            TexFormat::SRGB8Alpha8 |
+            TexFormat::RGBA8ui => &[TexDataType::UnsignedByte],
+            TexFormat::R16f |
+            TexFormat::RG16f |
+            TexFormat::RGB9E5 |
+            TexFormat::RGB16f |
+            TexFormat::RGBA16f => &[TexDataType::HalfFloat, TexDataType::Float],
+            TexFormat::R32f | TexFormat::RG32f | TexFormat::RGB32f | TexFormat::RGBA32f => {
+                &[TexDataType::Float]
+            },
+            TexFormat::R11fG11fB10f => &[
+                TexDataType::UnsignedInt10f11f11fRev,
+                TexDataType::HalfFloat,
+                TexDataType::Float,
+            ],
+            TexFormat::RGB5A1 => &[TexDataType::UnsignedByte, TexDataType::UnsignedShort5551],
+            TexFormat::RGB10A2 => &[TexDataType::UnsignedInt2101010Rev],
+            TexFormat::RGBA4 => &[TexDataType::UnsignedByte, TexDataType::UnsignedShort4444],
+            _ => return None,
+        };
+        Some(data_types)
     }
 
     pub fn required_webgl_version(self) -> WebGLVersion {

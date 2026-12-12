@@ -20,7 +20,6 @@ devtools = ["dep:devtools_traits", "script_traits/devtools"]
 gamepad = ["embedder_traits/gamepad"]
 tracing = ["dep:tracing", "servo-canvas/tracing"]
 multiprocess = []
-vello = ["servo-canvas/vello"]
 webgpu = ["dep:webgpu", "dep:webgpu_traits", "script_traits/webgpu"]
 webgl = []
 
@@ -72,4 +71,4 @@ webxr-api = { workspace = true }
 gaol = { workspace = true }
 
 [dev-dependencies]
-fonts = { workspace = true, features = ["harfrust"] }
+fonts = { workspace = true }

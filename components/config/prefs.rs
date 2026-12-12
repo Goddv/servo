@@ -93,6 +93,7 @@ pub fn set(preferences: Preferences) {
         "layout.css.writing-mode.text-orientation.enabled",
         preferences.layout_css_writing_mode_enabled
     );
+    stylo_static_prefs::set_pref!("layout.css.baseline-metric.modern.enabled", true);
 
     *PREFERENCES.write().unwrap() = preferences;
 
@@ -128,12 +129,6 @@ pub struct Preferences {
     pub fonts_monospace: String,
     pub fonts_default_size: u64,
     pub fonts_default_monospace_size: u64,
-    /// Shaping backend:
-    ///
-    /// - harfrust - Use HarfRust shaper
-    /// - harfbuzz - Use HarfBuzz shaper
-    /// - compare  - debug setting which runs both shaping backends, diffs output and compares performance.
-    pub fonts_shaping_backend: String,
     /// The amount of time that a half cycle of a text caret blink takes in milliseconds.
     /// If this value is less than or equal to zero, then caret blink is disabled.
     pub editing_caret_blink_time: u64,
@@ -159,11 +154,10 @@ pub struct Preferences {
     // feature: Media Capture and Streams API | #26861 | Web/API/Media_Capture_and_Streams_API
     pub dom_canvas_capture_enabled: bool,
     pub dom_canvas_text_enabled: bool,
-    /// Selects canvas backend
+    /// Selects the canvas backend.
     ///
-    /// Available values:
-    /// - vello
-    /// - Everything else selects vello_cpu
+    /// The only implemented backend is `vello_cpu`; empty and unknown values
+    /// also select it, to make it easier to add backends in future.
     pub dom_canvas_backend: String,
     /// Maximum number of buffered canvas commands before an automatic flush is triggered.
     ///
@@ -173,8 +167,6 @@ pub struct Preferences {
     /// See <https://github.com/servo/servo/pull/45301> for measurements.
     pub dom_canvas_msg_buffer_size: u64,
     pub dom_composition_event_enabled: bool,
-    // feature: CookieStore | #37674 | Web/API/CookieStore
-    pub dom_cookiestore_enabled: bool,
     // feature: Credential Management API | #38788 | Web/API/Credential_Management_API
     pub dom_credential_management_enabled: bool,
     // feature: WebCrypto API | #40687 | Web/API/Web_Crypto_API
@@ -487,7 +479,6 @@ impl Preferences {
             dom_canvas_backend: String::new(),
             dom_canvas_msg_buffer_size: 16,
             dom_composition_event_enabled: false,
-            dom_cookiestore_enabled: false,
             dom_credential_management_enabled: false,
             dom_crypto_subtle_enabled: true,
             dom_document_dblclick_dist: 1,
@@ -575,7 +566,6 @@ impl Preferences {
             fonts_monospace: String::new(),
             fonts_sans_serif: String::new(),
             fonts_serif: String::new(),
-            fonts_shaping_backend: String::new(),
             gfx_precache_shaders: false,
             gfx_text_antialiasing_enabled: true,
             gfx_subpixel_text_antialiasing_enabled: true,

@@ -68,6 +68,7 @@ use profile_traits::mem::ProfilerChan as MemProfilerChan;
 use profile_traits::time::ProfilerChan as TimeProfilerChan;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use script_bindings::cell::{DomRefCell, Ref};
+use script_bindings::codegen::GenericBindings::ElementBinding::ScrollLogicalPosition;
 use script_bindings::dom::UnrootedDom;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::interfaces::{HasOrigin, WindowHelpers};
@@ -155,7 +156,7 @@ use crate::dom::csp::GlobalCspReporting;
 use crate::dom::css::cssstyledeclaration::{CSSModificationAccess, CSSStyleOwner};
 use crate::dom::css::cssstyleproperties::CSSStyleProperties;
 use crate::dom::customelementregistry::CustomElementRegistry;
-use crate::dom::document::focus::FocusableArea;
+use crate::dom::document::focus::{FocusableArea, FocusableAreaKind};
 use crate::dom::document::{
     AbortReason, AnimationFrameCallback, Document, LocalDescendantNavigablesIterator,
 };
@@ -183,6 +184,7 @@ use crate::dom::performanceresourcetiming::InitiatorType;
 use crate::dom::promise::RootedPromise;
 use crate::dom::reporting::reportingendpoint::{ReportingEndpoint, SendReportsToEndpoints};
 use crate::dom::reporting::reportingobserver::ReportingObserver;
+use crate::dom::scrolling_box::ScrollAxisState;
 use crate::dom::selection::Selection;
 use crate::dom::selection_range::RootedSelectionBoundary;
 use crate::dom::serviceworker::cachestorage::CacheStorage;
@@ -3142,14 +3144,6 @@ impl Window {
         self.reflow(cx, ReflowGoal::LayoutQuery(query_msg));
     }
 
-    /// Trigger a reflow that is required by a certain queries.
-    #[expect(unsafe_code)]
-    pub(crate) fn layout_reflow_deprecated(&self, query_msg: QueryMsg) {
-        // TODO https://github.com/servo/servo/issues/44499
-        let mut cx = unsafe { script_bindings::script_runtime::temp_cx() };
-        self.reflow(&mut cx, ReflowGoal::LayoutQuery(query_msg));
-    }
-
     /// Trigger a reflow in preparation for subsequent queries that don't perform a reflow.
     pub(crate) fn reflow_for_non_flushing_update_the_rendering_queries(&self, cx: &mut JSContext) {
         self.reflow(
@@ -3344,11 +3338,12 @@ impl Window {
 
     pub(crate) fn resolved_style_query(
         &self,
+        cx: &mut JSContext,
         element: TrustedNodeAddress,
         pseudo: Option<PseudoElement>,
         property: PropertyId,
     ) -> DOMString {
-        self.layout_reflow_deprecated(QueryMsg::ResolvedStyleQuery(property.clone()));
+        self.layout_reflow(cx, QueryMsg::ResolvedStyleQuery(property.clone()));
 
         let document = self.Document();
         let animations = document.animation_manager().sets();
@@ -4115,8 +4110,44 @@ impl Window {
         for action_request in actions {
             let target_opaque = action_request.target;
             let target = unsafe { from_untrusted_node_address(target_opaque.into()) };
-            if action_request.action == Action::Click {
-                target.fire_synthetic_pointer_event_not_trusted(cx, atom!("click"));
+            match action_request.action {
+                Action::Click => {
+                    target.fire_synthetic_pointer_event_not_trusted(cx, atom!("click"));
+                },
+                Action::Focus => {
+                    let Some(document) = self.document.get() else {
+                        continue;
+                    };
+                    let kind = target
+                        .downcast::<Element>()
+                        .map(|element| Element::focusable_area_kind(element, cx))
+                        .unwrap_or_default();
+                    if kind == FocusableAreaKind::empty() {
+                        // Don't attempt to focus an unfocusable node.
+                        continue;
+                    }
+                    rooted!(&in(cx) let focusable_area = FocusableArea::Node {
+                        node: target.as_traced(),
+                        kind,
+                    });
+                    document
+                        .focus_handler()
+                        .focus(cx, &focusable_area, FocusTrigger::Click)
+                },
+                Action::ScrollIntoView => {
+                    let Some(element) = target.downcast::<Element>() else {
+                        continue;
+                    };
+                    element.scroll_into_view_with_options(
+                        cx,
+                        ScrollBehavior::Auto,
+                        ScrollAxisState::new_always_scroll_position(ScrollLogicalPosition::Start),
+                        ScrollAxisState::new_always_scroll_position(ScrollLogicalPosition::Nearest),
+                        None,
+                        None,
+                    );
+                },
+                _ => {},
             }
         }
     }

@@ -17,7 +17,6 @@ mod gui;
 pub(crate) mod headed_window;
 mod headless_window;
 mod keyutils;
-mod protocols;
 mod tracing;
 mod webview_widget;
 #[cfg(feature = "webxr")]

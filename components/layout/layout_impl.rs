@@ -19,7 +19,7 @@ use embedder_traits::{
 };
 use encoding_rs::ISO_8859_8;
 use euclid::{Point2D, Rect, Scale, Size2D};
-use fonts::{FontContext, FontContextWebFontMethods, FontMetricsType};
+use fonts::{FontContext, FontContextWebFontMethods, TypographicMode};
 use fonts_traits::{StylesheetWebFontLoadFinishedCallback, WebFontSetDifference};
 use icu_locale_core::subtags::Language;
 use layout_api::{
@@ -1706,15 +1706,14 @@ impl LayoutThread {
         );
 
         stacking_context_tree.paint_info.paint_timing_info = reflow_request.paint_timing_info;
-        stacking_context_tree.paint_info.paint_timing_report = paint_timing_handler
-            .mark_paint_timing(
-                reflow_request.paint_timing_eligible,
-                reflow_request.halt_lcp,
-            );
+        let (paint_timing_report, lcp_candidate) = paint_timing_handler.mark_paint_timing(
+            reflow_request.paint_timing_eligible,
+            reflow_request.halt_lcp,
+        );
+        stacking_context_tree.paint_info.paint_timing_report = paint_timing_report;
 
-        if let Some(lcp_candidate) = paint_timing_handler.largest_contentful_paint_candidate() {
-            stacking_context_tree.paint_info.lcp_candidate =
-                Some((lcp_candidate.id, lcp_candidate.area));
+        if let Some(candidate) = &lcp_candidate {
+            stacking_context_tree.paint_info.lcp_candidate = Some((candidate.id, candidate.size));
         } else {
             stacking_context_tree.paint_info.lcp_candidate = None;
         }
@@ -2088,12 +2087,12 @@ impl FontMetricsProvider for LayoutFontMetricsProvider {
             return Default::default();
         };
 
-        let metrics_type = if vertical {
-            FontMetricsType::Vertical
+        let typographic_mode = if vertical {
+            TypographicMode::Vertical
         } else {
-            FontMetricsType::Horizontal
+            TypographicMode::Horizontal
         };
-        let first_font_metrics = first_font.metrics(metrics_type);
+        let first_font_metrics = first_font.metrics(typographic_mode);
 
         // Only use the x-height of this font if it is non-zero. Some fonts return
         // inaccurate metrics, which shouldn't be used.
@@ -2111,7 +2110,7 @@ impl FontMetricsProvider for LayoutFontMetricsProvider {
                 }
                 font_group
                     .find_by_codepoint(font_context, '0', None, Language::UNKNOWN)?
-                    .metrics(metrics_type)
+                    .metrics(typographic_mode)
                     .zero_advance
             })
             .map(CSSPixelLength::from);
@@ -2126,7 +2125,7 @@ impl FontMetricsProvider for LayoutFontMetricsProvider {
                 }
                 font_group
                     .find_by_codepoint(font_context, '\u{6C34}', None, Language::UNKNOWN)?
-                    .metrics(metrics_type)
+                    .metrics(typographic_mode)
                     .ic_advance
             })
             .map(CSSPixelLength::from);

@@ -91,12 +91,11 @@ fft-convolver = "0.4"
 flate2 = "1.1"
 font-types = "0.12"
 fontconfig_sys = { package = "yeslogic-fontconfig-sys", version = "6" }
-fontsan = { version = "0.7", default-features = false, features = ["libz-sys", "wuff"] }
+fontsan = { version = "0.8", default-features = false, features = ["libz-sys", "wuff"] }
 freetype-sys = "0.23"
 fst = "0.4"
 futures = { version = "0.3", default-features = false }
 futures-core = { version = "0.3", default-features = false }
-futures-intrusive = "0.5"
 futures-util = { version = "0.3", default-features = false }
 gaol = "0.2.1"
 gilrs = "0.11.1"
@@ -118,7 +117,6 @@ gstreamer-sys = "0.25"
 gstreamer-video = "0.25"
 gstreamer-webrtc = { version = "0.25", features = ["v1_18"] }
 half = "2"
-harfbuzz-sys = { version = "0.8", default-features = false }
 hashlink = "0.11"
 harfrust = "0.15"
 headers = "0.4"
@@ -202,7 +200,6 @@ phf = { version = "0.14", features = ["macros"] }
 phf_codegen = "0.14"
 phf_shared = "0.14"
 pkcs8 = "0.11"
-pollster = "1.0"
 postcard = { version = "1.1.3", default-features = false, features = ["use-std"] }
 prettyplease = "0.2.32"
 proc-macro2 = "1"
@@ -226,14 +223,14 @@ rustls-pki-types = "1.14"
 rustls-platform-verifier = "0.7.0"
 sea-query = { version = "1.0.1", default-features = false, features = ["backend-sqlite", "derive"] }
 sea-query-rusqlite = "0.8.0"
-selectors = { git = "https://github.com/servo/stylo", rev = "37a10b5fff6240ce28e0bb159ef1db62b0a8fb5b" }
+selectors = { git = "https://github.com/servo/stylo", rev = "4d5d8e959f9822941617c0f17cd59ac69f722eac" }
 serde = "1.0.228"
 serde_bytes = "0.11"
 serde_core = "1.0.226"
 serde_json = "1.0"
 serde_test = "1.0"
 serde_with = "3.13"
-servo_arc = { git = "https://github.com/servo/stylo", rev = "37a10b5fff6240ce28e0bb159ef1db62b0a8fb5b" }
+servo_arc = { git = "https://github.com/servo/stylo", rev = "4d5d8e959f9822941617c0f17cd59ac69f722eac" }
 sha1 = "0.11"
 sha2 = "0.11"
 sha3 = "0.12"
@@ -244,12 +241,12 @@ speexdsp-resampler = "0.1.0"
 sponge-cursor = "0.1"
 string_cache = "0.11"
 strum = { version = "0.28", features = ["derive"] }
-stylo = { git = "https://github.com/servo/stylo", rev = "37a10b5fff6240ce28e0bb159ef1db62b0a8fb5b" }
-stylo_atoms = { git = "https://github.com/servo/stylo", rev = "37a10b5fff6240ce28e0bb159ef1db62b0a8fb5b" }
-stylo_dom = { git = "https://github.com/servo/stylo", rev = "37a10b5fff6240ce28e0bb159ef1db62b0a8fb5b" }
-stylo_malloc_size_of = { git = "https://github.com/servo/stylo", rev = "37a10b5fff6240ce28e0bb159ef1db62b0a8fb5b" }
-stylo_static_prefs = { git = "https://github.com/servo/stylo", rev = "37a10b5fff6240ce28e0bb159ef1db62b0a8fb5b" }
-stylo_traits = { git = "https://github.com/servo/stylo", rev = "37a10b5fff6240ce28e0bb159ef1db62b0a8fb5b" }
+stylo = { git = "https://github.com/servo/stylo", rev = "4d5d8e959f9822941617c0f17cd59ac69f722eac" }
+stylo_atoms = { git = "https://github.com/servo/stylo", rev = "4d5d8e959f9822941617c0f17cd59ac69f722eac" }
+stylo_dom = { git = "https://github.com/servo/stylo", rev = "4d5d8e959f9822941617c0f17cd59ac69f722eac" }
+stylo_malloc_size_of = { git = "https://github.com/servo/stylo", rev = "4d5d8e959f9822941617c0f17cd59ac69f722eac" }
+stylo_static_prefs = { git = "https://github.com/servo/stylo", rev = "4d5d8e959f9822941617c0f17cd59ac69f722eac" }
+stylo_traits = { git = "https://github.com/servo/stylo", rev = "4d5d8e959f9822941617c0f17cd59ac69f722eac" }
 surfman = "0.14.0"
 svgtypes = "0.16"
 swapper = "0.1"
@@ -259,8 +256,8 @@ sys-locale = "0.3"
 taffy = { version = "0.16.1", default-features = false, features = ["calc", "grid", "std"] }
 tempfile = "3"
 tendril = { version = "0.5", features = ["encoding_rs"] }
-tikv-jemalloc-sys = "0.6.1"
-tikv-jemallocator = "0.6.1"
+tikv-jemalloc-sys = "0.8"
+tikv-jemallocator = "0.8"
 time = { package = "time", version = "0.3", features = ["large-dates", "local-offset", "serde"] }
 tokio = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging"] }
@@ -280,7 +277,6 @@ unicode_categories = "0.1.1"
 url = "2.5"
 urlpattern = "0.3"
 uuid = { version = "1.23.3", features = ["v4", "v5"] }
-vello = "0.12"
 vello_cpu = { version = "0.2.0", features = ["multithreading"] }
 walkdir = "2.5"
 warp = "0.4.2"
@@ -294,7 +290,7 @@ wgpu-core-remote = "31"
 wgpu-core-remote-types = "31"
 wgpu-types = "31"
 winapi = "0.3"
-windows-sys = "0.61"
+windows-sys = "0.101"
 winit = "0.30.13"
 winresource = "0.1"
 wio = "0.2"
@@ -380,10 +376,13 @@ storage = { package = "servo-storage", version = "=0.9.0", path = "components/st
 speech_traits = { package = "servo-speech-traits", version = "=0.9.0", path = "components/shared/speech" }
 storage_traits = { package = "servo-storage-traits", version = "=0.9.0", path = "components/shared/storage" }
 timers = { package = "servo-timers", version = "=0.9.0", path = "components/timers" }
+vedro = { version = "=0.9.0", path = "components/vedro/vedro" }
+vedro-types = { version = "=0.9.0", path = "components/vedro/types" }
 webdriver_server = { package = "servo-webdriver-server", version = "=0.9.0", path = "components/webdriver_server" }
 webgl = { package = "servo-webgl", version = "=0.9.0", path = "components/webgl", default-features = false }
 webgpu = { package = "servo-webgpu", version = "=0.9.0", path = "components/webgpu" }
 webgpu_traits = { package = "servo-webgpu-traits", version = "=0.9.0", path = "components/shared/webgpu" }
+webrtc = { package = "servo-webrtc", version = "=0.9.0", path = "components/webrtc" }
 webxr = { package = "servo-webxr", version = "=0.9.0", path = "components/webxr" }
 webxr-api = { package = "servo-webxr-api", version = "=0.9.0", path = "components/shared/webxr" }
 xpath = { package = "servo-xpath", version = "=0.9.0", path = "components/xpath" }

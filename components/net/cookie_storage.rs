@@ -111,7 +111,7 @@ impl CookieStorage {
         // named "cookiechange" for the changes matching its cookie change subscription list.
     }
 
-    // http://tools.ietf.org/html/rfc6265#section-5.3
+    /// <https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#section-5.7>
     pub fn remove(
         &mut self,
         cookie: &ServoCookie,
@@ -130,11 +130,11 @@ impl CookieStorage {
                 let existing_domain = c.cookie.domain().as_ref().unwrap().to_owned();
                 let existing_path = c.cookie.path().as_ref().unwrap().to_owned();
 
-                c.cookie.name() == cookie.cookie.name()
-                    && c.cookie.secure().unwrap_or(false)
-                    && (ServoCookie::domain_match(new_domain, existing_domain)
-                        || ServoCookie::domain_match(existing_domain, new_domain))
-                    && ServoCookie::path_match(new_path, existing_path)
+                c.cookie.name() == cookie.cookie.name() &&
+                    c.cookie.secure().unwrap_or(false) &&
+                    (ServoCookie::domain_match(new_domain, existing_domain) ||
+                        ServoCookie::domain_match(existing_domain, new_domain)) &&
+                    ServoCookie::path_match(new_path, existing_path)
             });
 
             if any_overlapping {
@@ -142,18 +142,24 @@ impl CookieStorage {
             }
         }
 
-        // Step 11.1
+        // Step 23. If the cookie store contains a cookie with the same name,
+        // domain, host-only-flag, and path as the newly-created cookie:
         let position = cookies.iter().position(|c| {
-            c.cookie.domain() == cookie.cookie.domain()
-                && c.cookie.path() == cookie.cookie.path()
-                && c.cookie.name() == cookie.cookie.name()
+            c.cookie.domain() == cookie.cookie.domain() &&
+                c.host_only == cookie.host_only &&
+                c.cookie.path() == cookie.cookie.path() &&
+                c.cookie.name() == cookie.cookie.name()
         });
 
         if let Some(ind) = position {
-            // Step 11.4
+            // Step 23.1. Let old-cookie be the existing cookie with the same name,
+            // domain, host-only-flag, and path as the newly-created cookie.
+            // (Notice that this algorithm maintains the invariant that there is at most one such cookie.)
             let c = cookies.remove(ind);
 
-            // http://tools.ietf.org/html/rfc6265#section-5.3 step 11.2
+            // Step 23.2. If the newly-created cookie was received from a "non-HTTP" API
+            // and the old-cookie's http-only-flag is true,
+            // abort this algorithm and ignore the newly created cookie entirely.
             if c.cookie.http_only().unwrap_or(false) && source == CookieSource::NonHTTP {
                 // Undo the removal.
                 cookies.push(c);
@@ -284,9 +290,9 @@ impl CookieStorage {
         // that cookie would not be observable by the browser. This mirrors the behaviour of other
         // browsers and WPT expectations.
         let is_identical = old_cookie.is_some_and(|old_cookie| {
-            old_cookie.cookie == cookie.cookie
-                && old_cookie.cookie.same_site() == cookie.cookie.same_site()
-                && old_cookie.expiry_time == cookie.expiry_time
+            old_cookie.cookie == cookie.cookie &&
+                old_cookie.cookie.same_site() == cookie.cookie.same_site() &&
+                old_cookie.expiry_time == cookie.expiry_time
         });
         if !is_identical {
             changes.push(ServoCookieChange {
@@ -364,9 +370,9 @@ impl CookieStorage {
             (match acc.len() {
                 0 => acc,
                 _ => acc + "; ",
-            }) + cookie.name()
-                + "="
-                + cookie.value()
+            }) + cookie.name() +
+                "=" +
+                cookie.value()
         };
 
         // Serialize the cookie-list into a cookie-string by processing each cookie in the cookie-list in order
@@ -499,8 +505,8 @@ fn get_oldest_accessed(
 ) -> Option<(usize, SystemTime)> {
     let mut oldest_accessed = None;
     for (i, c) in cookies.iter().enumerate() {
-        if (c.cookie.secure().unwrap_or(false) == is_secure_cookie)
-            && oldest_accessed
+        if (c.cookie.secure().unwrap_or(false) == is_secure_cookie) &&
+            oldest_accessed
                 .as_ref()
                 .is_none_or(|(_, current_oldest_time)| c.last_access < *current_oldest_time)
         {

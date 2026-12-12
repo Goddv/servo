@@ -53,7 +53,8 @@ use style::values::specified::font::VariantAlternates;
 use url::Url;
 use uuid::Uuid;
 use webrender_api::{
-    FontInstanceFlags, FontInstanceKey, FontInstancePlatformOptions, FontKey, FontVariation,
+    FontInstanceFlags, FontInstanceKey, FontInstanceOptions, FontInstancePlatformOptions, FontKey,
+    FontVariation,
 };
 
 use crate::font::{Font, FontFamilyDescriptor, FontGroup, FontRef, FontSearchScope};
@@ -72,7 +73,7 @@ pub(crate) struct FontParameters {
     pub(crate) font_key: FontKey,
     pub(crate) pt_size: Au,
     pub(crate) variations: Vec<FontVariation>,
-    pub(crate) flags: FontInstanceFlags,
+    pub(crate) font_instance_options: FontInstanceOptions,
     pub(crate) platform_options: FontInstancePlatformOptions,
 }
 
@@ -481,13 +482,14 @@ impl FontContext {
         &self,
         font: &Font,
         painter_id: PainterId,
+        extra_font_instance_flags: FontInstanceFlags,
     ) -> FontInstanceKey {
         let font_template_identifier = font.template.identifier();
         match &*font_template_identifier {
             FontIdentifier::Local(_) => self.system_font_service_proxy.get_system_font_instance(
                 font.template.identifier().to_owned(),
                 font.descriptor.pt_size,
-                font.webrender_font_instance_flags(),
+                font.webrender_font_instance_options(extra_font_instance_flags),
                 font.webrender_font_instance_platform_options(),
                 font.webrender_variations(),
                 painter_id,
@@ -496,7 +498,7 @@ impl FontContext {
                 .create_web_font_instance(
                     font.template.clone(),
                     font.descriptor.pt_size,
-                    font.webrender_font_instance_flags(),
+                    font.webrender_font_instance_options(extra_font_instance_flags),
                     font.webrender_font_instance_platform_options(),
                     font.webrender_variations(),
                     painter_id,
@@ -508,7 +510,7 @@ impl FontContext {
         &self,
         font_template: FontTemplateRef,
         pt_size: Au,
-        flags: FontInstanceFlags,
+        font_instance_options: FontInstanceOptions,
         platform_options: FontInstancePlatformOptions,
         variations: Vec<FontVariation>,
         painter_id: PainterId,
@@ -535,7 +537,7 @@ impl FontContext {
             font_key,
             pt_size,
             variations: variations.clone(),
-            flags,
+            font_instance_options,
             platform_options,
         };
         *self
@@ -550,7 +552,7 @@ impl FontContext {
                     font_instance_key,
                     font_key,
                     pt_size.to_f32_px(),
-                    flags,
+                    font_instance_options,
                     platform_options,
                     variations,
                 );
@@ -1094,7 +1096,7 @@ impl FontContext {
         data: &[u8],
         descriptors: CSSFontFaceDescriptors,
     ) -> Option<(LowercaseFontFamilyName, FontTemplate)> {
-        let mut bytes = fontsan::process(data)
+        let font_data = FontData::sanitized(data)
             .inspect_err(|error| {
                 debug!(
                     "Sanitiser rejected FontFace font: family={} with {error:?}",
@@ -1102,8 +1104,6 @@ impl FontContext {
                 );
             })
             .ok()?;
-        bytes.shrink_to_fit();
-        let font_data = FontData::from_vec(bytes);
 
         let identifier = FontIdentifier::ArrayBuffer(Uuid::new_v4());
         let skrifa_font = self.skrifa_font_cache().get(&identifier, || {
@@ -1499,8 +1499,8 @@ impl RemoteWebFontDownloader {
             font_data.len()
         );
 
-        let font_data = match fontsan::process(&font_data) {
-            Ok(bytes) => FontData::from_vec(bytes),
+        let font_data = match FontData::sanitized(&font_data) {
+            Ok(font_data) => font_data,
             Err(error) => {
                 debug!(
                     "Sanitiser rejected web font url={:?} with {error:?}",

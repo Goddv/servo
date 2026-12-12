@@ -2,11 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-// https://cookiestore.spec.whatwg.org/
+// https://cookiestore.spec.whatwg.org/#cookiestore
 
 [Exposed=(ServiceWorker,Window),
- SecureContext,
- Pref="dom_cookiestore_enabled"]
+ SecureContext]
 interface CookieStore : EventTarget {
   Promise<CookieListItem?> get(USVString name);
   Promise<CookieListItem?> get(optional CookieStoreGetOptions options = {});
@@ -60,7 +59,17 @@ dictionary CookieListItem {
 
 typedef sequence<CookieListItem> CookieList;
 
+// https://cookiestore.spec.whatwg.org/#Window
+
 [SecureContext]
 partial interface Window {
-  [SameObject, Pref="dom_cookiestore_enabled"] readonly attribute CookieStore cookieStore;
+  [SameObject] readonly attribute CookieStore cookieStore;
+};
+
+// https://cookiestore.spec.whatwg.org/#ServiceWorkerGlobalScope
+
+partial interface ServiceWorkerGlobalScope {
+  [SameObject] readonly attribute CookieStore cookieStore;
+
+  attribute EventHandler oncookiechange;
 };

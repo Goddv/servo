@@ -216,7 +216,7 @@ pub(crate) struct WebGLRenderingContext {
 impl WebGLRenderingContext {
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub(crate) fn new_inherited(
-        window: &Window,
+        global: &GlobalScope,
         canvas: HTMLCanvasElementOrOffscreenCanvas,
         webgl_version: WebGLVersion,
         size: Size2D<u32>,
@@ -226,15 +226,19 @@ impl WebGLRenderingContext {
             return Err("WebGL context creation error forced by pref `webgl.testing.context_creation_error`".into());
         }
 
-        let webgl_chan = match window.webgl_chan() {
+        let webgl_chan = match global.webgl_chan() {
             Some(chan) => chan,
             None => return Err("WebGL initialization failed early on".into()),
+        };
+        let webview_id = match global.webview_id() {
+            Some(webview_id) => webview_id,
+            None => return Err("WebGL initialization failed: no WebViewId".into()),
         };
 
         let (sender, receiver) = webgl_channel().unwrap();
         webgl_chan
             .send(WebGLMsg::CreateContext(
-                window.webview_id().into(),
+                webview_id.into(),
                 webgl_version,
                 size,
                 attrs,
@@ -242,7 +246,6 @@ impl WebGLRenderingContext {
             ))
             .unwrap();
         let result = receiver.recv().unwrap();
-
         result.map(|ctx_data| {
             let max_combined_texture_image_units = ctx_data.limits.max_combined_texture_image_units;
             let max_vertex_attribs = ctx_data.limits.max_vertex_attribs as usize;
@@ -266,9 +269,7 @@ impl WebGLRenderingContext {
                     vec![VertexAttrib::Float(0f32, 0f32, 0f32, 1f32); max_vertex_attribs].into(),
                 ),
                 current_scissor: Cell::new((0, 0, size.width, size.height)),
-                // FIXME(#21718) The backend is allowed to choose a size smaller than
-                // what was requested
-                size: Cell::new(size),
+                size: Cell::new(ctx_data.size),
                 current_clear_color: Cell::new((0.0, 0.0, 0.0, 0.0)),
                 extension_manager: WebGLExtensions::new(
                     webgl_version,
@@ -292,14 +293,14 @@ impl WebGLRenderingContext {
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub(crate) fn new(
         cx: &mut JSContext,
-        window: &Window,
+        global: &GlobalScope,
         canvas: &RootedHTMLCanvasElementOrOffscreenCanvas,
         webgl_version: WebGLVersion,
         size: Size2D<u32>,
         attrs: GLContextAttributes,
     ) -> Option<DomRoot<WebGLRenderingContext>> {
         match WebGLRenderingContext::new_inherited(
-            window,
+            global,
             HTMLCanvasElementOrOffscreenCanvas::from(canvas),
             webgl_version,
             size,
@@ -308,13 +309,13 @@ impl WebGLRenderingContext {
             Ok(ctx) => Some(reflect_weak_referenceable_dom_object(
                 cx,
                 Rc::new(ctx),
-                window,
+                global,
             )),
             Err(msg) => {
                 error!("Couldn't create WebGLRenderingContext: {}", msg);
                 let event = WebGLContextEvent::new(
                     cx,
-                    window.upcast::<GlobalScope>(),
+                    global,
                     atom!("webglcontextcreationerror"),
                     EventBubbles::DoesNotBubble,
                     EventCancelable::Cancelable,
@@ -1114,6 +1115,7 @@ impl WebGLRenderingContext {
             width,
             height,
             level,
+            internal_format,
             format,
             data_type,
             ..
@@ -1121,6 +1123,14 @@ impl WebGLRenderingContext {
             Ok(result) => result,
             Err(_) => return, // NB: The validator sets the correct error for us.
         };
+
+        // The internal format comes from the texture, so only INVALID_OPERATION applies.
+        if self
+            .validate_tex_image_source_format(internal_format, data_type)
+            .is_err()
+        {
+            return self.webgl_error(InvalidOperation);
+        }
 
         let Some(pixels) = pixels.sub_rect(source_origin, Size2D::new(width, height)) else {
             self.webgl_error(InvalidOperation);
@@ -1131,6 +1141,23 @@ impl WebGLRenderingContext {
         self.tex_sub_image_2d(
             texture, target, level, offset.x, offset.y, format, data_type, 1, pixels,
         );
+    }
+
+    /// Checks the internal format and type of a `TexImageSource` upload against the WebGL 2 table;
+    /// returns the error to generate for a pair outside it. WebGL 1 uploads always pass.
+    pub(crate) fn validate_tex_image_source_format(
+        &self,
+        internal_format: TexFormat,
+        data_type: TexDataType,
+    ) -> WebGLResult<()> {
+        if self.webgl_version() == WebGLVersion::WebGL1 {
+            return Ok(());
+        }
+        match internal_format.tex_image_source_data_types() {
+            None => Err(InvalidValue),
+            Some(data_types) if !data_types.contains(&data_type) => Err(InvalidOperation),
+            Some(_) => Ok(()),
+        }
     }
 
     fn get_gl_extensions(&self) -> String {
@@ -2192,16 +2219,22 @@ impl CanvasContext for WebGLRenderingContext {
 
     fn resize(&self) {
         let size = self.size().cast();
+
         let (sender, receiver) = webgl_channel().unwrap();
+        let (size_sender, size_receiver) = generic_channel::channel().unwrap();
         self.droppable
             .webgl_sender
-            .send_resize(size, sender)
+            .send_resize(size, sender, size_sender)
             .unwrap();
-        // FIXME(#21718) The backend is allowed to choose a size smaller than
-        // what was requested
+
+        let size = size_receiver
+            .recv()
+            .expect("Could not receive size from webgl thread");
+        let area = size.cast::<usize>().area();
+
         self.size.set(size);
-        self.reflector_
-            .update_memory_size(self, size.cast::<usize>().area() * 4);
+
+        self.reflector_.update_memory_size(self, area * 4);
 
         if let Err(msg) = receiver.recv().unwrap() {
             error!("Error resizing WebGLContext: {}", msg);
@@ -2278,12 +2311,15 @@ impl CanvasContext for WebGLRenderingContext {
             constants::UNSIGNED_BYTE,
             sender,
         ));
-        let (data, alpha_mode) = receiver.recv().unwrap();
+        let (gl_data, alpha_mode) = receiver.recv().unwrap();
+        // GL pixel rows are bottom-up, needs y-flip before making snapshot
+        let mut data = gl_data.to_vec();
+        pixels::flip_y_rgba8_image_inplace(size, &mut data);
         Some(Snapshot::from_vec(
             size.cast(),
             SnapshotPixelFormat::RGBA,
             alpha_mode,
-            data.to_vec(),
+            data,
         ))
     }
 
@@ -2294,8 +2330,12 @@ impl CanvasContext for WebGLRenderingContext {
         }
 
         // Dirtying the canvas is unnecessary if we're actively displaying immersive
-        // XR content right now.
-        if self.global().as_window().in_immersive_xr_session() {
+        // XR content right now. Offscreen contexts/workers have no window.
+        if self
+            .global()
+            .downcast::<Window>()
+            .is_some_and(|window| window.in_immersive_xr_session())
+        {
             return;
         }
 
@@ -3822,13 +3862,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
                 BooleanValue(receiver.recv().unwrap())
             },
             constants::ATTACHED_SHADERS => {
-                // FIXME(nox): This allocates a vector and roots a couple of shaders for nothing.
-                Int32Value(
-                    program
-                        .attached_shaders()
-                        .map(|shaders| shaders.len() as i32)
-                        .unwrap_or(0),
-                )
+                Int32Value(program.attached_shader_count().unwrap_or(0) as i32)
             },
             constants::ACTIVE_ATTRIBUTES => Int32Value(program.active_attribs().len() as i32),
             constants::ACTIVE_UNIFORMS => Int32Value(program.active_uniforms().len() as i32),
@@ -3913,7 +3947,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         let (range_min, range_max, precision) = receiver.recv().unwrap();
         Some(WebGLShaderPrecisionFormat::new(
             cx,
-            self.global().as_window(),
+            &self.global(),
             range_min,
             range_max,
             precision,
@@ -5069,6 +5103,10 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             Err(_) => return Ok(()), // NB: The validator sets the correct error for us.
         };
 
+        if let Err(error) = self.validate_tex_image_source_format(internal_format, data_type) {
+            self.webgl_error(error);
+            return Ok(());
+        }
         if !internal_format.compatible_data_types().contains(&data_type) {
             return {
                 self.webgl_error(InvalidOperation);

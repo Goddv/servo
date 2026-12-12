@@ -3,7 +3,6 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
-use std::str::FromStr;
 
 use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
@@ -12,6 +11,7 @@ use servo_base::generic_channel::{
 };
 use servo_base::id::WebViewId;
 use servo_url::ImmutableOrigin;
+pub use vedro_types::{BucketMode, StorageIdentifier, StorageType};
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct ClientStorageThreadHandle {
@@ -130,102 +130,42 @@ impl DerefMut for ClientStorageThreadHandle {
     }
 }
 
-/// <https://storage.spec.whatwg.org/#storage-type>
-#[derive(Debug, Deserialize, Serialize)]
-pub enum StorageType {
-    Local,
-    Session,
+/// <https://storage.spec.whatwg.org/#storage-key>
+///
+/// A storage key is currently just a tuple origin. It can only be obtained for
+/// origins that are allowed to use storage, see [`StorageKey::new`].
+#[derive(Clone, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub struct StorageKey {
+    origin: ImmutableOrigin,
 }
 
-impl StorageType {
-    pub fn as_str(&self) -> &str {
-        match self {
-            StorageType::Local => "local",
-            StorageType::Session => "session",
+impl StorageKey {
+    /// <https://storage.spec.whatwg.org/#obtain-a-storage-key>
+    ///
+    /// Returns `None` if the origin can not obtain a storage key.
+    pub fn new(origin: ImmutableOrigin) -> Option<StorageKey> {
+        // Step 1. Let key be the result of running obtain a storage key for
+        // non-storage purposes with environment.
+
+        // Step 2. If key’s origin is an opaque origin, then return failure.
+        if !origin.is_tuple() {
+            return None;
         }
+
+        // Step 3. If the user has disabled storage, then return failure.
+        // Note: not implemented.
+
+        // Step 4. Return key.
+        Some(StorageKey { origin })
     }
-}
 
-/// <https://storage.spec.whatwg.org/#bucket-mode>
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub enum Mode {
-    /// It is initially "best-effort".
-    #[default]
-    BestEffort,
-    Persistent,
-}
-
-impl Mode {
-    pub fn as_str(&self) -> &str {
-        match self {
-            Mode::BestEffort => "best-effort",
-            Mode::Persistent => "persistent",
-        }
+    pub fn origin(&self) -> &ImmutableOrigin {
+        &self.origin
     }
-}
 
-impl FromStr for Mode {
-    type Err = ();
-
-    /// <https://storage.spec.whatwg.org/#bucket-mode>
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "best-effort" => Ok(Mode::BestEffort),
-            "persistent" => Ok(Mode::Persistent),
-            _ => Err(()),
-        }
-    }
-}
-
-/// <https://storage.spec.whatwg.org/#storage-identifier>
-#[derive(Debug, Deserialize, Serialize)]
-pub enum StorageIdentifier {
-    Caches,
-    IndexedDB,
-    LocalStorage,
-    ServiceWorkerRegistrations,
-    SessionStorage,
-}
-
-impl StorageIdentifier {
-    pub fn as_str(&self) -> &str {
-        match self {
-            StorageIdentifier::Caches => "caches",
-            StorageIdentifier::IndexedDB => "indexeddb",
-            StorageIdentifier::LocalStorage => "localstorage",
-            StorageIdentifier::ServiceWorkerRegistrations => "serviceworkerregistration",
-            StorageIdentifier::SessionStorage => "sessionstorage",
-        }
-    }
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-pub enum CreateBucketError<T> {
-    BucketAlreadyExists,
-    Internal(T),
-}
-
-impl<T> From<T> for CreateBucketError<T> {
-    fn from(err: T) -> Self {
-        CreateBucketError::Internal(err)
-    }
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-pub enum ClientStorageError<T> {
-    BottleAlreadyExists,
-    BucketDoesNotExist,
-    DatabaseAlreadyExists,
-    DatabaseDoesNotExist,
-    DirectoryCreationFailed,
-    DirectoryDeletionFailed,
-    SessionStorageRequiresWindow,
-    Internal(T),
-}
-
-impl<T> From<T> for ClientStorageError<T> {
-    fn from(err: T) -> Self {
-        ClientStorageError::Internal(err)
+    /// The serialization used by the client storage registry.
+    pub fn serialize(&self) -> String {
+        self.origin.ascii_serialization().into_owned()
     }
 }
 

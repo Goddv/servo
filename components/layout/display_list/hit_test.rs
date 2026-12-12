@@ -14,12 +14,9 @@ use servo_base::id::ScrollTreeNodeId;
 use servo_base::text::{Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
 use servo_geometry::FastLayoutTransform;
 use style::computed_values::backface_visibility::T as BackfaceVisibility;
-use style::computed_values::pointer_events::T as PointerEvents;
-use style::computed_values::visibility::T as Visibility;
 use style::dom::OpaqueNode;
 use style::properties::ComputedValues;
 use style::values::computed::ui::CursorKind;
-use style::values::computed::{Inert, Interactivity};
 use style_traits::CSSPixel;
 use webrender_api::BorderRadius;
 use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, RectExt};
@@ -29,6 +26,7 @@ use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler
 use crate::display_list::{StackingContext, StackingContextTree, ToWebRender, TraversalState};
 use crate::fragment_tree::{BoxFragmentWithStyle, Fragment, FragmentFlags, TextFragment};
 use crate::geom::PhysicalRect;
+use crate::style_ext::ComputedValuesExt;
 
 struct DomPositionCandidate {
     fragment: Fragment,
@@ -185,8 +183,8 @@ impl PaintTraversalHandler for HitTest<'_> {
         &mut self,
         stacking_context: &StackingContext,
     ) -> Self::StackingContextState {
-        if let Some(reference_frame_info) = stacking_context.reference_frame_info.as_ref()
-            && reference_frame_info.captured_clip_id != ClipId::INVALID
+        if let Some(reference_frame_info) = stacking_context.reference_frame_info.as_ref() &&
+            reference_frame_info.captured_clip_id != ClipId::INVALID
         {
             self.collected_reference_frame_clips
                 .push(reference_frame_info.captured_clip_id);
@@ -239,22 +237,9 @@ impl Fragment {
              fragment_rect: PhysicalRect<Au>,
              border_radius: BorderRadius,
              fragment_flags: FragmentFlags,
-             auto_cursor: Cursor| {
-                let is_root_element = fragment_flags.contains(FragmentFlags::IS_ROOT_ELEMENT);
-
-                if !is_root_element {
-                    // <https://drafts.csswg.org/css-ui-4/#inertness>
-                    // > Hit-testing must act as if the pointer-events property were set to none.
-                    let inherited_ui = style.get_inherited_ui();
-                    if inherited_ui.pointer_events == PointerEvents::None
-                        || inherited_ui._moz_inert == Inert::Inert
-                        || inherited_ui.interactivity == Interactivity::Inert
-                    {
-                        return false;
-                    }
-                    if style.get_inherited_box().visibility != Visibility::Visible {
-                        return false;
-                    }
+             auto_cursor: CursorKind| {
+                if !style.participates_in_hit_testing(fragment_flags) {
+                    return false;
                 }
 
                 let (point_in_spatial_node, transform) =
@@ -263,9 +248,10 @@ impl Fragment {
                         None => return false,
                     };
 
-                if !is_root_element
-                    && style.get_box().backface_visibility == BackfaceVisibility::Hidden
-                    && transform.is_backface_visible()
+                let is_root_element = fragment_flags.contains(FragmentFlags::IS_ROOT_ELEMENT);
+                if !is_root_element &&
+                    style.get_box().backface_visibility == BackfaceVisibility::Hidden &&
+                    transform.is_backface_visible()
                 {
                     return false;
                 }
@@ -292,8 +278,8 @@ impl Fragment {
                     return false;
                 }
 
-                let point_in_target = point_in_spatial_node.cast_unit()
-                    - Vector2D::new(
+                let point_in_target = point_in_spatial_node.cast_unit() -
+                    Vector2D::new(
                         fragment_rect.origin.x.to_f32_px(),
                         fragment_rect.origin.y.to_f32_px(),
                     );
@@ -301,13 +287,13 @@ impl Fragment {
                 hit_test.items.push(HitTestResultItem {
                     node: tag.node,
                     point_in_target,
-                    cursor: cursor(style.get_inherited_ui().cursor.keyword, auto_cursor),
+                    cursor: cursor(style, auto_cursor),
                 });
 
                 // Selection boundaries cannot intersect generated content, which is what
                 // the pseudo_element_chain check does here.
-                if hit_test.flags.intersects(HitTestFlags::IncludeDomPosition)
-                    && tag.pseudo_element_chain.is_empty()
+                if hit_test.flags.intersects(HitTestFlags::IncludeDomPosition) &&
+                    tag.pseudo_element_chain.is_empty()
                 {
                     hit_test.dom_position_candidate = Some(DomPositionCandidate {
                         fragment: self.clone(),
@@ -333,15 +319,18 @@ impl Fragment {
                 box_fragment.border_rect(),
                 box_fragment.border_radius(),
                 box_fragment.base.flags,
-                Cursor::Default,
+                CursorKind::Default,
             ),
-            Fragment::Text(text) => hit_test_fragment_inner(
-                &text.style(),
-                text.base.rect(),
-                BorderRadius::zero(),
-                FragmentFlags::empty(),
-                Cursor::Text,
-            ),
+            Fragment::Text(text) => {
+                let style = text.style();
+                hit_test_fragment_inner(
+                    &style,
+                    text.base.rect(),
+                    BorderRadius::zero(),
+                    FragmentFlags::empty(),
+                    CursorKind::Text,
+                )
+            },
             _ => false,
         }
     }
@@ -387,15 +376,19 @@ fn rounded_rect_contains_point(
         Ellipse::new(center, radius, 0.0).contains((point.x, point.y).into())
     };
 
-    check_corner(rect.top_left(), &border_radius.top_left, false, false)
-        && check_corner(rect.top_right(), &border_radius.top_right, true, false)
-        && check_corner(rect.bottom_right(), &border_radius.bottom_right, true, true)
-        && check_corner(rect.bottom_left(), &border_radius.bottom_left, false, true)
+    check_corner(rect.top_left(), &border_radius.top_left, false, false) &&
+        check_corner(rect.top_right(), &border_radius.top_right, true, false) &&
+        check_corner(rect.bottom_right(), &border_radius.bottom_right, true, true) &&
+        check_corner(rect.bottom_left(), &border_radius.bottom_left, false, true)
 }
 
-fn cursor(kind: CursorKind, auto_cursor: Cursor) -> Cursor {
-    match kind {
+fn cursor(style: &ComputedValues, auto_cursor: CursorKind) -> Cursor {
+    let cursor = match style.get_inherited_ui().cursor.keyword {
         CursorKind::Auto => auto_cursor,
+        cursor => cursor,
+    };
+    match cursor {
+        CursorKind::Auto => unreachable!("Should be resolved above"),
         CursorKind::None => Cursor::None,
         CursorKind::Default => Cursor::Default,
         CursorKind::Pointer => Cursor::Pointer,
@@ -405,7 +398,18 @@ fn cursor(kind: CursorKind, auto_cursor: Cursor) -> Cursor {
         CursorKind::Wait => Cursor::Wait,
         CursorKind::Cell => Cursor::Cell,
         CursorKind::Crosshair => Cursor::Crosshair,
-        CursorKind::Text => Cursor::Text,
+        // From <https://drafts.csswg.org/css-ui/#valdef-cursor-text>:
+        // Indicates text that may be selected. Often rendered as a vertical I-beam. User agents may
+        // automatically display a horizontal I-beam/cursor (e.g. same as the vertical-text keyword)
+        // for vertical text, or for that matter, any angle of I-beam/cursor for text that is
+        // rendered at any particular angle.
+        CursorKind::Text => {
+            if style.writing_mode.is_horizontal() {
+                Cursor::Text
+            } else {
+                Cursor::VerticalText
+            }
+        },
         CursorKind::VerticalText => Cursor::VerticalText,
         CursorKind::Alias => Cursor::Alias,
         CursorKind::Copy => Cursor::Copy,
@@ -477,13 +481,13 @@ impl ClosestFragmentSearch {
         let (distance, point_in_vertical_bounds) = {
             (
                 text_fragment.distance_to_point_for_glyph_offset(point_in_fragment),
-                text_fragment.point_is_within_vertical_boundaries(point_in_fragment),
+                text_fragment.point_is_within_block_boundaries(point_in_fragment),
             )
         };
 
-        if let Some(tag) = text_fragment.base.tag.as_ref()
-            && tag.pseudo_element_chain.is_empty()
-            && self.closest.as_ref().is_none_or(|closest_fragment| {
+        if let Some(tag) = text_fragment.base.tag.as_ref() &&
+            tag.pseudo_element_chain.is_empty() &&
+            self.closest.as_ref().is_none_or(|closest_fragment| {
                 closest_fragment.should_replace(distance, point_in_vertical_bounds)
             })
         {

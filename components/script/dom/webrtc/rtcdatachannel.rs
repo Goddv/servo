@@ -168,7 +168,6 @@ impl RTCDataChannel {
         let window = global.as_window();
         let init = RTCErrorInit {
             errorDetail: RTCErrorDetailType::Data_channel_failure,
-            httpRequestStatusCode: None,
             receivedAlert: None,
             sctpCauseCode: None,
             sdpLineNumber: None,
