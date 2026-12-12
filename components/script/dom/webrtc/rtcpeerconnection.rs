@@ -962,7 +962,7 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         label: USVString,
         init: &RTCDataChannelInit,
     ) -> Fallible<DomRoot<RTCDataChannel>> {
-        if self.closed.get() {
+        if self.is_closed.get() {
             return Err(Error::InvalidState(None));
         }
         let mut options: DataChannelInit = init.convert();

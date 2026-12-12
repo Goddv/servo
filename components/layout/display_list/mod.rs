@@ -1176,6 +1176,8 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             &mut self.glyph_buffer,
             &ellipsis.glyphs,
             baseline,
+            // The ellipsis is laid out horizontally, as the text it ends is.
+            TypesetOrientation::Horizontal,
             Au::zero(),
         );
         let line_height = fragment.base.rect().size.height;

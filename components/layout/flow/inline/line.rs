@@ -23,7 +23,7 @@ use style::values::specified::text::TextOverflowSide;
 use unicode_bidi::{BidiInfo, Level};
 
 use super::inline_box::{InlineBoxContainerState, InlineBoxIdentifier, InlineBoxTreePathToken};
-use super::{InlineFormattingContextLayout, LineBlockSizes, line_height};
+use super::{InlineFormattingContextLayout, LineBlockSizes, TypesetOrientation, line_height};
 use crate::cell::ArcRefCell;
 use crate::containing_block::ContainingBlock;
 use crate::flow::inline::text_run::{FontAndScriptInfo, SharedTextRunData};
@@ -102,7 +102,11 @@ impl EllipsisLayout {
         Some(Self {
             marker: LineEllipsis {
                 glyphs,
-                font_key: font.key(layout.layout_context.painter_id, font_context),
+                font_key: font.key(
+                    layout.layout_context.painter_id,
+                    font_context,
+                    TypesetOrientation::Horizontal.webrender_font_instance_flags(),
+                ),
                 baseline: PhysicalPoint::new(Au::zero(), baseline),
                 retained_edge: Au::zero(),
                 left_to_right: style.writing_mode.is_bidi_ltr(),
