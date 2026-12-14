@@ -559,6 +559,21 @@ impl WebView {
             .expect("BUG: invalid WebView instance");
     }
 
+    /// Place this [`WebView`] within its [`RenderingContext`], in device
+    /// pixels from the context's top left. Resizing the context puts every
+    /// webview back at the whole of it. Points given to the webview, as in
+    /// input events, stay relative to its own top left.
+    pub fn set_rect(&self, origin: DevicePoint, size: PhysicalSize<u32>) {
+        let rect = webrender_api::units::DeviceRect::from_origin_and_size(
+            origin,
+            Size2D::new(size.width as f32, size.height as f32),
+        );
+        self.servo()
+            .paint()
+            .set_webview_rect(self.id(), rect)
+            .expect("BUG: invalid WebView instance");
+    }
+
     /// Hide this [`WebView`] within its [`RenderingContext`].
     pub fn hide(&self) {
         self.servo()

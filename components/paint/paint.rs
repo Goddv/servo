@@ -706,6 +706,18 @@ impl Paint {
             .set_webview_hidden(webview_id, false)
     }
 
+    pub fn set_webview_rect(
+        &self,
+        webview_id: WebViewId,
+        rect: DeviceRect,
+    ) -> Result<(), UnknownWebView> {
+        if self.shutdown_state() != ShutdownState::NotShuttingDown {
+            return Ok(());
+        }
+        self.painter_mut(webview_id.into())
+            .set_webview_rect(webview_id, rect)
+    }
+
     pub fn hide_webview(&self, webview_id: WebViewId) -> Result<(), UnknownWebView> {
         self.painter_mut(webview_id.into())
             .set_webview_hidden(webview_id, true)

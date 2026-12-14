@@ -175,6 +175,9 @@ impl WebViewRenderer {
     }
 
     fn hit_test(&self, webrender_api: &RenderApi, point: DevicePoint) -> Vec<PaintHitTestResult> {
+        // Embedders give points relative to the webview, which need not sit
+        // at the context's origin.
+        let point = point + self.rect.min.to_vector();
         Painter::hit_test_at_point_with_api_and_document(
             webrender_api,
             self.webrender_document,

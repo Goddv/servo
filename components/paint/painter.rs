@@ -45,7 +45,7 @@ use webrender::{
     SceneBuilderHooks, ShaderPrecacheFlags, Transaction, UploadMethod,
 };
 use webrender_api::units::{
-    DevicePixel, DevicePoint, LayoutPoint, LayoutRect, LayoutSize, LayoutTransform, LayoutVector2D,
+    DevicePixel, DevicePoint, DeviceRect, LayoutPoint, LayoutRect, LayoutSize, LayoutTransform, LayoutVector2D,
     WorldPoint,
 };
 use webrender_api::{
@@ -703,8 +703,12 @@ impl Painter {
             let hidpi_scale = webview_renderer
                 .device_pixels_per_page_pixel_not_including_pinch_zoom()
                 .get();
+            // Each webview's frame starts at its own rect's origin, so pinch
+            // zoom scales about the webview rather than the context, and an
+            // embedder can lay several webviews out side by side.
+            let webview_origin = webview_renderer.rect.min;
             let hidpi_scale_reference_frame = builder.push_reference_frame(
-                LayoutPoint::zero(),
+                LayoutPoint::new(webview_origin.x, webview_origin.y),
                 root_reference_frame,
                 TransformStyle::Flat,
                 PropertyBinding::Value(LayoutTransform::scale(hidpi_scale, hidpi_scale, 1.0)),
@@ -731,7 +735,9 @@ impl Painter {
                 },
             );
 
-            let scaled_webview_rect = webview_renderer.rect /
+            let scaled_webview_rect = webview_renderer
+                .rect
+                .translate(-webview_origin.to_vector()) /
                 webview_renderer.device_pixels_per_page_pixel_not_including_pinch_zoom();
             builder.push_iframe(
                 LayoutRect::from_untyped(&scaled_webview_rect.to_untyped()),
@@ -1377,6 +1383,26 @@ impl Painter {
             return Ok(());
         }
         self.send_root_pipeline_display_list();
+        Ok(())
+    }
+
+    /// Place a webview within the rendering context, in device pixels.
+    /// [`Self::resize_rendering_context`] puts every webview back at the
+    /// whole viewport.
+    pub(crate) fn set_webview_rect(
+        &mut self,
+        webview_id: WebViewId,
+        rect: DeviceRect,
+    ) -> Result<(), UnknownWebView> {
+        let Some(webview_renderer) = self.webview_renderer_mut(webview_id) else {
+            return Err(UnknownWebView(webview_id));
+        };
+        if !webview_renderer.set_rect(rect) {
+            return Ok(());
+        }
+        webview_renderer.webview.notify_viewport_updated();
+        self.send_root_pipeline_display_list();
+        self.set_needs_repaint(RepaintReason::Resize);
         Ok(())
     }
 
