@@ -113,7 +113,7 @@ impl CSSContainerRuleMethods<crate::DomTypeHolder> for CSSContainerRule {
         rule.conditions
             .0
             .first()
-            .and_then(|condition| condition.query_condition())
+            .and_then(|condition| condition.query())
             .map_or_else(DOMString::new, |query| query.to_css_string().into())
     }
 }
