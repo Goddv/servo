@@ -228,6 +228,25 @@ impl SiteDataManager {
         }
     }
 
+    /// Forget the private browsing session: its cookies and every origin's
+    /// local and session storage in it. Public data is untouched.
+    pub fn clear_private_data(&self) {
+        self.private_resource_threads.clear_cookies();
+        for storage_type in [WebStorageType::Local, WebStorageType::Session] {
+            let origins = self.private_storage_threads.webstorage_origins(storage_type);
+            let sites: Vec<String> = origins
+                .iter()
+                .filter_map(|origin| ServoUrl::parse(&origin.name).ok())
+                .filter_map(|url| registered_domain_name(&url).map(|domain| domain.to_string()))
+                .collect();
+            let sites: Vec<&str> = sites.iter().map(String::as_str).collect();
+            if !sites.is_empty() {
+                self.private_storage_threads
+                    .clear_webstorage_for_sites(storage_type, &sites);
+            }
+        }
+    }
+
     /// Clears all cookies from both the public and private cookie jars.
     ///
     /// An optional callback is provided for async operation.

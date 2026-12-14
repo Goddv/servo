@@ -1285,6 +1285,9 @@ pub struct NewWebViewDetails {
     pub webview_id: WebViewId,
     pub viewport_details: ViewportDetails,
     pub user_content_manager_id: Option<UserContentManagerId>,
+    /// Whether the WebView uses the private network and storage threads,
+    /// which keep cookies, cache and storage apart and off the disk.
+    pub is_private: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug)]

@@ -3409,6 +3409,7 @@ where
             return warn!("failed pipeline is missing");
         };
         let opener = pipeline.opener;
+        let is_private = pipeline.event_loop.is_private();
 
         let old_pipeline_id = pipeline_id;
         let Some(old_load_data) = self.refresh_load_data(pipeline_id) else {
@@ -3428,6 +3429,7 @@ where
         warn!("creating replacement pipeline for crash page");
 
         let new_pipeline_id = PipelineId::new();
+        // The replacement stays in the crashed page's network and storage.
         let new_load_data = LoadData {
             crash: Some(
                 backtrace
@@ -3439,7 +3441,6 @@ where
             ..old_load_data.clone()
         };
 
-        let is_private = false;
         self.new_pipeline(
             new_pipeline_id,
             browsing_context_id,
@@ -3679,6 +3680,7 @@ where
             webview_id,
             viewport_details,
             user_content_manager_id,
+            is_private,
         }: NewWebViewDetails,
     ) {
         let pipeline_id = PipelineId::new();
@@ -3686,7 +3688,6 @@ where
         let mut load_data = LoadData::new_for_new_unrelated_webview(request.url);
         load_data.headers.extend(request.headers);
         load_data.download = request.download;
-        let is_private = false;
 
         // Register this new top-level browsing context id as a webview and set
         // its focused browsing context to be itself.
@@ -4053,6 +4054,7 @@ where
             webview_id: new_webview_id,
             viewport_details,
             user_content_manager_id,
+            is_private: _,
         } = match webview_id_receiver.recv() {
             Ok(Some(new_webview_details)) => new_webview_details,
             Ok(None) | Err(_) => {
