@@ -7927,6 +7927,7 @@ dependencies = [
  "servo-fonts",
  "servo-script",
  "servo-url",
+ "stylo",
  "tempfile",
 ]
 

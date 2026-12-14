@@ -14,8 +14,6 @@ interface HTMLAreaElement : HTMLElement {
   // [CEReactions]
   //         attribute DOMString shape;
   [CEReactions]
-             attribute DOMString target;
-  [CEReactions]
   attribute DOMString download;
   // [CEReactions]
   //         attribute USVString ping;
@@ -25,6 +23,7 @@ interface HTMLAreaElement : HTMLElement {
   [CEReactions] attribute DOMString referrerPolicy;
   // hreflang and type are not reflected
 };
+HTMLAreaElement includes HyperlinkElementUtils;
 HTMLAreaElement includes HTMLHyperlinkElementUtils;
 
 // https://html.spec.whatwg.org/multipage/#HTMLAreaElement-partial
