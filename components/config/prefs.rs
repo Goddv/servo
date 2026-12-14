@@ -33,6 +33,32 @@ pub fn get() -> RwLockReadGuard<'static, Preferences> {
 }
 
 /// Subscribe to notifications about changes to the global preferences for the current process.
+/// The user agent to present to `hosts`: the first of them that
+/// `user_agent_site_overrides` names, or else the `user_agent` preference.
+pub fn user_agent_for<'a>(hosts: impl IntoIterator<Item = Option<&'a str>>) -> String {
+    let preferences = get();
+    let overrides = &preferences.user_agent_site_overrides;
+    if !overrides.is_empty() {
+        for host in hosts.into_iter().flatten() {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            for line in overrides.lines() {
+                let Some((site, user_agent)) = line.split_once('\t') else {
+                    continue;
+                };
+                let site = site.trim().to_ascii_lowercase();
+                let covered = !site.is_empty() &&
+                    (host == site ||
+                        host.strip_suffix(site.as_str())
+                            .is_some_and(|rest| rest.ends_with('.')));
+                if covered && !user_agent.trim().is_empty() {
+                    return user_agent.trim().to_owned();
+                }
+            }
+        }
+    }
+    preferences.user_agent.clone()
+}
+
 pub fn add_observer(observer: Box<dyn PreferencesObserver>) {
     OBSERVERS.write().unwrap().push(observer);
 }
@@ -453,6 +479,9 @@ pub struct Preferences {
     /// The user-agent to use for Servo. This can also be set via [`UserAgentPlatform`] in
     /// order to set the value to the default value for the given platform.
     pub user_agent: String,
+    /// User agents for particular sites, one per line: a host, a tab, then
+    /// the user agent. A host also covers its subdomains. Empty for none.
+    pub user_agent_site_overrides: String,
     /// Whether or not the viewport meta tag is enabled.
     pub viewport_meta_enabled: bool,
     pub log_filter: String,
@@ -657,6 +686,7 @@ impl Preferences {
             thread_pool_webrender_workers_max: 4,
             webgl_testing_context_creation_error: false,
             user_agent: String::new(),
+            user_agent_site_overrides: String::new(),
             viewport_meta_enabled: false,
             expose_servointernals_globally: false,
             embedder_name: String::new(),

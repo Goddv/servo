@@ -899,9 +899,19 @@ impl CoreResourceManager {
             // todo load context / mimesniff in fetch
             // todo referrer policy?
             // todo service worker stuff
+            let origin_host = match &request.origin {
+                net_traits::request::Origin::Origin(origin) => {
+                    origin.host().map(|host| host.to_string())
+                },
+                _ => None,
+            };
+            let user_agent = servo_config::prefs::user_agent_for([
+                request.current_url().host_str(),
+                origin_host.as_deref(),
+            ]);
             let context = FetchContext {
                 state: http_state,
-                user_agent: servo_config::pref!(user_agent),
+                user_agent,
                 #[cfg(feature = "devtools")]
                 devtools_chan,
                 filemanager,
@@ -999,7 +1009,7 @@ impl CoreResourceManager {
                 Ok(request) => {
                     let context = FetchContext {
                         state: http_state,
-                        user_agent: servo_config::pref!(user_agent),
+                        user_agent: servo_config::prefs::user_agent_for([request.url().host_str()]),
                         #[cfg(feature = "devtools")]
                         devtools_chan,
                         filemanager,
