@@ -1427,7 +1427,10 @@ impl LayoutThread {
 
                 if !token.should_traverse() {
                     if container_query_pass == 0 {
-                        layout_context.style_context.stylist.rule_tree().maybe_gc();
+                        let root = layout_context.style_context.stylist.rule_tree().root();
+                        unsafe {
+                            root.maybe_gc();
+                        }
                         return Default::default();
                     }
                     break;
@@ -1492,7 +1495,10 @@ impl LayoutThread {
 
                 if !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) {
                     if container_query_pass == 0 {
-                        layout_context.style_context.stylist.rule_tree().maybe_gc();
+                        let root = layout_context.style_context.stylist.rule_tree().root();
+                        unsafe {
+                            root.maybe_gc();
+                        }
                         return (
                             ReflowPhasesRun::empty(),
                             IFrameSizes::default(),
@@ -1570,7 +1576,10 @@ impl LayoutThread {
         }
 
         // GC the rule tree if some heuristics are met.
-        layout_context.style_context.stylist.rule_tree().maybe_gc();
+        let root = layout_context.style_context.stylist.rule_tree().root();
+        unsafe {
+            root.maybe_gc();
+        }
 
         let mut iframe_sizes = layout_context.iframe_sizes.lock();
         (
