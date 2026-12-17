@@ -9,10 +9,11 @@ use embedder_traits::{
     AlertResponse, AllowOrDeny, AuthenticationResponse, BluetoothDeviceDescription,
     ConfirmResponse, ConsoleLogLevel, ContextMenuAction, ContextMenuElementInformation,
     ContextMenuItem, EmbedderControlId, EmbedderControlResponse, FilePickerRequest, FilterPattern,
-    InputEventId, InputEventResult, InputMethodType, LoadFailure, LoadStatus, MediaSessionEvent,
-    NewWebViewDetails, Notification, PermissionFeature, PromptResponse, RgbColor, ScreenGeometry,
-    SelectElementOptionOrOptgroup, SelectElementRequest, SimpleDialogRequest, TraversalId,
-    WebResourceRequest, WebResourceResponse, WebResourceResponseMsg,
+    FormSubmission, InputEventId, InputEventResult, InputMethodType, LoadFailure, LoadStatus,
+    MediaSessionEvent, NewWebViewDetails, Notification, PermissionFeature, PromptResponse,
+    RgbColor, ScreenGeometry, SelectElementOptionOrOptgroup, SelectElementRequest,
+    SimpleDialogRequest, TraversalId, WebResourceRequest, WebResourceResponse,
+    WebResourceResponseMsg,
 };
 use paint_api::rendering_context::RenderingContext;
 use servo_base::generic_channel::{GenericCallback, GenericSender, SendError};
@@ -964,6 +965,9 @@ pub trait WebViewDelegate {
     /// The top-level page at `url` in this [`WebView`] failed to load, for the given reason.
     /// The engine shows its own error page in its place; an embedder can show another.
     fn notify_load_failed(&self, _webview: WebView, _url: Url, _failure: LoadFailure) {}
+    /// A form holding a filled password field is being submitted in this [`WebView`],
+    /// so the embedder can offer to save the login. See [`FormSubmission`].
+    fn notify_form_submitted(&self, _webview: WebView, _submission: FormSubmission) {}
     /// The [`Cursor`] of the currently loaded page in this [`WebView`] has changed. The new
     /// cursor can be accessed via [`WebView::cursor`].
     fn notify_cursor_changed(&self, _webview: WebView, _cursor: Cursor) {}

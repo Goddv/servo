@@ -9,6 +9,7 @@ use std::rc::Rc;
 use bytes::BufMut;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use dom_struct::dom_struct;
+use embedder_traits::{EmbedderMsg, FormField, FormSubmission};
 use encoding_rs::{Encoding, UTF_8};
 use headers::{ContentType, HeaderMapExt};
 use html5ever::{LocalName, Prefix, local_name};
@@ -761,6 +762,64 @@ impl HTMLFormElement {
             .set_state(cx.no_gc(), ElementState::INVALID, is_any_invalid);
     }
 
+    /// Tell the embedder about a form holding a filled password field as it is being
+    /// submitted, with its text-like and password inputs, so it can offer to save the
+    /// login. Forms without a filled password field are not reported.
+    fn report_password_submission(&self, no_gc: &NoGC, submitter: &FormSubmitterElement) {
+        let mut has_password = false;
+        let fields: Vec<FormField> = self
+            .controls
+            .borrow()
+            .iter()
+            .filter_map(|control| {
+                let input = control.downcast::<HTMLInputElement>()?;
+                let element = input.upcast::<Element>();
+                if element.is_actually_disabled() {
+                    return None;
+                }
+                let kind = input.input_type().as_str().to_owned();
+                if !matches!(
+                    kind.as_str(),
+                    "text" | "email" | "tel" | "password" | "url" | "number" | "search"
+                ) {
+                    return None;
+                }
+                let value = String::from(input.Value());
+                if kind == "password" && !value.is_empty() {
+                    has_password = true;
+                }
+                let attribute = |name: &LocalName| String::from(element.get_string_attribute(name));
+                Some(FormField {
+                    kind,
+                    name: attribute(&local_name!("name")),
+                    id: attribute(&local_name!("id")),
+                    autocomplete: attribute(&local_name!("autocomplete")).to_ascii_lowercase(),
+                    value,
+                })
+            })
+            .collect();
+        if !has_password {
+            return;
+        }
+        let document = self.owner_document();
+        let mut action = submitter.action(no_gc);
+        if action.is_empty() {
+            action = DOMString::from(document.base_url().as_str());
+        }
+        let action_url = document
+            .encoding_parse_a_url(&action.str())
+            .ok()
+            .map(|url| url.into_url());
+        document.send_to_embedder(EmbedderMsg::NotifyFormSubmitted(
+            document.webview_id(),
+            FormSubmission {
+                document_url: document.url().into_url(),
+                action_url,
+                fields,
+            },
+        ));
+    }
+
     /// [Form submission](https://html.spec.whatwg.org/multipage/#concept-form-submit)
     pub(crate) fn submit(
         &self,
@@ -788,6 +847,11 @@ impl HTMLFormElement {
         }
 
         let base = doc.base_url();
+        // A script's form.submit() skips the events and validation below; report a
+        // login it sends here. A user's submission is reported once it validates.
+        if submit_method_flag == SubmittedFrom::FromForm {
+            self.report_password_submission(cx.no_gc(), &submitter);
+        }
         // Step 5. If submitted from submit() method is false:
         if submit_method_flag == SubmittedFrom::NotFromForm {
             // Step 5.1. If form's firing submission events is true, then return.
@@ -808,6 +872,9 @@ impl HTMLFormElement {
                 self.firing_submission_events.set(false);
                 return;
             }
+            // Before the submit event, so a page that cancels it and signs in with
+            // fetch() still lets the embedder offer to save the login.
+            self.report_password_submission(cx.no_gc(), &submitter);
             // Step 5.5. Let submitterButton be null if submitter is form.
             // Otherwise, let submitterButton be submitter.
             // spec calls this "submitterButton" but it doesn't have to be a button,

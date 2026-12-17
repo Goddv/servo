@@ -559,6 +559,9 @@ pub enum EmbedderMsg {
     /// The top-level page of the `WebView` failed to load. The engine shows its own
     /// error page in its place.
     NotifyLoadFailed(WebViewId, ServoUrl, LoadFailure),
+    /// A form holding a filled password field is being submitted in a document of the
+    /// `WebView`, so the embedder can offer to save the login.
+    NotifyFormSubmitted(WebViewId, FormSubmission),
     /// Open dialog to select bluetooth device.
     GetSelectedBluetoothDevice(
         WebViewId,
@@ -891,6 +894,63 @@ pub enum LoadStatus {
     /// The current load was stopped, either by the embedder or by script on the page
     /// (for instance, by calling `window.stop()`).
     Stopped,
+}
+
+/// A form holding at least one filled password field, reported as it starts being
+/// submitted: after its constraints validate and before its `submit` event fires, or
+/// when script calls `form.submit()`. Pages that cancel the `submit` event and sign in
+/// with `fetch` are reported too.
+///
+/// The fields include the password in clear text. An embedder should keep it only to
+/// offer saving the login, and never log it; this type's `Debug` leaves values out.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FormSubmission {
+    /// The URL of the document the form is in, which may be a frame's.
+    pub document_url: Url,
+    /// Where the form is sent: its action, resolved against the document.
+    pub action_url: Option<Url>,
+    /// The form's enabled text-like and password inputs, in tree order.
+    pub fields: Vec<FormField>,
+}
+
+impl Debug for FormSubmission {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> Result<(), Error> {
+        formatter
+            .debug_struct("FormSubmission")
+            .field("document_url", &self.document_url.as_str())
+            .field("action_url", &self.action_url.as_ref().map(Url::as_str))
+            .field("fields", &self.fields)
+            .finish()
+    }
+}
+
+/// One input of a [`FormSubmission`].
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FormField {
+    /// The input's type, lowercase: `text`, `email`, `tel`, `password` and so on.
+    pub kind: String,
+    /// The `name` attribute.
+    pub name: String,
+    /// The `id` attribute.
+    pub id: String,
+    /// The `autocomplete` attribute, ASCII-lowercased, such as `username`,
+    /// `current-password` or `new-password`.
+    pub autocomplete: String,
+    /// The current value. For a password field this is the password.
+    pub value: String,
+}
+
+impl Debug for FormField {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> Result<(), Error> {
+        formatter
+            .debug_struct("FormField")
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field("id", &self.id)
+            .field("autocomplete", &self.autocomplete)
+            .field("filled", &!self.value.is_empty())
+            .finish()
+    }
 }
 
 /// Why the top-level page of a `WebView` failed to load, as far as the network can
