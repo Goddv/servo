@@ -166,6 +166,10 @@ impl Actor for BrowsingContextActor {
         MemoryCategory::Target
     }
 
+    fn cleanup_after_last_client_exit(&self) {
+        self.instruct_script_to_send_live_updates(false);
+    }
+
     fn handle_message(
         &self,
         request: ClientRequest,
@@ -225,8 +229,7 @@ impl BrowsingContextActor {
 
         let reflow_actor = ReflowActor::register(registry, scope);
 
-        let style_sheets_actor =
-            StyleSheetsActor::register(registry, scope, script_sender.clone(), name.clone());
+        let style_sheets_actor = StyleSheetsActor::register(registry, scope, name.clone());
 
         let _ = TabDescriptorActor::register(registry, scope, name.clone());
 

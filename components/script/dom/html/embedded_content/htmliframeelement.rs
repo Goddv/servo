@@ -11,7 +11,7 @@ use content_security_policy::sandboxing_directive::{
 use dom_struct::dom_struct;
 use embedder_traits::ViewportDetails;
 use html5ever::{LocalName, Prefix, local_name, ns};
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use net_traits::ReferrerPolicy;
 use net_traits::request::Destination;
@@ -60,18 +60,27 @@ use crate::navigation::{
     determine_iframe_element_referrer_policy,
 };
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, MallocSizeOf, PartialEq)]
 pub(crate) enum ProcessingMode {
     FirstTime,
     NotFirstTime,
 }
 
 /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
-#[derive(Clone, Copy, Default, MallocSizeOf, PartialEq)]
+#[derive(Clone, Default, MallocSizeOf, PartialEq)]
 enum LazyLoadResumptionSteps {
     #[default]
     None,
     SrcDoc,
+    /// The rest of "process the iframe attributes", starting with the step labeled
+    /// "navigate" (step 2.7).
+    /// The `mode` is the original `initialInsertion` value passed through the
+    /// "navigate" step.
+    Src {
+        url: ServoUrl,
+        referrer_policy: ReferrerPolicy,
+        mode: ProcessingMode,
+    },
 }
 
 #[dom_struct]
@@ -97,7 +106,7 @@ pub(crate) struct HTMLIFrameElement {
     current_navigation_was_lazy_loaded: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
     #[no_trace]
-    lazy_load_resumption_steps: Cell<LazyLoadResumptionSteps>,
+    lazy_load_resumption_steps: DomRefCell<LazyLoadResumptionSteps>,
     /// Keeping track of whether the iframe will be navigated
     /// outside of the processing of it's attribute(for example: form navigation).
     /// This is necessary to prevent the iframe load event steps
@@ -128,7 +137,7 @@ impl HTMLIFrameElement {
     /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
     pub(crate) fn has_lazy_load_resumption_steps(&self) -> bool {
         !matches!(
-            self.lazy_load_resumption_steps.get(),
+            *self.lazy_load_resumption_steps.borrow(),
             LazyLoadResumptionSteps::None
         )
     }
@@ -136,13 +145,18 @@ impl HTMLIFrameElement {
     /// Run and clear this iframe's lazy load resumption steps, if it has any.
     /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
     pub(crate) fn resume_lazy_load(&self, cx: &mut JSContext) {
-        let previous_resumption_steps = self
-            .lazy_load_resumption_steps
-            .replace(LazyLoadResumptionSteps::None);
+        let previous_resumption_steps = self.lazy_load_resumption_steps.take();
         match previous_resumption_steps {
             LazyLoadResumptionSteps::None => (),
             LazyLoadResumptionSteps::SrcDoc => {
                 self.navigate_to_the_srcdoc_resource(cx, ProcessingMode::NotFirstTime);
+            },
+            LazyLoadResumptionSteps::Src {
+                url,
+                referrer_policy,
+                mode,
+            } => {
+                self.navigate_to_the_src_resource(cx, url, referrer_policy, mode);
             },
         }
     }
@@ -198,8 +212,8 @@ impl HTMLIFrameElement {
                     cx.no_gc(),
                     self.upcast::<Element>(),
                 );
-            self.lazy_load_resumption_steps
-                .set(LazyLoadResumptionSteps::None);
+            *self.lazy_load_resumption_steps.safe_borrow_mut(cx.no_gc()) =
+                LazyLoadResumptionSteps::None;
         }
 
         self.start_new_pipeline(
@@ -435,8 +449,8 @@ impl HTMLIFrameElement {
             if self.upcast::<Element>().will_lazy_load_element_steps() {
                 // Step 1.2.1. Set element's lazy load resumption steps to the rest of this algorithm
                 // starting with the step labeled navigate to the srcdoc resource.
-                self.lazy_load_resumption_steps
-                    .set(LazyLoadResumptionSteps::SrcDoc);
+                *self.lazy_load_resumption_steps.safe_borrow_mut(cx.no_gc()) =
+                    LazyLoadResumptionSteps::SrcDoc;
                 // Step 1.2.2. Set element's current navigation was lazy loaded boolean to true.
                 self.mark_navigation_as_lazy_loaded(cx);
                 // Step 1.2.3. Start intersection-observing a lazy loading element for element.
@@ -509,6 +523,41 @@ impl HTMLIFrameElement {
             ancestor = a.parent().map(DomRoot::from_ref);
         }
 
+        // Step 2.5. Set element's current navigation was lazy loaded boolean to false.
+        self.current_navigation_was_lazy_loaded.set(false);
+        // Step 2.6. If the will lazy load element steps given element return true:
+        if self.upcast::<Element>().will_lazy_load_element_steps() {
+            // Step 2.6.1. Set element's lazy load resumption steps to the rest of this algorithm
+            // starting with the step labeled navigate.
+            *self.lazy_load_resumption_steps.safe_borrow_mut(cx.no_gc()) =
+                LazyLoadResumptionSteps::Src {
+                    url,
+                    referrer_policy,
+                    mode,
+                };
+            // Step 2.6.2. Set element's current navigation was lazy loaded boolean to true.
+            self.mark_navigation_as_lazy_loaded(cx);
+            // Step 2.6.3. Start intersection-observing a lazy loading element for element.
+            self.owner_document()
+                .start_intersection_observing_a_lazy_loading_element(cx, self.upcast::<Element>());
+            // Step 2.6.4. Return.
+            return;
+        }
+
+        // Step 2.7. Navigate: Navigate an iframe or frame given element, url, referrerPolicy, null, and initialInsertion.
+        self.navigate_to_the_src_resource(cx, url, referrer_policy, mode);
+    }
+
+    /// Step 2.7. of <https://html.spec.whatwg.org/multipage/#process-the-iframe-attributes>
+    fn navigate_to_the_src_resource(
+        &self,
+        cx: &mut JSContext,
+        url: ServoUrl,
+        referrer_policy: ReferrerPolicy,
+        mode: ProcessingMode,
+    ) {
+        let window = self.owner_window();
+        let document = self.owner_document();
         let (creator_pipeline_id, about_base_url) = if url.matches_about_blank() {
             (Some(window.pipeline_id()), Some(document.base_url()))
         } else {
@@ -680,13 +729,14 @@ impl HTMLIFrameElement {
         // TODO
     }
 
-    fn destroy_nested_browsing_context(&self) {
+    fn destroy_nested_browsing_context(&self, no_gc: &NoGC) {
         self.pipeline_id.set(None);
         self.pending_pipeline_id.set(None);
         self.about_blank_pipeline_id.set(None);
         self.webview_id.set(None);
         if let Some(browsing_context_id) = self.browsing_context_id.take() {
-            self.script_window_proxies.remove(browsing_context_id)
+            self.script_window_proxies
+                .remove(no_gc, browsing_context_id)
         }
     }
 
@@ -893,7 +943,7 @@ impl HTMLIFrameElement {
         if let Some(exited_document) = ScriptThread::find_document(pipeline_id) {
             exited_document.destroy_document_and_its_descendants(cx);
         }
-        self.destroy_nested_browsing_context();
+        self.destroy_nested_browsing_context(cx);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#destroy-a-child-navigable>
@@ -917,7 +967,7 @@ impl HTMLIFrameElement {
         // the load doesn't think that it's a navigation, but instead
         // a new iframe. Without this, the constellation gets very
         // confused.
-        self.destroy_nested_browsing_context();
+        self.destroy_nested_browsing_context(cx);
 
         // Step 4. Inform the navigation API about child navigable destruction given navigable.
         // TODO
@@ -1012,7 +1062,7 @@ impl HTMLIFrameElementMethods<crate::DomTypeHolder> for HTMLIFrameElement {
         element.set_attribute(
             cx,
             &local_name!("srcdoc"),
-            AttrValue::String(value.str().to_owned()),
+            AttrValue::String(String::from(value)),
         );
         Ok(())
     }

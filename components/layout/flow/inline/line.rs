@@ -372,18 +372,27 @@ impl LineItemLayout<'_, '_> {
         &self,
         mut line_items: Vec<LineItem>,
     ) -> impl Iterator<Item = LineItem> + use<> {
-        let iterator = |line_items: Vec<LineItem>| {
+        let iterator = |mut line_items: Vec<LineItem>| {
             // `BidiInfo::reorder_visual` will reorder the contents of the line so that they
             // are in the correct order as if one was looking at the line from left-to-right.
             // During this layout we do not lay out from left to right. Instead we lay out
             // from inline-start to inline-end. If the overall line contents have been flipped
             // for BiDi, flip them again so that they are in line start-to-end order rather
             // than left-to-right order.
-            if self.containing_block().style.writing_mode.is_bidi_ltr() {
-                Either::Left(line_items.into_iter())
-            } else {
-                Either::Right(line_items.into_iter().rev())
+            // However, other browsers seem to avoid flipping leading and trailing abspos boxes.
+            // TODO: This logic doesn't make much sense.
+            if !self.containing_block().style.writing_mode.is_bidi_ltr() {
+                let is_not_abspos =
+                    |item: &LineItem| !matches!(item, LineItem::AbsolutelyPositioned(..));
+                if let Some(reverse_start) = line_items.iter().position(is_not_abspos) {
+                    let reverse_end = line_items
+                        .iter()
+                        .rposition(is_not_abspos)
+                        .expect("We already know that there is some non-abspos");
+                    line_items[reverse_start..reverse_end + 1].reverse()
+                }
             }
+            line_items.into_iter()
         };
 
         if !self.layout.ifc.has_right_to_left_content {
@@ -395,30 +404,47 @@ impl LineItemLayout<'_, '_> {
         }
 
         let mut last_level = Level::ltr();
-        let levels: Vec<_> = line_items
-            .iter()
-            .map(|item| {
-                let level = match item {
-                    LineItem::TextRun(_, text_run) => text_run.info.font_info.bidi_level,
-                    // TODO: This level needs either to be last_level, or if there were
-                    // unicode characters inserted for the inline box, we need to get the
-                    // level from them.
-                    LineItem::InlineStartBoxPaddingBorderMargin(_) => last_level,
-                    LineItem::InlineEndBoxPaddingBorderMargin(_) => last_level,
-                    LineItem::Atomic(_, atomic) => atomic.bidi_level,
-                    LineItem::AbsolutelyPositioned(..) => last_level,
-                    LineItem::Float(..) => {
-                        // At this point the float is already positioned, so it doesn't really matter what
-                        // position it's fragment has in the order of line items.
-                        last_level
-                    },
-                    LineItem::BlockLevel(..) => last_level,
-                    LineItem::Tab { bidi_level, .. } => *bidi_level,
-                };
+        let mut levels = Vec::with_capacity(line_items.len());
+        let mut indices_for_pending_inline_parents = Vec::new();
+        for (index, item) in line_items.iter().enumerate() {
+            let explicit_level = match item {
+                LineItem::TextRun(_, text_run) => Some(text_run.info.font_info.bidi_level),
+                LineItem::InlineStartBoxPaddingBorderMargin(_) => {
+                    // If this inline box has some in-flow inline-level contents, we want to use
+                    // the level of the first such content; otherwise, fall back to `last_level`.
+                    // To do so, implicitly use the last level for now, but track the indices of
+                    // the inline-start items of the inline parent boxes which are pending to be
+                    // updated. If we later find some content, we can then update them.
+                    indices_for_pending_inline_parents.push(index);
+                    None
+                },
+                LineItem::InlineEndBoxPaddingBorderMargin(_) => {
+                    indices_for_pending_inline_parents.pop();
+                    None
+                },
+                LineItem::Atomic(_, atomic) => Some(atomic.bidi_level),
+                LineItem::AbsolutelyPositioned(..) => None,
+                LineItem::Float(..) => {
+                    // At this point the float is already positioned, so it doesn't really matter what
+                    // position it's fragment has in the order of line items.
+                    None
+                },
+                LineItem::BlockLevel(..) => {
+                    indices_for_pending_inline_parents.clear();
+                    None
+                },
+                LineItem::Tab { bidi_level, .. } => Some(*bidi_level),
+            };
+            if let Some(level) = explicit_level {
+                for index in indices_for_pending_inline_parents.drain(..) {
+                    levels[index] = level;
+                }
+                levels.push(level);
                 last_level = level;
-                level
-            })
-            .collect();
+            } else {
+                levels.push(last_level);
+            }
+        }
 
         sort_by_indices_in_place(&mut line_items, BidiInfo::reorder_visual(&levels));
         iterator(line_items)

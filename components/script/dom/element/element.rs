@@ -188,6 +188,7 @@ use crate::dom::mathml::mathmlanchorelement::MathMLAnchorElement;
 use crate::dom::mathml::mathmlelement::MathMLElement;
 use crate::dom::mutationobserver::{Mutation, MutationObserver};
 use crate::dom::namednodemap::NamedNodeMap;
+use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::virtualmethods::{VirtualMethods, vtable_for};
 use crate::dom::node::{
     BindContext, ChildrenMutation, CloneChildrenFlag, IsShadowTree, MoveContext, Node, NodeDamage,
@@ -3081,11 +3082,7 @@ impl Element {
     }
 
     pub(crate) fn explicitly_set_tab_index(&self) -> Option<i32> {
-        if self.has_attribute(&local_name!("tabindex")) {
-            Some(self.get_int_attribute(&local_name!("tabindex"), 0))
-        } else {
-            None
-        }
+        self.get_optional_int_attribute(&local_name!("tabindex"))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-tabindex>
@@ -5928,6 +5925,21 @@ impl Element {
         {
             inclusive_ancestor.set_state(no_gc, ElementState::ACTIVE, value);
         }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-blur>
+    pub(crate) fn blur(&self, cx: &mut JSContext) {
+        // TODO: Run the unfocusing steps. Focus the top-level document, not
+        //       the current document.
+        if !self.focus_state() {
+            return;
+        }
+        // <https://html.spec.whatwg.org/multipage/#unfocusing-steps>
+        self.owner_document().focus_handler().focus(
+            cx,
+            &FocusableArea::Viewport,
+            FocusTrigger::Script,
+        );
     }
 
     pub(crate) fn focus_state(&self) -> bool {

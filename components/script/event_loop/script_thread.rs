@@ -2068,6 +2068,17 @@ impl ScriptThread {
             },
         );
 
+        // From <https://www.w3.org/TR/largest-contentful-paint/#sec-modifications-DOM>
+        // > Right after step 1, we add the following step:
+        // > > If target’s relevant global object is a Window object, event’s
+        // > > type is scroll and its isTrusted is true, set target’s relevant
+        // > > global object’s has dispatched scroll event to true.
+        //
+        // Refer <https://github.com/w3c/largest-contentful-paint/issues/105>
+        // Refer <https://github.com/w3c/largest-contentful-paint/issues/150>
+        // This issue is still open and states that only user scrolls should halt LCP.
+        window.mark_has_dispatched_scroll_event();
+
         window
             .Document()
             .event_handler()
@@ -2203,6 +2214,16 @@ impl ScriptThread {
             DevtoolScriptControlMsg::GetChildren(id, node_id, reply) => {
                 devtools::handle_get_children(cx, &self.devtools_state, id, &node_id, reply)
             },
+            DevtoolScriptControlMsg::QuerySelector(id, node_id, selector, reply) => {
+                devtools::handle_query_selector(
+                    cx,
+                    &self.devtools_state,
+                    id,
+                    &node_id,
+                    selector,
+                    reply,
+                )
+            },
             DevtoolScriptControlMsg::GetAttributeStyle(id, node_id, reply) => {
                 devtools::handle_get_attribute_style(cx, &self.devtools_state, id, &node_id, reply)
             },
@@ -2235,6 +2256,9 @@ impl ScriptThread {
             },
             DevtoolScriptControlMsg::GetXPath(id, node_id, reply) => {
                 devtools::handle_get_xpath(&self.devtools_state, id, &node_id, reply)
+            },
+            DevtoolScriptControlMsg::GetUniqueSelector(id, node_id, reply) => {
+                devtools::handle_get_unique_selector(cx, &self.devtools_state, id, &node_id, reply)
             },
             DevtoolScriptControlMsg::GetBackgroundColor(id, node_id, reply) => {
                 devtools::handle_get_background_color(cx, &self.devtools_state, id, &node_id, reply)
@@ -3121,7 +3145,7 @@ impl ScriptThread {
                         CreatorBrowsingContextInfo::from(last.as_deref(), None),
                     );
                     self.window_proxies
-                        .insert(browsing_context_id, &window_proxy);
+                        .insert(cx, browsing_context_id, &window_proxy);
                     last = Some(window_proxy);
                 }
 
@@ -3365,7 +3389,7 @@ impl ScriptThread {
                 if discard_browsing_context == DiscardBrowsingContext::Yes {
                     let browsing_context_id = window.window_proxy().browsing_context_id();
                     window.discard_browsing_context();
-                    self.window_proxies.remove(browsing_context_id);
+                    self.window_proxies.remove(cx, browsing_context_id);
                 }
 
                 // Clear the image cache now, instead of waiting for the Window to be
@@ -4068,7 +4092,7 @@ impl ScriptThread {
             script_source,
             base_url,
             ScriptOptions::ReturnsAValue,
-            ScriptFetchOptions::default_classic_script(),
+            ScriptFetchOptions::default(),
             Some(IntroductionType::JAVASCRIPT_URL),
             1, // line_number
         );

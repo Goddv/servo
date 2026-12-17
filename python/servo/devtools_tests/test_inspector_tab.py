@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import socket
 import time
 from concurrent.futures import Future
 from typing import Any, Optional
@@ -167,6 +168,38 @@ class TestInspectorTab:
 
             # Assert that white is returned when no non transparent background is found
             assert body_reply == [255, 255, 255, 1]
+
+    def test_inspector_get_unique_selector(self, run_servoshell, web_server_urls):
+        run_servoshell(url=f"{web_server_urls[0]}/inspector/rules.html")
+        with Devtools.connect() as devtools:
+            inspector = InspectorActor(devtools.client, devtools.targets[0]["inspectorActor"])
+            walker = WalkerActor(devtools.client, inspector.get_walker()["actor"])
+            document_element = walker.document_element("")["actor"]
+            body = NodeActor(devtools.client, walker.query_selector(document_element, "body")["node"]["actor"])
+            div = NodeActor(devtools.client, walker.query_selector(document_element, "div")["node"]["actor"])
+
+            # Assert that the div's id is directly used as its unique selector
+            assert div.get_unique_selector() == "#a"
+
+            # Assert body, having no id, get the path from root.
+            # No nth-of-type is needed as no sibling with the same tag.
+            assert body.get_unique_selector() == "html > body"
+
+    def test_walker_query_selector_css_selector(self, run_servoshell, web_server_urls):
+        run_servoshell(url=f"{web_server_urls[0]}/inspector/rules.html")
+        with Devtools.connect() as devtools:
+            inspector = InspectorActor(devtools.client, devtools.targets[0]["inspectorActor"])
+            walker = WalkerActor(devtools.client, inspector.get_walker()["actor"])
+            document_element = walker.document_element("")["actor"]
+
+            # Query the div by its id
+            reply = walker.query_selector(document_element, "#a")
+
+            # Assert that an id selector finds the div, not just a tag name.
+            assert reply["node"]["displayName"] == "div"
+
+            # Assert that the body, is the only new parent between root and div,
+            assert [p["displayName"] for p in reply["newParents"]] == ["body"]
 
     def test_inspector_modifying_id_attribute_doesnt_crash(self, run_servoshell, web_server_urls):
         run_servoshell(url=f"{web_server_urls[0]}/inspector/demo_dom.html")
@@ -543,3 +576,90 @@ class TestInspectorTab:
             assert "-- global(about:memory?report=1, pipeline=" in report_html
             for category in ("console", "inspector", "network", "objects", "sources", "target"):
                 assert f"-- {category}</div>" in report_html
+
+    def test_client_disconnect_purges_session_actors_and_preserves_console_cache(self, run_servoshell):
+        run_servoshell(url="data:text/html,<script>console.log({ preConnect: 42 });</script>")
+
+        # Session 1: verify pre-connect console log is replayed and inspect DOM.
+        with Devtools.connect() as devtools:
+            first_console_msg: Future[dict[str, Any]] = Future()
+
+            async def on_first_resource(data):
+                for resource in data["array"]:
+                    if resource[0] == "console-message" and resource[1] and not first_console_msg.done():
+                        first_console_msg.set_result(resource[1][0])
+                        return
+
+            devtools.client.add_event_listener(
+                devtools.targets[0]["actor"],
+                Events.Watcher.RESOURCES_AVAILABLE_ARRAY,
+                on_first_resource,
+            )
+            devtools.watcher.watch_resources([Resources.CONSOLE_MESSAGE])
+            msg = first_console_msg.result(5)
+            first_object_actor = msg["arguments"][0]["actor"]
+            assert first_object_actor
+
+            inspector = InspectorActor(devtools.client, devtools.targets[0]["inspectorActor"])
+            walker_info = inspector.get_walker()
+            walker = WalkerActor(devtools.client, walker_info["actor"])
+            first_node_actor = walker.query_selector(walker_info["root"]["actor"], "script")["node"]["actor"]
+            assert first_node_actor
+            first_client = devtools.client
+
+        # geckordp's RDPClient.disconnect() cancels its read task and stops its
+        # asyncio loop without closing the underlying socket, so shut down the
+        # socket directly to send TCP EOF and trigger ClientExited on the server.
+        writer = getattr(first_client, "_RDPClient__writer", None)
+        if writer is not None:
+            sock = writer.get_extra_info("socket")
+            if sock is not None:
+                sock.shutdown(socket.SHUT_RDWR)
+            writer.close()
+
+        # Give the server a moment to process EOF and run ClientExited cleanup.
+        time.sleep(0.2)
+
+        # Session 2: verify old session actors were purged, cached console message
+        # replays with a fresh ObjectActor, and DOM inspection works cleanly.
+        with Devtools.connect() as devtools:
+            stale_object_reply = devtools.client.send_receive(
+                {"to": first_object_actor, "type": "enumProperties"},
+            )
+            assert stale_object_reply.get("error") == "noSuchActor"
+
+            stale_node_reply = devtools.client.send_receive(
+                {"to": first_node_actor, "type": "getUniqueSelector"},
+            )
+            assert stale_node_reply.get("error") == "noSuchActor"
+
+            second_console_msg: Future[dict[str, Any]] = Future()
+
+            async def on_second_resource(data):
+                for resource in data["array"]:
+                    if resource[0] == "console-message" and resource[1] and not second_console_msg.done():
+                        second_console_msg.set_result(resource[1][0])
+                        return
+
+            devtools.client.add_event_listener(
+                devtools.targets[0]["actor"],
+                Events.Watcher.RESOURCES_AVAILABLE_ARRAY,
+                on_second_resource,
+            )
+            devtools.watcher.watch_resources([Resources.CONSOLE_MESSAGE])
+            msg = second_console_msg.result(5)
+            second_object_actor = msg["arguments"][0]["actor"]
+            assert second_object_actor
+            assert second_object_actor != first_object_actor
+
+            props_reply = devtools.client.send_receive(
+                {"to": second_object_actor, "type": "enumProperties"},
+            )
+            assert "iterator" in props_reply
+
+            inspector = InspectorActor(devtools.client, devtools.targets[0]["inspectorActor"])
+            walker_info = inspector.get_walker()
+            walker = WalkerActor(devtools.client, walker_info["actor"])
+            second_node_actor = walker.query_selector(walker_info["root"]["actor"], "script")["node"]["actor"]
+            assert second_node_actor
+            assert second_node_actor != first_node_actor

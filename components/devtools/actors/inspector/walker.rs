@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use atomic_refcell::AtomicRefCell;
 use devtools_traits::DevtoolScriptControlMsg::{
-    GetChildren, GetDocumentElement, GetInnerOrOuterHTML, GetRootNode,
+    GetChildren, GetDocumentElement, GetInnerOrOuterHTML, GetRootNode, QuerySelector,
 };
 use devtools_traits::{DomMutation, GetHTMLType};
 use malloc_size_of_derive::MallocSizeOf;
@@ -136,6 +136,10 @@ impl Actor for WalkerActor {
 
     fn memory_category(&self) -> MemoryCategory {
         MemoryCategory::Inspector
+    }
+
+    fn cleanup_after_last_client_exit(&self) {
+        self.mutations.borrow_mut().clear();
     }
 
     /// The walker actor can handle the following messages:
@@ -267,11 +271,30 @@ impl Actor for WalkerActor {
                     .ok_or(ActorError::MissingParameter)?
                     .as_str()
                     .ok_or(ActorError::BadParameterType)?;
-                let mut hierarchy = find_child(&self.name, registry, node_name, vec![], |msg| {
-                    msg.display_name == selector
-                })
-                .map_err(|_| ActorError::Internal)?;
-                hierarchy.reverse();
+                let (tx, rx) = generic_channel::channel().unwrap();
+                browsing_context_actor
+                    .script_chan()
+                    .send(QuerySelector(
+                        browsing_context_actor.pipeline_id(),
+                        registry.actor_to_script(node_name.into()),
+                        selector.into(),
+                        tx,
+                    ))
+                    .map_err(|_| ActorError::Internal)?;
+                let nodes = rx
+                    .recv()
+                    .map_err(|_| ActorError::Internal)?
+                    .ok_or(ActorError::Internal)?;
+
+                let mut hierarchy: Vec<NodeActorMsg> = nodes
+                    .into_iter()
+                    .rev()
+                    .map(|info| {
+                        NodeActor::register_or_update(registry, pipeline_scope, &self.name, info)
+                            .encode(registry)
+                    })
+                    .collect();
+
                 let node = hierarchy.pop().ok_or(ActorError::Internal)?;
 
                 let msg = QuerySelectorReply {
