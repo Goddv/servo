@@ -979,10 +979,22 @@ impl ServoInner {
                     webview.delegate().notify_closed(webview);
                 }
             },
-            ConstellationToEmbedderMsg::FinishJavaScriptEvaluation(evaluation_id, result) => {
-                self.javascript_evaluator
+            ConstellationToEmbedderMsg::Frames(request_id, frames) => {
+                let callback = self
+                    .javascript_evaluator
                     .borrow_mut()
-                    .finish_evaluation(evaluation_id, result);
+                    .take_frame_list_callback(request_id);
+                if let Some(callback) = callback {
+                    callback(frames);
+                }
+            },
+            ConstellationToEmbedderMsg::FinishJavaScriptEvaluation(evaluation_id, result) => {
+                // Called with the evaluator released, so the callback may evaluate again.
+                let callback = self
+                    .javascript_evaluator
+                    .borrow_mut()
+                    .take_evaluation_callback(evaluation_id);
+                callback(result);
             },
             ConstellationToEmbedderMsg::InputEventsHandled(webview_id, event_outcomes) => {
                 let webview = self.get_webview_handle(webview_id);

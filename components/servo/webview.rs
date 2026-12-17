@@ -15,10 +15,10 @@ use accesskit::{
 use dpi::PhysicalSize;
 use embedder_traits::{
     ContextMenuAction, ContextMenuItem, Cursor as CursorInternal, CursorMetadata,
-    EmbedderControlId, EmbedderControlRequest, Image, InputEvent, InputEventAndId, InputEventId,
-    JSValue, JavaScriptEvaluationError, LoadStatus, MediaSessionActionType, NamedCursor,
-    NewWebViewDetails, ScreenGeometry, ScreenshotCaptureError, Scroll, Theme, TraversalId,
-    UrlRequest, ViewportDetails, WebViewPoint, WebViewRect,
+    EmbedderControlId, EmbedderControlRequest, Frame, Image, InputEvent, InputEventAndId,
+    InputEventId, JSValue, JavaScriptEvaluationError, LoadStatus, MediaSessionActionType,
+    NamedCursor, NewWebViewDetails, ScreenGeometry, ScreenshotCaptureError, Scroll, Theme,
+    TraversalId, UrlRequest, ViewportDetails, WebViewPoint, WebViewRect,
 };
 use euclid::{Scale, Size2D};
 use image::RgbaImage;
@@ -27,7 +27,7 @@ use paint_api::WebViewTrait;
 use paint_api::rendering_context::RenderingContext;
 use servo_base::Epoch;
 use servo_base::generic_channel::GenericSender;
-use servo_base::id::{CursorId, WebViewId};
+use servo_base::id::{CursorId, PipelineId, WebViewId};
 use servo_config::pref;
 use servo_constellation_traits::{
     EmbedderToConstellationMessage, HistoryTraversalSource, SessionHistoryTraversalRequest,
@@ -822,6 +822,31 @@ impl WebView {
             script.to_string(),
             Box::new(callback),
         );
+    }
+
+    /// Like [`Self::evaluate_javascript`], but in one document of this [`WebView`]: the
+    /// top-level one or one in a frame, as [`Self::frames`] lists them. The script runs with
+    /// that document's own origin. A document no longer shown here is an error.
+    pub fn evaluate_javascript_in_frame<T: ToString>(
+        &self,
+        frame: PipelineId,
+        script: T,
+        callback: impl FnOnce(Result<JSValue, JavaScriptEvaluationError>) + 'static,
+    ) {
+        self.servo().javascript_evaluator_mut().evaluate_in_frame(
+            self.id(),
+            frame,
+            script.to_string(),
+            Box::new(callback),
+        );
+    }
+
+    /// List the documents this [`WebView`] shows: the top-level one first, then those in its
+    /// frames, each with its parent and URL.
+    pub fn frames(&self, callback: impl FnOnce(Vec<Frame>) + 'static) {
+        self.servo()
+            .javascript_evaluator_mut()
+            .list_frames(self.id(), Box::new(callback));
     }
 
     /// Asynchronously take a screenshot of the [`WebView`] contents, given a `rect` or the whole

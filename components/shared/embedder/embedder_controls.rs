@@ -30,6 +30,14 @@ pub struct EmbedderControlId {
     pub index: Epoch,
 }
 
+impl EmbedderControlId {
+    /// The document the control belongs to, the top-level one or a frame's, for
+    /// `WebView::evaluate_javascript_in_frame`.
+    pub fn document(&self) -> PipelineId {
+        self.pipeline_id
+    }
+}
+
 /// A request from the engine to the embedder to display a user interface control.
 #[derive(Debug, Deserialize, Serialize)]
 pub enum EmbedderControlRequest {

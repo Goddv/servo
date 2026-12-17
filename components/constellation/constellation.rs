@@ -112,7 +112,7 @@ use embedder_traits::resources::{self, Resource};
 use embedder_traits::user_contents::{UserContentManagerId, UserContents};
 use embedder_traits::{
     AnimationState, EmbedderControlId, EmbedderControlResponse, EmbedderProxy, FocusSequenceNumber,
-    GenericEmbedderProxy, InputEvent, InputEventAndId, InputEventOutcome, JSValue,
+    Frame, GenericEmbedderProxy, InputEvent, InputEventAndId, InputEventOutcome, JSValue,
     JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, MediaSessionActionType,
     MediaSessionEvent, MediaSessionPlaybackState, MouseButtonAction, MouseButtonEvent,
     NewWebViewDetails, PaintHitTestResult, Theme, ViewportDetails, WakeLockDelegate, WakeLockType,
@@ -1495,6 +1495,22 @@ where
             ) => {
                 self.handle_evaluate_javascript(webview_id, evaluation_id, script);
             },
+            EmbedderToConstellationMessage::EvaluateJavaScriptInFrame(
+                webview_id,
+                pipeline_id,
+                evaluation_id,
+                script,
+            ) => {
+                self.handle_evaluate_javascript_in_frame(
+                    webview_id,
+                    pipeline_id,
+                    evaluation_id,
+                    script,
+                );
+            },
+            EmbedderToConstellationMessage::ListFrames(webview_id, request_id) => {
+                self.handle_list_frames(webview_id, request_id);
+            },
             EmbedderToConstellationMessage::CreateMemoryReport(sender) => {
                 self.mem_profiler_chan.send(ProfilerMsg::Report(sender));
             },
@@ -1695,6 +1711,66 @@ where
                 Err(JavaScriptEvaluationError::InternalError),
             );
         }
+    }
+
+    /// Evaluate a script in one fully active document of a `WebView`. Only a document
+    /// [`Self::handle_list_frames`] would list is accepted, so an embedder cannot reach
+    /// into another `WebView`, or into a document that has been navigated away from.
+    fn handle_evaluate_javascript_in_frame(
+        &mut self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        evaluation_id: JavaScriptEvaluationId,
+        script: String,
+    ) {
+        let fully_active = self
+            .fully_active_browsing_contexts_iter(webview_id)
+            .any(|browsing_context| browsing_context.pipeline_id == pipeline_id);
+        let Some(pipeline) = self
+            .pipelines
+            .get(&pipeline_id)
+            .filter(|pipeline| fully_active && pipeline.webview_id == webview_id)
+        else {
+            self.handle_finish_javascript_evaluation(
+                evaluation_id,
+                Err(JavaScriptEvaluationError::InternalError),
+            );
+            return;
+        };
+
+        if pipeline
+            .event_loop
+            .send(ScriptThreadMessage::EvaluateJavaScript(
+                webview_id,
+                pipeline.id,
+                evaluation_id,
+                script,
+            ))
+            .is_err()
+        {
+            self.handle_finish_javascript_evaluation(
+                evaluation_id,
+                Err(JavaScriptEvaluationError::InternalError),
+            );
+        }
+    }
+
+    /// Tell the embedder which documents a `WebView` shows: the top-level one first, then
+    /// those in its frames.
+    fn handle_list_frames(&mut self, webview_id: WebViewId, request_id: JavaScriptEvaluationId) {
+        let frames = self
+            .fully_active_browsing_contexts_iter(webview_id)
+            .filter_map(|browsing_context| {
+                let pipeline = self.pipelines.get(&browsing_context.pipeline_id)?;
+                Some(Frame {
+                    id: pipeline.id,
+                    parent: browsing_context.parent_pipeline_id,
+                    url: pipeline.url.clone().into_url(),
+                })
+            })
+            .collect();
+        self.constellation_to_embedder_proxy
+            .send(ConstellationToEmbedderMsg::Frames(request_id, frames));
     }
 
     #[servo_tracing::instrument(skip_all)]

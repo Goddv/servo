@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use embedder_traits::{
-    InputEventOutcome, JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId,
+    Frame, InputEventOutcome, JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId,
     MediaSessionEvent, NewWebViewDetails, TraversalId,
 };
 use servo_base::generic_channel::GenericSender;
@@ -34,6 +34,8 @@ pub enum ConstellationToEmbedderMsg {
         JavaScriptEvaluationId,
         Result<JSValue, JavaScriptEvaluationError>,
     ),
+    /// The fully active documents of a `WebView`, asked for with the given id.
+    Frames(JavaScriptEvaluationId, Vec<Frame>),
     /// Whether or not to allow script to open a new tab/browser
     AllowOpeningWebView(WebViewId, GenericSender<Option<NewWebViewDetails>>),
     /// Whether or not to allow a pipeline to load a url.

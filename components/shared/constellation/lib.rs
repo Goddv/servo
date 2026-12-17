@@ -104,6 +104,12 @@ pub enum EmbedderToConstellationMessage {
     /// Evaluate a JavaScript string in the context of a `WebView`. When execution is complete or an
     /// error is encountered, a correpsonding message will be sent to the embedding layer.
     EvaluateJavaScript(WebViewId, JavaScriptEvaluationId, String),
+    /// Evaluate a JavaScript string in one document of a `WebView`, the top-level one or a
+    /// frame's, answered as [`Self::EvaluateJavaScript`] is. A document that is not fully active
+    /// in that `WebView` is an error.
+    EvaluateJavaScriptInFrame(WebViewId, PipelineId, JavaScriptEvaluationId, String),
+    /// List the fully active documents of a `WebView`, answered with the given id.
+    ListFrames(WebViewId, JavaScriptEvaluationId),
     /// Create a memory report and return it via the [`GenericCallback`]
     CreateMemoryReport(GenericCallback<MemoryReportResult>),
     /// Sends the generated image key to the image cache associated with this pipeline.

@@ -924,6 +924,19 @@ impl Debug for FormSubmission {
     }
 }
 
+/// A document showing in a `WebView`: the top-level one, or one in a frame.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Frame {
+    /// The document, for `WebView::evaluate_javascript_in_frame`.
+    pub id: PipelineId,
+    /// The document of the frame this one is in, or `None` for the top-level
+    /// document.
+    pub parent: Option<PipelineId>,
+    /// The document's URL, as the engine knows it rather than as its own
+    /// script reports it.
+    pub url: Url,
+}
+
 /// One input of a [`FormSubmission`].
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FormField {
