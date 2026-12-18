@@ -1650,10 +1650,10 @@ impl<'a> TableLayout<'a> {
                     &grid_fragment.padding_border_margin(),
                     table_writing_mode,
                 );
-                table_layout.baselines = grid_fragment.baselines(table_writing_mode).offset(
-                    current_block_offset
-                        + grid_content_rect.start_corner.block
-                        + grid_pbm.block_start,
+                table_layout.baselines = grid_fragment.baselines().offset(
+                    current_block_offset +
+                        grid_content_rect.start_corner.block +
+                        grid_pbm.block_start,
                 );
 
                 grid_content_rect.start_corner = LogicalVec2 {
@@ -1900,7 +1900,11 @@ impl<'a> TableLayout<'a> {
             PhysicalBoxSides::from_pbm(&self.pbm, LogicalSides::zero(), table_writing_mode),
             self.specific_layout_info_for_grid(),
         )
-        .with_baselines(baselines);
+        .with_baselines(
+            baselines,
+            table_writing_mode,
+            false, /* is_block_container */
+        );
         WithLogicalRect::new(fragment, logical_content_rect)
     }
 
@@ -2945,7 +2949,11 @@ impl TableSlotCell {
             ),
             specific_layout_info,
         )
-        .with_baselines(layout.layout.baselines)
+        .with_baselines(
+            layout.layout.baselines,
+            table_style.writing_mode,
+            self.context.is_block_container(),
+        )
     }
 }
 
