@@ -133,6 +133,7 @@ use paint_api::{
     PaintMessage, PaintProxy, PinchZoomInfos, PipelineExitSource, SendableFrameTree,
     WebRenderExternalImageIdManager,
 };
+use pixels::ImageCodec;
 use profile_traits::mem::ProfilerMsg;
 use profile_traits::{mem, time};
 use rand::rngs::SmallRng;
@@ -175,7 +176,8 @@ use servo_constellation_traits::{
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
 use storage_traits::cache_storage::CacheStorageThreadMessage;
-use storage_traits::client_storage::ClientStorageThreadMessage;
+use storage_traits::client_storage::connection::ToClient;
+use storage_traits::client_storage::{ClientStorageThreadMessage, StorageKey};
 use storage_traits::indexeddb::{IndexedDBThreadMsg, SyncOperation};
 use storage_traits::webstorage_thread::{WebStorageThreadMsg, WebStorageType};
 #[cfg(feature = "webgpu")]
@@ -588,6 +590,9 @@ pub struct InitialConstellationState {
     #[cfg(feature = "bluetooth")]
     pub bluetooth_thread: GenericSender<BluetoothRequest>,
 
+    /// The [`ImageCodec`] to use when creating new image caches.
+    pub image_codec: Arc<dyn ImageCodec>,
+
     /// A proxy to the `SystemFontService` which manages the list of system fonts.
     pub system_font_service: Arc<SystemFontServiceProxy>,
 
@@ -790,6 +795,7 @@ where
                     event_loop_join_handles: Default::default(),
                     privileged_urls: state.privileged_urls,
                     image_cache_factory: Arc::new(ImageCacheFactoryImpl::new(
+                        state.image_codec.clone(),
                         broken_image_icon_data,
                     )),
                     user_contents_for_manager_id: Default::default(),
@@ -1859,6 +1865,9 @@ where
                 self.broadcast_channels
                     .remove_broadcast_channel_name_in_router(router_id, channel_name, origin);
             },
+            ScriptToConstellationMessage::NewClientStorageConnection(origin, client) => {
+                self.handle_new_client_storage_connection(source_pipeline_id, origin, client);
+            },
             ScriptToConstellationMessage::RemoveBroadcastChannelRouter(router_id, origin) => {
                 if self
                     .check_origin_against_pipeline(&source_pipeline_id, &origin)
@@ -2297,6 +2306,51 @@ where
             return Ok(());
         }
         Err(())
+    }
+
+    /// Hands a new storage connection over to the client storage thread, if
+    /// the pipeline can use storage for `origin`. Otherwise the client's end
+    /// is dropped, which the client sees as the connection closing.
+    fn handle_new_client_storage_connection(
+        &self,
+        pipeline_id: PipelineId,
+        origin: ImmutableOrigin,
+        client: GenericCallback<ToClient>,
+    ) {
+        // TODO: Shared and service workers send the pipeline of the document
+        // that created them, which can be gone by the time they first use
+        // storage. Their connection is then refused (see
+        // workers/SharedWorker-creator-gone-storage.https.window.js), and
+        // BroadcastChannel has the same problem. The constellation starts the
+        // managers of these workers for an origin, so it could give each
+        // manager its own channel, and check what its workers claim against
+        // that origin rather than against a pipeline.
+        if self
+            .check_origin_against_pipeline(&pipeline_id, &origin)
+            .is_err()
+        {
+            return warn!("Attempt to open a storage connection from an unexpected origin.");
+        }
+        let Some(storage_key) = StorageKey::new(origin) else {
+            return warn!("Attempt to open a storage connection for an opaque origin.");
+        };
+        let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+            return;
+        };
+        let storage_threads = if pipeline.event_loop.is_private() {
+            &self.private_storage_threads
+        } else {
+            &self.public_storage_threads
+        };
+        if let Err(error) = generic_channel::GenericSend::send(
+            storage_threads,
+            ClientStorageThreadMessage::NewConnection {
+                storage_key,
+                client,
+            },
+        ) {
+            warn!("Failed to hand over a storage connection: {error:?}");
+        }
     }
 
     fn reject_shared_worker_connection(&mut self, request: SharedWorkerConnect) {
