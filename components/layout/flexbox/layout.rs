@@ -394,20 +394,13 @@ impl FlexContext<'_> {
     }
 }
 
-#[derive(Debug, Default)]
-struct DesiredFlexFractionAndGrowOrShrinkFactor {
-    desired_flex_fraction: f32,
-    flex_grow_or_shrink_factor: f32,
-}
-
 #[derive(Default)]
 struct FlexItemBoxInlineContentSizesInfo {
-    outer_flex_base_size: Au,
-    outer_min_main_size: Au,
-    outer_max_main_size: Option<Au>,
-    min_flex_factors: DesiredFlexFractionAndGrowOrShrinkFactor,
-    max_flex_factors: DesiredFlexFractionAndGrowOrShrinkFactor,
-    min_content_main_size_for_multiline_container: Au,
+    /// The item's outer min-content contribution in the main axis.
+    /// <https://drafts.csswg.org/css-flexbox/#intrinsic-item-contributions>
+    min_content_contribution: Au,
+    /// The item's outer max-content contribution in the main axis.
+    max_content_contribution: Au,
     depends_on_block_constraints: bool,
 }
 
@@ -483,62 +476,47 @@ impl FlexContainer {
         // - TODO: Collapsed flex items need to be skipped for intrinsic size calculation.
 
         // <https://drafts.csswg.org/css-flexbox-1/#intrinsic-main-sizes>
-        // > It is calculated, considering only non-collapsed flex items, by:
-        // > 1. For each flex item, subtract its outer flex base size from its max-content
-        // > contribution size.
-        let mut chosen_max_flex_fraction = f32::NEG_INFINITY;
-        let mut chosen_min_flex_fraction = f32::NEG_INFINITY;
-        let mut sum_of_flex_grow_factors = 0.0;
-        let mut sum_of_flex_shrink_factors = 0.0;
-        let mut item_infos = vec![];
+        //
+        // > Note: The ideal algorithm is not Web-compatible.
+        //
+        // Use the Web-compatible one, as other browsers do:
+        // <https://drafts.csswg.org/css-flexbox-1/#intrinsic-main-sizes-compat>
+        // > The max-content main size of a flex container is the sum of the flex container's
+        // > items' max-content contributions in the main axis. The min-content main size of a
+        // > single-line flex container is the sum of the flex container's items' min-content
+        // > contributions in the main axis.
+        //
+        // <https://drafts.csswg.org/css-flexbox-1/#intrinsic-main-sizes-multiline>
+        // > However, for a multi-line container, the min-content main size is simply the
+        // > largest min-content contribution of all the non-collapsed flex items in the
+        // > flex container.
+        //
+        // TODO: Collapsed flex items need to be skipped for intrinsic size calculation.
+        let mut item_count = 0;
+        let mut sum_of_max_content_contributions = Au::zero();
+        let mut sum_of_min_content_contributions = Au::zero();
+        let mut largest_min_content_contribution = Au::zero();
+        let mut container_depends_on_block_constraints = false;
 
         for kid in self.children.iter() {
             let kid = &*kid.borrow();
             match kid {
                 FlexLevelBox::FlexItem(item) => {
-                    sum_of_flex_grow_factors += item.style().get_position().flex_grow.0;
-                    sum_of_flex_shrink_factors += item.style().get_position().flex_shrink.0;
-
                     let info = item.main_content_size_info(
                         layout_context,
                         containing_block_for_children,
                         &self.config,
                         &flex_context_getter,
                     );
-
-                    // > 2. Place all flex items into lines of infinite length. Within
-                    // > each line, find the greatest (most positive) desired flex
-                    // > fraction among all the flex items. This is the line’s chosen flex
-                    // > fraction.
-                    chosen_max_flex_fraction =
-                        chosen_max_flex_fraction.max(info.max_flex_factors.desired_flex_fraction);
-                    chosen_min_flex_fraction =
-                        chosen_min_flex_fraction.max(info.min_flex_factors.desired_flex_fraction);
-
-                    item_infos.push(info)
+                    item_count += 1;
+                    sum_of_max_content_contributions += info.max_content_contribution;
+                    sum_of_min_content_contributions += info.min_content_contribution;
+                    largest_min_content_contribution.max_assign(info.min_content_contribution);
+                    container_depends_on_block_constraints |= info.depends_on_block_constraints;
                 },
                 FlexLevelBox::OutOfFlowAbsolutelyPositionedBox(_) => {},
             }
         }
-
-        let normalize_flex_fraction = |chosen_flex_fraction| {
-            if chosen_flex_fraction > 0.0 && sum_of_flex_grow_factors < 1.0 {
-                // > 3. If the chosen flex fraction is positive, and the sum of the line’s
-                // > flex grow factors is less than 1, > divide the chosen flex fraction by that
-                // > sum.
-                chosen_flex_fraction / sum_of_flex_grow_factors
-            } else if chosen_flex_fraction < 0.0 && sum_of_flex_shrink_factors < 1.0 {
-                // > If the chosen flex fraction is negative, and the sum of the line’s flex
-                // > shrink factors is less than 1, > multiply the chosen flex fraction by that
-                // > sum.
-                chosen_flex_fraction * sum_of_flex_shrink_factors
-            } else {
-                chosen_flex_fraction
-            }
-        };
-
-        let chosen_min_flex_fraction = normalize_flex_fraction(chosen_min_flex_fraction);
-        let chosen_max_flex_fraction = normalize_flex_fraction(chosen_max_flex_fraction);
 
         let main_gap = match self.config.flex_axis {
             FlexAxis::Row => self.style.get_column_gap(),
@@ -550,59 +528,14 @@ impl FlexContainer {
             },
             LengthPercentageOrNormal::Normal => Au::zero(),
         };
-        let extra_space_from_main_gap = gap_sum(main_gap, item_infos.len());
-        let mut container_max_content_size = extra_space_from_main_gap;
-        let mut container_min_content_size = if self.config.flex_wrap == FlexWrap::NOWRAP {
-            extra_space_from_main_gap
+        let extra_space_from_main_gap = gap_sum(main_gap, item_count);
+        let container_max_content_size =
+            sum_of_max_content_contributions + extra_space_from_main_gap;
+        let container_min_content_size = if self.config.flex_wrap == FlexWrap::NOWRAP {
+            sum_of_min_content_contributions + extra_space_from_main_gap
         } else {
-            Au::zero()
+            largest_min_content_contribution
         };
-        let mut container_depends_on_block_constraints = false;
-
-        for FlexItemBoxInlineContentSizesInfo {
-            outer_flex_base_size,
-            outer_min_main_size,
-            outer_max_main_size,
-            min_flex_factors,
-            max_flex_factors,
-            min_content_main_size_for_multiline_container,
-            depends_on_block_constraints,
-        } in item_infos.iter()
-        {
-            // > 4. Add each item’s flex base size to the product of its flex grow factor (scaled flex shrink
-            // > factor, if shrinking) and the chosen flex fraction, then clamp that result by the max main size
-            // > floored by the min main size.
-            // > 5. The flex container’s max-content size is the largest sum (among all the lines) of the
-            // > afore-calculated sizes of all items within a single line.
-            container_max_content_size += (*outer_flex_base_size
-                + Au::from_f32_px(
-                    max_flex_factors.flex_grow_or_shrink_factor * chosen_max_flex_fraction,
-                ))
-            .clamp_between_extremums(*outer_min_main_size, *outer_max_main_size);
-
-            // > The min-content main size of a single-line flex container is calculated
-            // > identically to the max-content main size, except that the flex items’
-            // > min-content contributions are used instead of their max-content contributions.
-            //
-            // > However, for a multi-line container, the min-content main size is simply the
-            // > largest min-content contribution of all the non-collapsed flex items in the
-            // > flex container. For this purpose, each item’s contribution is capped by the
-            // > item’s flex base size if the item is not growable, floored by the item’s flex
-            // > base size if the item is not shrinkable, and then further clamped by the item’s
-            // > min and max main sizes.
-            if self.config.flex_wrap == FlexWrap::NOWRAP {
-                container_min_content_size += (*outer_flex_base_size
-                    + Au::from_f32_px(
-                        min_flex_factors.flex_grow_or_shrink_factor * chosen_min_flex_fraction,
-                    ))
-                .clamp_between_extremums(*outer_min_main_size, *outer_max_main_size);
-            } else {
-                container_min_content_size
-                    .max_assign(*min_content_main_size_for_multiline_container);
-            }
-
-            container_depends_on_block_constraints |= depends_on_block_constraints;
-        }
 
         InlineContentSizesResult {
             sizes: ContentSizes {
@@ -2582,97 +2515,36 @@ impl FlexItemBox {
             },
         };
 
+        // > The main-size min-content contribution of a flex item is the larger of its outer
+        // > min-content size and outer preferred size if that is not auto, clamped by its flex
+        // > base size as a maximum (if it is not growable) and/or as a minimum (if it is not
+        // > shrinkable), and then further clamped by its min/max main size.
+        // >
+        // > The main-size max-content contribution of a flex item is the larger of its outer
+        // > max-content size and outer preferred size if that is not auto, clamped by its flex
+        // > base size as a maximum (if it is not growable) and/or as a minimum (if it is not
+        // > shrinkable), and then further clamped by its min/max main size.
+        //
+        // The content contributions above already account for the preferred size and the
+        // min/max main sizes.
         let outer_flex_base_size = flex_base_size + pbm_auto_is_zero.main;
         let outer_min_main_size = content_min_main_size + pbm_auto_is_zero.main;
         let outer_max_main_size = content_max_main_size.map(|v| v + pbm_auto_is_zero.main);
-        let max_flex_factors = self.desired_flex_factors_for_preferred_width(
-            content_contribution_sizes.max_content,
-            flex_base_size,
-            outer_flex_base_size,
-        );
-
-        // > The min-content main size of a single-line flex container is calculated
-        // > identically to the max-content main size, except that the flex items’
-        // > min-content contributions are used instead of their max-content contributions.
-        let min_flex_factors = self.desired_flex_factors_for_preferred_width(
-            content_contribution_sizes.min_content,
-            flex_base_size,
-            outer_flex_base_size,
-        );
-
-        // > However, for a multi-line container, the min-content main size is simply the
-        // > largest min-content contribution of all the non-collapsed flex items in the
-        // > flex container. For this purpose, each item’s contribution is capped by the
-        // > item’s flex base size if the item is not growable, floored by the item’s flex
-        // > base size if the item is not shrinkable, and then further clamped by the item’s
-        // > min and max main sizes.
-        let mut min_content_main_size_for_multiline_container =
-            content_contribution_sizes.min_content;
         let style_position = &self.style().get_position();
-        if style_position.flex_grow.is_zero() {
-            min_content_main_size_for_multiline_container.min_assign(outer_flex_base_size);
-        }
-        if style_position.flex_shrink.is_zero() {
-            min_content_main_size_for_multiline_container.max_assign(outer_flex_base_size);
-        }
-        min_content_main_size_for_multiline_container =
-            min_content_main_size_for_multiline_container
-                .clamp_between_extremums(outer_min_main_size, outer_max_main_size);
-
-        FlexItemBoxInlineContentSizesInfo {
-            outer_flex_base_size,
-            outer_min_main_size,
-            outer_max_main_size,
-            min_flex_factors,
-            max_flex_factors,
-            min_content_main_size_for_multiline_container,
-            depends_on_block_constraints,
-        }
-    }
-
-    fn desired_flex_factors_for_preferred_width(
-        &self,
-        preferred_width: Au,
-        flex_base_size: Au,
-        outer_flex_base_size: Au,
-    ) -> DesiredFlexFractionAndGrowOrShrinkFactor {
-        let difference = (preferred_width - outer_flex_base_size).to_f32_px();
-        let (flex_grow_or_scaled_flex_shrink_factor, desired_flex_fraction) = if difference > 0.0 {
-            // > If that result is positive, divide it by the item’s flex
-            // > grow factor if the flex grow > factor is ≥ 1, or multiply
-            // > it by the flex grow factor if the flex grow factor is < 1;
-            let flex_grow_factor = self.style().get_position().flex_grow.0;
-
-            (
-                flex_grow_factor,
-                if flex_grow_factor >= 1.0 {
-                    difference / flex_grow_factor
-                } else {
-                    difference * flex_grow_factor
-                },
-            )
-        } else if difference < 0.0 {
-            // > if the result is negative, divide it by the item’s scaled
-            // > flex shrink factor (if dividing > by zero, treat the result
-            // > as negative infinity).
-            let flex_shrink_factor = self.style().get_position().flex_shrink.0;
-            let scaled_flex_shrink_factor = flex_shrink_factor * flex_base_size.to_f32_px();
-
-            (
-                scaled_flex_shrink_factor,
-                if scaled_flex_shrink_factor != 0.0 {
-                    difference / scaled_flex_shrink_factor
-                } else {
-                    f32::NEG_INFINITY
-                },
-            )
-        } else {
-            (0.0, 0.0)
+        let clamp_contribution = |mut contribution: Au| {
+            if style_position.flex_grow.is_zero() {
+                contribution.min_assign(outer_flex_base_size);
+            }
+            if style_position.flex_shrink.is_zero() {
+                contribution.max_assign(outer_flex_base_size);
+            }
+            contribution.clamp_between_extremums(outer_min_main_size, outer_max_main_size)
         };
 
-        DesiredFlexFractionAndGrowOrShrinkFactor {
-            desired_flex_fraction,
-            flex_grow_or_shrink_factor: flex_grow_or_scaled_flex_shrink_factor,
+        FlexItemBoxInlineContentSizesInfo {
+            min_content_contribution: clamp_contribution(content_contribution_sizes.min_content),
+            max_content_contribution: clamp_contribution(content_contribution_sizes.max_content),
+            depends_on_block_constraints,
         }
     }
 
