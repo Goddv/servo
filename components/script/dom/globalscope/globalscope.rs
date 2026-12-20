@@ -73,6 +73,7 @@ use servo_constellation_traits::{
 };
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
+use storage_traits::weblocks::{WebLocksClientId, WebLocksThreadMsg};
 use strum::VariantArray;
 use timers::{TimerEventRequest, TimerId};
 use uuid::Uuid;
@@ -242,6 +243,19 @@ pub(crate) struct GlobalScope {
     /// including indexeddb thread and storage_thread
     #[no_trace]
     storage_threads: StorageThreads,
+
+    /// The client that this global's lock requests and locks belong to, once it made
+    /// one. <https://w3c.github.io/web-locks/#lock-request-clientid>
+    #[no_trace]
+    web_locks_client: Cell<Option<WebLocksClientId>>,
+
+    /// Whether this global made any lock requests.
+    web_locks_used: Cell<bool>,
+
+    /// The lock client of the global that created this dedicated worker, whose going
+    /// away releases this worker's locks too.
+    #[no_trace]
+    web_locks_owner: Cell<Option<WebLocksClientId>>,
 
     /// <https://html.spec.whatwg.org/multipage/#concept-environment-creation-url>
     #[no_trace]
@@ -464,6 +478,9 @@ impl GlobalScope {
             in_error_reporting_mode: Default::default(),
             resource_threads,
             storage_threads,
+            web_locks_client: Default::default(),
+            web_locks_used: Default::default(),
+            web_locks_owner: Default::default(),
             creation_url: DomRefCell::new(creation_url),
             top_level_creation_url: DomRefCell::new(top_level_creation_url),
             permission_state_invocation_results: Default::default(),
@@ -768,6 +785,7 @@ impl GlobalScope {
     pub(crate) fn remove_web_messaging_and_dedicated_workers_infra(&self) {
         self.remove_message_ports_router();
         self.remove_broadcast_channel_router();
+        self.release_web_locks();
 
         // Drop each ref to a worker explicitly now,
         // which will send a shutdown signal,
@@ -2718,6 +2736,41 @@ impl GlobalScope {
     /// Get a reference to the [`StorageThreads`] for this [`GlobalScope`].
     pub(crate) fn storage_threads(&self) -> &StorageThreads {
         &self.storage_threads
+    }
+
+    /// The id of the client that this global's lock requests and locks belong to.
+    pub(crate) fn web_locks_client(&self) -> WebLocksClientId {
+        if let Some(client) = self.web_locks_client.get() {
+            return client;
+        }
+        let client = WebLocksClientId::new();
+        self.web_locks_client.set(Some(client));
+        client
+    }
+
+    /// Note that this global makes lock requests, and return its lock client and the lock
+    /// client of the global that created it, if it is a dedicated worker.
+    pub(crate) fn use_web_locks(&self) -> (WebLocksClientId, Option<WebLocksClientId>) {
+        self.web_locks_used.set(true);
+        (self.web_locks_client(), self.web_locks_owner.get())
+    }
+
+    pub(crate) fn set_web_locks_owner(&self, owner: WebLocksClientId) {
+        self.web_locks_owner.set(Some(owner));
+    }
+
+    /// Release this global's locks and drop its pending lock requests, since it is
+    /// going away. Returns whether it had made any lock requests.
+    /// The locks of the dedicated workers that this global created, and of theirs, are
+    /// released too.
+    pub(crate) fn release_web_locks(&self) -> bool {
+        let Some(client) = self.web_locks_client.take() else {
+            return false;
+        };
+        let _ = self
+            .storage_threads
+            .send(WebLocksThreadMsg::ClientGone { client });
+        self.web_locks_used.replace(false)
     }
 
     /// A sender to the event loop of this global scope. This either sends to the Worker event loop

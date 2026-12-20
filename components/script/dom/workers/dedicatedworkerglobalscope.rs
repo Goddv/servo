@@ -456,6 +456,7 @@ impl DedicatedWorkerGlobalScope {
         let upgrade_insecure_navigations_set =
             current_global.upgrade_insecure_navigations_set().clone();
         let is_nested_browsing_context = current_global.is_nested_browsing_context();
+        let web_locks_owner = current_global.web_locks_client();
 
         let worker_type = worker_options.type_;
         let worker_name = worker_options.name.to_string();
@@ -598,6 +599,7 @@ impl DedicatedWorkerGlobalScope {
                     worker_global_scope.set_shared_worker_control(control);
                 }
                 let global_scope = dedicated_worker_global_scope.upcast::<GlobalScope>();
+                global_scope.set_web_locks_owner(web_locks_owner);
 
                 // Step 12. Obtain script by switching on options["type"]:
                 {

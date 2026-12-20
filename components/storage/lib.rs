@@ -9,6 +9,7 @@ mod data_directory;
 mod indexeddb;
 pub(crate) mod shared;
 mod storage_thread;
+mod weblocks;
 mod webstorage;
 
 pub use cache_storage::CacheStorageThreadFactory;

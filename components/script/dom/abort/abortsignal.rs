@@ -33,7 +33,9 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::internalclosewatcher::InternalCloseWatcher;
 use crate::dom::readablestream::PipeTo;
 use crate::dom::request::Request;
+use crate::dom::weblocks::lockmanager::LockManager;
 use crate::fetch::fetch::DeferredFetchRecordId;
+use storage_traits::weblocks::LockRequestId;
 use crate::realms::enter_auto_realm;
 
 impl js::gc::Rootable for AbortAlgorithm {}
@@ -54,6 +56,8 @@ pub(crate) enum AbortAlgorithm {
     FetchLater(#[no_trace] DeferredFetchRecordId),
     /// <https://html.spec.whatwg.org/multipage/#dom-closewatcher>
     CloseWatcher(#[conditional_malloc_size_of] Rc<InternalCloseWatcher>),
+    /// <https://w3c.github.io/web-locks/#request-a-lock>
+    WebLocks(Dom<LockManager>, #[no_trace] LockRequestId),
 }
 
 #[derive(Clone, JSTraceable, MallocSizeOf)]
@@ -208,6 +212,11 @@ impl AbortSignal {
             },
             AbortAlgorithm::CloseWatcher(close_watcher) => {
                 close_watcher.destroy(cx.no_gc());
+            },
+            AbortAlgorithm::WebLocks(manager, id) => {
+                rooted!(&in(cx) let mut reason = UndefinedValue());
+                reason.set(self.abort_reason.get());
+                manager.abort_request(cx, *id, reason.handle());
             },
         }
     }

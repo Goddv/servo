@@ -895,6 +895,14 @@ impl Document {
         self.clean_up_media_elements(cx.no_gc());
         self.clean_up_audio_contexts(cx);
 
+        // > https://w3c.github.io/web-locks/#lock-manager
+        // Release the locks that the document holds and abort its lock requests, since it
+        // can no longer use them.
+        if self.window.as_global_scope().release_web_locks() {
+            // A document that held locks or requested them is not salvageable.
+            self.salvageable.set(false);
+        }
+
         // Step 3. For each WebTransport object transport whose relevant global object is window, run the context cleanup steps given transport.
         // TODO
 
