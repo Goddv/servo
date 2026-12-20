@@ -317,6 +317,7 @@ impl ErrorInfo {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#extract-error>
+    #[expect(unsafe_code)]
     pub(crate) fn from_value(cx: &mut JSContext, value: HandleValue) -> ErrorInfo {
         if value.is_object() {
             rooted!(&in(cx) let object = value.to_object());
@@ -325,19 +326,24 @@ impl ErrorInfo {
             }
         }
 
-        match USVString::from_jsval(cx, value, ()) {
+        // Note: stringifying can fail, for example when the value is an object whose
+        // conversion throws, or when the script is terminated during it. Report the error
+        // without a message then.
+        let message = match USVString::from_jsval(cx, value, ()) {
             Ok(ConversionResult::Success(USVString(string))) => {
-                let scripted_caller = describe_scripted_caller(cx).unwrap_or_default();
-                ErrorInfo {
-                    message: format!("uncaught exception: {}", string),
-                    filename: scripted_caller.filename,
-                    lineno: scripted_caller.line,
-                    column: scripted_caller.col + 1,
-                }
+                format!("uncaught exception: {}", string)
             },
             _ => {
-                panic!("uncaught exception: failed to stringify primitive");
+                unsafe { JS_ClearPendingException(cx) };
+                "uncaught exception".to_owned()
             },
+        };
+        let scripted_caller = describe_scripted_caller(cx).unwrap_or_default();
+        ErrorInfo {
+            message,
+            filename: scripted_caller.filename,
+            lineno: scripted_caller.line,
+            column: scripted_caller.col + 1,
         }
     }
 }
