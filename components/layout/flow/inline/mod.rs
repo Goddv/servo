@@ -2323,7 +2323,7 @@ impl InlineFormattingContext {
             .get_inherited_text()
             .text_indent
             .length
-            .to_used_value(containing_block.size.inline_size.unwrap_or_default())
+            .to_used_value(containing_block.inline_size().unwrap_or_default())
     }
 
     pub(super) fn layout(
