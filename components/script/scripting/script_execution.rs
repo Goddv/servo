@@ -17,6 +17,7 @@ use js::jsapi::{
 use js::jsval::{JSVal, PrivateValue, UndefinedValue};
 use js::offthread::CompilationResult;
 use js::panic::maybe_resume_unwind;
+use js::realm::CurrentRealm;
 use js::rust::wrappers2::{
     Compile1, ConvertFrontendErrorsToRuntimeErrors, InstantiateGlobalStencil,
     JS_ClearPendingException, JS_ExecuteScript, JS_GetScriptPrivate, ModuleEvaluate,
@@ -36,6 +37,8 @@ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, ErrorInfo, ErrorResult, report_pending_exception};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::promise::Promise;
+use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::window::Window;
 use crate::realms::enter_auto_realm;
 use crate::scripting::fetching_options::{BaseScript, ScriptFetchOptions};
@@ -380,6 +383,25 @@ impl GlobalScope {
             // Step 8. If preventErrorReporting is false, then upon rejection of evaluationPromise
             // with reason, report an exception given by reason for script's settings object's
             // global object.
+            //
+            // A module that awaits at its top level is still evaluating here, and its promise
+            // still pending. `ThrowOnModuleEvaluationFailure` only handles a settled promise
+            // synchronously, and would throw the pending promise's undefined result, so report
+            // the reason when it rejects instead.
+            if !evaluation_promise.get().is_null() {
+                let promise = Promise::new_with_js_promise(cx, evaluation_promise.handle());
+                if promise.is_pending() {
+                    let handler = PromiseNativeHandler::new(
+                        cx,
+                        self,
+                        None,
+                        Some(Box::new(ReportModuleEvaluationError)),
+                    );
+                    promise.append_native_handler(cx, &handler);
+                    return;
+                }
+            }
+
             let throw_result = unsafe {
                 ThrowOnModuleEvaluationFailure(
                     cx,
@@ -463,5 +485,15 @@ pub(crate) fn maybe_associate_with_script(
                 &PrivateValue(Rc::into_raw(module_script_data) as *const _),
             );
         }
+    }
+}
+
+/// Reports the reason a module's asynchronous evaluation rejected with.
+#[derive(JSTraceable, MallocSizeOf)]
+struct ReportModuleEvaluationError;
+
+impl Callback for ReportModuleEvaluationError {
+    fn callback(&self, cx: &mut CurrentRealm, reason: HandleValue) {
+        GlobalScope::from_current_realm(cx).report_an_exception(cx, reason);
     }
 }
