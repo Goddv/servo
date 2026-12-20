@@ -32,7 +32,7 @@ use servo_canvas_traits::webgl::{
     SizedDataType, TexComponentType, TexDataType, TexFormat, TexParameter, WebGLCommand,
     WebGLCommandBacktrace, WebGLContextId, WebGLError, WebGLFramebufferBindingRequest, WebGLMsg,
     WebGLMsgSender, WebGLProgramId, WebGLResult, WebGLSLVersion, WebGLVersion, YAxisTreatment,
-    webgl_channel,
+    bytes_per_pixel, webgl_channel,
 };
 use servo_config::pref;
 use webrender_api::ImageKey;
@@ -1086,10 +1086,6 @@ impl WebGLRenderingContext {
         unpacking_alignment: u32,
         data: Option<&ArrayBufferView>,
     ) -> Result<u32, ()> {
-        let element_size = data_type.element_size();
-        let components_per_element = data_type.components_per_element();
-        let components = format.components();
-
         // If data is non-null, the type of pixels must match the type of the
         // data to be read.
         // If it is UNSIGNED_BYTE, a Uint8Array must be supplied;
@@ -1116,9 +1112,9 @@ impl WebGLRenderingContext {
             // alignment at the end of the image, otherwise (for
             // example) passing a single byte for uploading a 1x1
             // GL_ALPHA/GL_UNSIGNED_BYTE texture would throw an error.
-            let cpp = element_size * components / components_per_element;
-            let stride = (width * cpp + unpacking_alignment - 1) & !(unpacking_alignment - 1);
-            Ok(stride * (height - 1) + width * cpp)
+            let row_bytes = width * bytes_per_pixel(format, data_type);
+            let stride = (row_bytes + unpacking_alignment - 1) & !(unpacking_alignment - 1);
+            Ok(stride * (height - 1) + row_bytes)
         }
     }
 
@@ -5851,11 +5847,6 @@ fn array_buffer_type_to_sized_type(type_: Type) -> Option<SizedDataType> {
         Type::Int64 |
         Type::Simd128 => None,
     }
-}
-
-/// The bytes one pixel of `format` and `data_type` takes in client memory.
-pub(crate) fn bytes_per_pixel(format: TexFormat, data_type: TexDataType) -> u32 {
-    data_type.element_size() * format.components() / data_type.components_per_element()
 }
 
 /// Checks that `copyTexImage2D` may fill a texture of `destination` format from a color buffer
