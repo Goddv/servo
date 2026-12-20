@@ -943,6 +943,42 @@ impl FloatBox {
 /// This structure is expected to be cheap to clone, in order to allow for "snapshots" that enable
 /// restarting layout at any point in the tree.
 #[derive(Clone)]
+/// The state of a block formatting context whose root clamps its lines with the legacy
+/// `-webkit-line-clamp` property. Lines are counted across the in-flow blocks of the
+/// formatting context, but not inside independent formatting contexts.
+/// <https://drafts.csswg.org/css-overflow-4/#webkit-line-clamp>
+#[derive(Debug)]
+pub(crate) struct LineClampState {
+    /// How many more lines may be laid out before the clamp point.
+    remaining_lines: u32,
+    /// The block end of the last line before the clamp point, relative to the block
+    /// formatting context, once that line has been laid out.
+    pub(crate) clamp_point: Option<Au>,
+}
+
+impl LineClampState {
+    pub(crate) fn new(lines: u32) -> Self {
+        Self {
+            remaining_lines: lines,
+            clamp_point: None,
+        }
+    }
+
+    /// Count a line that ends at `block_end`, relative to the block formatting context.
+    /// Returns whether the clamp point comes right after this line.
+    pub(crate) fn count_line(&mut self, block_end: Au) -> bool {
+        if self.remaining_lines == 0 {
+            return false;
+        }
+        self.remaining_lines -= 1;
+        if self.remaining_lines > 0 {
+            return false;
+        }
+        self.clamp_point = Some(block_end);
+        true
+    }
+}
+
 pub(crate) struct SequentialLayoutState {
     /// Holds all floats in this block formatting context.
     pub(crate) floats: FloatContext,
@@ -955,6 +991,8 @@ pub(crate) struct SequentialLayoutState {
     pub(crate) bfc_relative_block_position: Au,
     /// Any collapsible margins that we've encountered after `bfc_relative_block_position`.
     pub(crate) current_margin: CollapsedMargin,
+    /// The line clamping state, if the root of this block formatting context clamps its lines.
+    pub(crate) line_clamp: Option<LineClampState>,
 }
 
 impl SequentialLayoutState {
@@ -964,6 +1002,7 @@ impl SequentialLayoutState {
             floats: FloatContext::new(max_inline_size),
             current_margin: CollapsedMargin::zero(),
             bfc_relative_block_position: Au::zero(),
+            line_clamp: None,
         }
     }
 

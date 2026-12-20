@@ -1534,7 +1534,9 @@ impl From<stylo::Display> for Display {
             stylo::DisplayInside::FlowRoot => DisplayInside::FlowRoot {
                 is_list_item: packed.is_list_item(),
             },
-            stylo::DisplayInside::Flex => DisplayInside::Flex,
+            // Stylo maps the legacy `-webkit-box-*` properties onto their flexbox
+            // equivalents, so a legacy box is laid out as a flex container.
+            stylo::DisplayInside::Flex | stylo::DisplayInside::WebkitBox => DisplayInside::Flex,
             stylo::DisplayInside::Grid => DisplayInside::Grid,
             stylo::DisplayInside::Table => DisplayInside::Table,
             // Servo doesn't implement MathML math layout yet, so lay out `math` containers
@@ -1562,8 +1564,7 @@ impl From<stylo::Display> for Display {
             | stylo::DisplayInside::RubyBase
             | stylo::DisplayInside::RubyBaseContainer
             | stylo::DisplayInside::RubyText
-            | stylo::DisplayInside::RubyTextContainer
-            | stylo::DisplayInside::WebkitBox => {
+            | stylo::DisplayInside::RubyTextContainer => {
                 unreachable!("Should be disabled behind a pref")
             },
         };

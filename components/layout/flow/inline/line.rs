@@ -126,20 +126,26 @@ struct EllipsisLayout {
 }
 
 impl EllipsisLayout {
-    fn new(layout: &InlineFormattingContextLayout, inline_end: Au, baseline: Au) -> Option<Self> {
+    /// Prepare the ellipsis for a line that ends at `inline_end`. With `force`, the line is
+    /// the last one before a line clamp's clamp point, which always ends with an ellipsis.
+    fn new(
+        layout: &InlineFormattingContextLayout,
+        inline_end: Au,
+        baseline: Au,
+        force: bool,
+    ) -> Option<Self> {
         let containing_block = layout.containing_block();
         let style = containing_block.style;
         let inline_size = containing_block.inline_size();
         let text_overflow = &style.get_text().text_overflow;
-        if inline_end <= inline_size
-            || !style.writing_mode.is_horizontal()
-            || !matches!(
+        let overflow_ellipsis = inline_end > inline_size &&
+            matches!(
                 style.get_box().overflow_x,
                 Overflow::Hidden | Overflow::Clip
-            )
-            || !text_overflow.sides_are_logical
-            || text_overflow.second != TextOverflowSide::Ellipsis
-        {
+            ) &&
+            text_overflow.sides_are_logical &&
+            text_overflow.second == TextOverflowSide::Ellipsis;
+        if !style.writing_mode.is_horizontal() || !(force || overflow_ellipsis) {
             return None;
         }
 
@@ -378,6 +384,7 @@ impl LineItemLayout<'_, '_> {
         is_phantom_line: bool,
         for_block_level: bool,
         inline_end: Au,
+        force_ellipsis: bool,
     ) -> (Vec<FragmentAndLogicalRect>, Option<LineEllipsis>) {
         // Only horizontal text gets an ellipsis, where the line-over edge is the
         // block-start edge.
@@ -388,6 +395,7 @@ impl LineItemLayout<'_, '_> {
                 layout,
                 inline_end,
                 line_metrics.baseline_offset_from_line_over.0,
+                force_ellipsis,
             )
         };
         let mut line = LineItemLayout {

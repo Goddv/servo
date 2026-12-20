@@ -23,6 +23,7 @@ use style::servo::selector_parser::PseudoElement;
 use style::values::computed::{AlignmentBaseline, BaselineShift};
 use style::values::generics::box_::BaselineShiftKeyword;
 use style::values::specified::align::AlignFlags;
+use style::values::specified::box_::DisplayInside as StyloDisplayInside;
 use style::values::specified::{Display, TextAlignKeyword};
 
 use crate::cell::ArcRefCell;
@@ -32,7 +33,9 @@ use crate::containing_block::{
 use crate::context::LayoutContext;
 use crate::dom::WeakLayoutBox;
 use crate::dom_traversal::NodeAndStyleInfo;
-use crate::flow::float::{Clear, FloatBox, FloatSide, PlacementAmongFloats, SequentialLayoutState};
+use crate::flow::float::{
+    Clear, FloatBox, FloatSide, LineClampState, PlacementAmongFloats, SequentialLayoutState,
+};
 use crate::flow::inline::text_run::get_font_for_first_font_for_style;
 use crate::flow::inline::{InlineContainerStateFlags, line_height};
 use crate::flow::same_formatting_context_block::SameFormattingContextBlock;
@@ -536,12 +539,19 @@ impl BlockFormattingContext {
         lazy_block_size: &LazySize,
         base: Option<&LayoutBoxBase>,
     ) -> IndependentFormattingContextLayoutResult {
-        let mut sequential_layout_state =
-            if self.contains_floats || !layout_context.allow_parallel_layout {
-                Some(SequentialLayoutState::new(containing_block.inline_size()))
-            } else {
-                None
-            };
+        // Counting lines for a line clamp needs the lines of the formatting context to be
+        // laid out in order.
+        let line_clamp = base.and_then(|base| webkit_line_clamp(&base.style));
+        let mut sequential_layout_state = if self.contains_floats ||
+            !layout_context.allow_parallel_layout ||
+            line_clamp.is_some()
+        {
+            let mut state = SequentialLayoutState::new(containing_block.inline_size());
+            state.line_clamp = line_clamp.map(LineClampState::new);
+            Some(state)
+        } else {
+            None
+        };
 
         // Since this is an independent formatting context, we don't ignore block margins when
         // resolving a stretch block size of the children.
@@ -566,6 +576,12 @@ impl BlockFormattingContext {
                 .collapsed_through
         );
 
+        // A line clamp ends the automatic block size of the root right after the last line
+        // before the clamp point. Content after it overflows.
+        let clamp_point = sequential_layout_state
+            .as_ref()
+            .and_then(|state| state.line_clamp.as_ref()?.clamp_point);
+
         // The content height of a BFC root should include any float participating in that BFC
         // (https://drafts.csswg.org/css2/#root-height), we implement this by imagining there is
         // an element with `clear: both` after the actual contents.
@@ -573,9 +589,11 @@ impl BlockFormattingContext {
             sequential_layout_state.calculate_clearance(Clear::Both, &CollapsedMargin::zero())
         });
 
-        let content_block_size = flow_layout.content_block_size
-            + flow_layout.collapsible_margins_in_children.end.solve()
-            + clearance.unwrap_or_default();
+        let content_block_size = clamp_point.unwrap_or_else(|| {
+            flow_layout.content_block_size +
+                flow_layout.collapsible_margins_in_children.end.solve() +
+                clearance.unwrap_or_default()
+        });
 
         let intrinsic_block_size = (|| match &self.kind.0 {
             BlockFormattingContextKindInner::TextArea(textarea_size) => {
@@ -2681,4 +2699,17 @@ fn skippable_for_block_percentage_quirk(
             .flags
             .contains(FragmentFlags::IS_WIDGET)
         && context.is_none_or(|context| context.is_block_container())
+}
+
+/// The number of lines that a block container with this style clamps its content to, with
+/// the legacy `-webkit-line-clamp` property. Like other browsers, only a `-webkit-box`
+/// with `-webkit-box-orient: vertical` clamps, which Stylo turns into a block container.
+/// <https://drafts.csswg.org/css-overflow-4/#webkit-line-clamp>
+fn webkit_line_clamp(style: &ComputedValues) -> Option<u32> {
+    let box_style = style.get_box();
+    if box_style.original_display.inside() != StyloDisplayInside::WebkitBox {
+        return None;
+    }
+    let lines = box_style.line_clamp.max_lines.lines_value()?.0;
+    u32::try_from(lines).ok().filter(|lines| *lines > 0)
 }

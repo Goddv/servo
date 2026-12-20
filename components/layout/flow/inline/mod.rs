@@ -983,6 +983,9 @@ struct InlineFormattingContextLayout<'layout_data> {
     sequential_layout_state: Option<&'layout_data mut SequentialLayoutState>,
     layout_context: &'layout_data LayoutContext<'layout_data>,
 
+    /// Whether the line being finished is the last line of this inline formatting context.
+    finishing_last_line: bool,
+
     /// The [`InlineFormattingContext`] that we are laying out.
     ifc: &'layout_data InlineFormattingContext,
 
@@ -1238,6 +1241,7 @@ impl InlineFormattingContextLayout<'_> {
 
         // Finally we finish the line itself and convert all of the LineItems into
         // fragments.
+        self.finishing_last_line = true;
         self.finish_current_line_and_reset(
             true,  /* last_line_or_forced_line_break */
             false, /* for_block_level */
@@ -1297,6 +1301,7 @@ impl InlineFormattingContextLayout<'_> {
         };
 
         let resolved_block_advance = effective_block_advance.resolve();
+        let mut is_clamp_line = false;
         let block_end_position = if self.current_line.for_block_level {
             self.placement_state.current_block_direction_position
         } else {
@@ -1310,6 +1315,13 @@ impl InlineFormattingContextLayout<'_> {
                 // added to move the line down in order to avoid overlapping floats.
                 let increment = block_end_position - self.current_line.start_position.block;
                 sequential_layout_state.advance_block_position(increment);
+
+                if !is_phantom_line {
+                    let line_end = sequential_layout_state.bfc_relative_block_position;
+                    if let Some(line_clamp) = sequential_layout_state.line_clamp.as_mut() {
+                        is_clamp_line = line_clamp.count_line(line_end);
+                    }
+                }
 
                 // This newline may have been triggered by a `<br>` with clearance, in which case we
                 // want to make sure that we make space not only for the current line, but any clearance
@@ -1363,6 +1375,10 @@ impl InlineFormattingContextLayout<'_> {
             self.containing_block().style.writing_mode,
         );
 
+        // The last line before a line clamp's clamp point ends with an ellipsis when
+        // content follows it.
+        // TODO: Also when the content that follows is in a later block.
+        let force_ellipsis = is_clamp_line && !self.finishing_last_line;
         let (fragments, ellipsis) = LineItemLayout::layout_line_items(
             self,
             line_to_layout.line_items,
@@ -1372,6 +1388,7 @@ impl InlineFormattingContextLayout<'_> {
             is_phantom_line,
             line_to_layout.for_block_level,
             inline_end,
+            force_ellipsis,
         );
 
         if !is_phantom_line {
@@ -2383,6 +2400,7 @@ impl InlineFormattingContext {
             white_space_collapse: style_text.white_space_collapse,
             text_wrap_mode: style_text.text_wrap_mode,
             ignore_block_margins_for_stretch,
+            finishing_last_line: false,
         };
 
         for item in self.inline_items.iter() {

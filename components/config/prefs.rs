@@ -102,6 +102,7 @@ pub fn set(preferences: Preferences) {
         "layout.css.font-variations.enabled",
         preferences.layout_css_font_variations_enabled
     );
+    stylo_static_prefs::set_pref!("layout.css.display-webkit-box.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.text-overflow.enabled", true);
     // The `display: math` CSS value is part of the same experimental MathML feature
     // as the `MathMLElement` interface, so a single pref enables both.
