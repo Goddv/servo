@@ -175,7 +175,7 @@ thread_local! {
 
 /// Ported from <https://github.com/mozilla-firefox/firefox/blob/3e9b55ee9bf86e8de3b35bab1770b9474f9cf6dc/servo/ports/geckolib/glue.rs#L8390-L8409>.
 fn invalidated_for_dom_mutation(element: ServoDangerousStyleElement, result: &InvalidationResult) {
-    let element = if result.has_invalidated_siblings() {
+    let element = if result.has_invalidated_siblings_or_sibling_descendants() {
         element.traversal_parent().unwrap_or(element)
     } else {
         element
