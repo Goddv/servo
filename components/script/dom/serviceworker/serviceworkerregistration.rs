@@ -110,8 +110,18 @@ impl ServiceWorkerRegistration {
         self.active.get().is_some()
     }
 
-    pub(crate) fn set_installing(&self, worker: &ServiceWorker) {
-        self.installing.set(Some(worker));
+    /// Set the installing, waiting and active workers to the ones the service worker
+    /// manager last reported for this registration.
+    /// Note: stands in for the update registration state tasks, which are not queued yet.
+    pub(crate) fn set_workers(
+        &self,
+        installing: Option<&ServiceWorker>,
+        waiting: Option<&ServiceWorker>,
+        active: Option<&ServiceWorker>,
+    ) {
+        self.installing.set(installing);
+        self.waiting.set(waiting);
+        self.active.set(active);
     }
 
     pub(crate) fn get_navigation_preload_header_value(&self) -> ByteString {

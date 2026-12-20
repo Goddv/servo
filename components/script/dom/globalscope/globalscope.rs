@@ -558,32 +558,48 @@ impl GlobalScope {
         scope: &ServoUrl,
         registration_id: ServiceWorkerRegistrationId,
         installing_worker: Option<ServiceWorkerId>,
-        _waiting_worker: Option<ServiceWorkerId>,
-        _active_worker: Option<ServiceWorkerId>,
+        waiting_worker: Option<ServiceWorkerId>,
+        active_worker: Option<ServiceWorkerId>,
     ) -> DomRoot<ServiceWorkerRegistration> {
-        // Step 1
-        {
-            let registrations = self.registration_map.borrow_mut();
+        let worker = |cx: &mut JSContext, worker_id: Option<ServiceWorkerId>| {
+            worker_id.map(|worker_id| self.get_serviceworker(cx, script_url, scope, worker_id))
+        };
 
-            if let Some(registration) = registrations.get(&registration_id) {
-                // Step 3
-                return DomRoot::from_ref(&**registration);
-            }
+        // Step 1
+        let existing = self
+            .registration_map
+            .borrow()
+            .get(&registration_id)
+            .map(|registration| DomRoot::from_ref(&**registration));
+        if let Some(registration) = existing {
+            // Note: update registration state tasks are not queued yet, so bring the
+            // existing object up to date with the workers the manager reported.
+            let installing = worker(cx, installing_worker);
+            let waiting = worker(cx, waiting_worker);
+            let active = worker(cx, active_worker);
+            registration.set_workers(installing.as_deref(), waiting.as_deref(), active.as_deref());
+
+            // Step 3
+            return registration;
         }
 
         // Step 2.1 -> 2.5
         let new_registration =
             ServiceWorkerRegistration::new(cx, self, scope.clone(), registration_id);
 
-        // Step 2.6
-        if let Some(worker_id) = installing_worker {
-            let worker = self.get_serviceworker(cx, script_url, scope, worker_id);
-            new_registration.set_installing(&worker);
-        }
-
-        // TODO: 2.7 (waiting worker)
-
-        // TODO: 2.8 (active worker)
+        // Step 2.6: If registration’s installing worker is not null, then set
+        // registrationObject’s installing attribute to the result of getting the service
+        // worker object that represents registration’s installing worker in realm.
+        // Step 2.7: If registration’s waiting worker is not null, then set
+        // registrationObject’s waiting attribute to the result of getting the service
+        // worker object that represents registration’s waiting worker in realm.
+        // Step 2.8: If registration’s active worker is not null, then set
+        // registrationObject’s active attribute to the result of getting the service
+        // worker object that represents registration’s active worker in realm.
+        let installing = worker(cx, installing_worker);
+        let waiting = worker(cx, waiting_worker);
+        let active = worker(cx, active_worker);
+        new_registration.set_workers(installing.as_deref(), waiting.as_deref(), active.as_deref());
 
         // Step 2.9
         self.registration_map
