@@ -219,7 +219,8 @@ impl PaintTraversalHandler for HitTest<'_> {
 
 impl Clip {
     fn contains(&self, point: LayoutPoint) -> bool {
-        rounded_rect_contains_point(self.rect, &self.radii, point)
+        rounded_rect_contains_point(self.rect, &self.radii, point) &&
+            self.polygon.as_ref().is_none_or(|polygon| polygon.contains(point))
     }
 }
 

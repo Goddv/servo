@@ -19,7 +19,8 @@ use mime::Mime;
 use net_traits::image_cache::{
     FontResolver, Image, ImageCache, ImageCacheFactory, ImageCacheResponseCallback,
     ImageCacheResponseMessage, ImageCacheResult, ImageLoadListener, ImageOrMetadataAvailable,
-    ImageResponse, PendingImageId, RasterizationCompleteResponse, RasterizationResult, VectorImage,
+    ImageResponse, PendingImageId, PolygonMask, RasterizationCompleteResponse, RasterizationResult,
+    VectorImage,
 };
 use net_traits::request::CorsSettings;
 use net_traits::{FetchResponseMsg, Metadata, NetworkError};
@@ -49,6 +50,10 @@ use webrender_api::{
 use crate::image_cache::KeyCacheState::PipelineClosed;
 
 const MAX_SVG_DEPTH: u32 = 500;
+
+/// How many `clip-path: polygon()` masks to keep in WebRender. An animated polygon
+/// makes a new mask every frame, so the least recently used ones are deleted.
+const MAX_POLYGON_MASKS: usize = 128;
 
 thread_local! {
     pub static SUPPRESS_ABORT_IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
@@ -543,6 +548,12 @@ struct ImageCacheStore {
     /// Alpha-only copies of images, used as CSS masks, by the key of the image they
     /// were made from.
     alpha_masks: FxHashMap<WebRenderImageKey, WebRenderImageKey>,
+
+    /// Rasterized `clip-path: polygon()` masks, by their polygon.
+    polygon_masks: FxHashMap<PolygonMask, WebRenderImageKey>,
+
+    /// The polygons in `polygon_masks`, least recently used first.
+    polygon_mask_order: VecDeque<PolygonMask>,
 }
 
 impl ImageCacheStore {
@@ -553,6 +564,36 @@ impl ImageCacheStore {
                 self.webview_id.into(),
                 vec![ImageUpdate::DeleteImage(mask_key)].into(),
             );
+        }
+    }
+
+    /// Look up the mask of a polygon, marking it as the most recently used.
+    fn polygon_mask(&mut self, mask: &PolygonMask) -> Option<WebRenderImageKey> {
+        let key = *self.polygon_masks.get(mask)?;
+        if let Some(index) = self.polygon_mask_order.iter().position(|used| used == mask) &&
+            let Some(used) = self.polygon_mask_order.remove(index)
+        {
+            self.polygon_mask_order.push_back(used);
+        }
+        Some(key)
+    }
+
+    /// Keep a new polygon mask, deleting the least recently used ones over the limit.
+    fn remember_polygon_mask(&mut self, mask: PolygonMask, key: WebRenderImageKey) {
+        self.polygon_masks.insert(mask.clone(), key);
+        self.polygon_mask_order.push_back(mask);
+        let mut deletions = Vec::new();
+        while self.polygon_mask_order.len() > MAX_POLYGON_MASKS {
+            let Some(oldest) = self.polygon_mask_order.pop_front() else {
+                break;
+            };
+            if let Some(old_key) = self.polygon_masks.remove(&oldest) {
+                deletions.push(ImageUpdate::DeleteImage(old_key));
+            }
+        }
+        if !deletions.is_empty() {
+            self.paint_api
+                .update_images(self.webview_id.into(), deletions.into());
         }
     }
 
@@ -901,6 +942,8 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
                 webview_id,
                 key_cache: KeyCache::new(),
                 alpha_masks: Default::default(),
+                polygon_masks: Default::default(),
+                polygon_mask_order: Default::default(),
                 svg_rasterization_task_store: SvgRasterizationTaskStore::default(),
             })),
             svg_id_image_id_map: Arc::new(Mutex::new(FxHashMap::default())),
@@ -1438,6 +1481,30 @@ impl ImageCache for ImageCacheImpl {
         Some(mask_key)
     }
 
+    fn polygon_mask_key(&self, mask: &PolygonMask) -> Option<WebRenderImageKey> {
+        if let Some(key) = self.store.lock().polygon_mask(mask) {
+            return Some(key);
+        }
+        let alpha = rasterize_polygon_mask(mask)?;
+        let mut store = self.store.lock();
+        if let Some(key) = store.polygon_mask(mask) {
+            return Some(key);
+        }
+        let key = store
+            .paint_api
+            .generate_image_key_blocking(store.webview_id)?;
+        let descriptor = ImageDescriptor::new(
+            mask.width as i32,
+            mask.height as i32,
+            WebRenderImageFormat::R8,
+            ImageDescriptorFlags::empty(),
+        );
+        let data = SerializableImageData::Raw(GenericSharedMemory::from_vec(alpha));
+        store.paint_api.add_image(key, descriptor, data, false);
+        store.remember_polygon_mask(mask.clone(), key);
+        Some(key)
+    }
+
     fn get_broken_image_icon(&self) -> Option<Arc<RasterImage>> {
         let store = self.store.lock();
         store
@@ -1498,6 +1565,7 @@ impl ImageCacheStore {
             .chain(
                 self.alpha_masks
                     .values()
+                    .chain(self.polygon_masks.values())
                     .map(|mask_key| ImageUpdate::DeleteImage(*mask_key)),
             )
             .chain(
@@ -1522,9 +1590,55 @@ impl ImageCacheStore {
         self.pending_loads = Default::default();
         self.key_cache = Default::default();
         self.alpha_masks = Default::default();
+        self.polygon_masks = Default::default();
+        self.polygon_mask_order = Default::default();
 
         let _ = self.broken_image_icon_image.take();
     }
+}
+
+/// Rasterize the polygon of `mask` into one alpha byte per pixel, opaque inside it.
+fn rasterize_polygon_mask(mask: &PolygonMask) -> Option<Vec<u8>> {
+    let mut pixmap = tiny_skia::Pixmap::new(mask.width, mask.height)?;
+    let mut points = mask.points.iter().map(|&(x, y)| {
+        (
+            x as f32 / PolygonMask::SUBPIXELS,
+            y as f32 / PolygonMask::SUBPIXELS,
+        )
+    });
+    let (x, y) = points.next()?;
+    let mut path = tiny_skia::PathBuilder::new();
+    path.move_to(x, y);
+    for (x, y) in points {
+        path.line_to(x, y);
+    }
+    path.close();
+    // A polygon that encloses no area yields no path, and its mask stays transparent.
+    if let Some(path) = path.finish() {
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color_rgba8(0, 0, 0, 255);
+        let fill_rule = if mask.even_odd {
+            tiny_skia::FillRule::EvenOdd
+        } else {
+            tiny_skia::FillRule::Winding
+        };
+        pixmap.fill_path(
+            &path,
+            &paint,
+            fill_rule,
+            tiny_skia::Transform::identity(),
+            None,
+        );
+    }
+    Some(
+        pixmap
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| pixel[3])
+            .collect(),
+    )
 }
 
 impl Drop for ImageCacheStore {

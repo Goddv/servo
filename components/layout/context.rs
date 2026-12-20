@@ -13,7 +13,7 @@ use layout_api::{
 };
 use net_traits::image_cache::{
     Image as CachedImage, ImageCache, ImageCacheResult, ImageOrMetadataAvailable, PendingImageId,
-    RasterizationResult,
+    PolygonMask, RasterizationResult,
 };
 use net_traits::request::InternalRequest;
 use parking_lot::{Mutex, RwLock};
@@ -283,6 +283,11 @@ impl ImageResolver {
     /// CSS mask.
     pub(crate) fn alpha_mask_key(&self, image: &RasterImage) -> Option<ImageKey> {
         self.image_cache.alpha_mask_key(image)
+    }
+
+    /// A WebRender alpha image of a `clip-path: polygon()`.
+    pub(crate) fn polygon_mask_key(&self, mask: &PolygonMask) -> Option<ImageKey> {
+        self.image_cache.polygon_mask_key(mask)
     }
 
     /// Resolve a cached image to a WebRender [`ImageKey`]

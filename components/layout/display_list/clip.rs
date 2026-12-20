@@ -10,10 +10,14 @@ use servo_base::id::ScrollTreeNodeId;
 use style::values::computed::basic_shape::{BasicShape, ClipPath};
 use style::values::computed::position::Position;
 use style::values::computed::{Length, LengthPercentage};
-use style::values::generics::basic_shape::{GenericShapeRadius, ShapeBox, ShapeGeometryBox};
+use style::values::generics::basic_shape::{
+    FillRule, GenericShapeRadius, ShapeBox, ShapeGeometryBox,
+};
 use style::values::generics::position::GenericPositionOrAuto;
 use webrender_api::BorderRadius;
-use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSideOffsets, LayoutSize};
+use webrender_api::units::{
+    LayoutPoint, LayoutRect, LayoutSideOffsets, LayoutSize, LayoutVector2D,
+};
 
 use super::{BuilderForBoxFragment, compute_margin_box_radius};
 use crate::fragment_tree::BoxFragmentWithStyle;
@@ -45,6 +49,39 @@ pub(crate) struct Clip {
     pub rect: LayoutRect,
     pub parent_scroll_node_id: ScrollTreeNodeId,
     pub parent_clip_id: ClipId,
+    /// For `clip-path: polygon()`, the polygon that clips within `rect`, its bounds.
+    pub polygon: Option<ClipPolygon>,
+}
+
+/// The polygon of a `clip-path: polygon()`, in the same coordinates as its [`Clip`].
+#[derive(Clone, MallocSizeOf)]
+pub(crate) struct ClipPolygon {
+    pub points: Vec<LayoutPoint>,
+    pub even_odd: bool,
+}
+
+impl ClipPolygon {
+    /// Whether `point` is inside the polygon, by its fill rule.
+    pub(crate) fn contains(&self, point: LayoutPoint) -> bool {
+        let mut winding = 0_i32;
+        for (index, start) in self.points.iter().enumerate() {
+            let end = self.points[(index + 1) % self.points.len()];
+            let side =
+                (end.x - start.x) * (point.y - start.y) - (point.x - start.x) * (end.y - start.y);
+            if start.y <= point.y {
+                if end.y > point.y && side > 0. {
+                    winding += 1;
+                }
+            } else if end.y <= point.y && side < 0. {
+                winding -= 1;
+            }
+        }
+        if self.even_odd {
+            winding % 2 != 0
+        } else {
+            winding != 0
+        }
+    }
 }
 
 /// A simple vector of [`Clip`] that is built during `StackingContextTree` construction.
@@ -65,6 +102,17 @@ impl StackingContextTreeClipStore {
         parent_scroll_node_id: ScrollTreeNodeId,
         parent_clip_id: ClipId,
     ) -> ClipId {
+        self.add_with_polygon(radii, rect, None, parent_scroll_node_id, parent_clip_id)
+    }
+
+    fn add_with_polygon(
+        &mut self,
+        radii: webrender_api::BorderRadius,
+        rect: LayoutRect,
+        polygon: Option<ClipPolygon>,
+        parent_scroll_node_id: ScrollTreeNodeId,
+        parent_clip_id: ClipId,
+    ) -> ClipId {
         let id = ClipId(self.0.len());
         self.0.push(Clip {
             id,
@@ -72,6 +120,7 @@ impl StackingContextTreeClipStore {
             rect,
             parent_scroll_node_id,
             parent_clip_id,
+            polygon,
         });
         id
     }
@@ -100,14 +149,16 @@ impl StackingContextTreeClipStore {
         };
         if let ClipPath::Shape(shape, _) = clip_path {
             match **shape {
-                BasicShape::Circle(_) | BasicShape::Ellipse(_) | BasicShape::Rect(_) => self
-                    .add_for_basic_shape(
-                        shape,
-                        layout_rect,
-                        parent_scroll_node_id,
-                        parent_clip_chain_id,
-                    ),
-                BasicShape::Polygon(_) | BasicShape::PathOrShape(_) => None,
+                BasicShape::Circle(_) |
+                BasicShape::Ellipse(_) |
+                BasicShape::Rect(_) |
+                BasicShape::Polygon(_) => self.add_for_basic_shape(
+                    shape,
+                    layout_rect,
+                    parent_scroll_node_id,
+                    parent_clip_chain_id,
+                ),
+                BasicShape::PathOrShape(_) => None,
             }
         } else {
             Some(self.add(
@@ -229,6 +280,43 @@ impl StackingContextTreeClipStore {
                 let start = center.add_size(&-radius);
                 let rect = LayoutRect::from_origin_and_size(start, radius * 2.);
                 Some(self.add(radii, rect, parent_scroll_node_id, parent_clip_chain_id))
+            },
+            BasicShape::Polygon(polygon) => {
+                let box_width = Length::new(layout_box.width());
+                let box_height = Length::new(layout_box.height());
+                let points: Vec<LayoutPoint> = polygon
+                    .coordinates
+                    .iter()
+                    .map(|coordinate| {
+                        layout_box.min +
+                            LayoutVector2D::new(
+                                coordinate.0.resolve(box_width).px(),
+                                coordinate.1.resolve(box_height).px(),
+                            )
+                    })
+                    .collect();
+                let bounds = LayoutRect::from_points(&points);
+                // A polygon of fewer than three points, or with no area, shows nothing.
+                // Pages use `polygon(0 0, 0 0)` to hide text that is only for screen
+                // readers.
+                if points.len() < 3 || bounds.is_empty() {
+                    return Some(self.add(
+                        BorderRadius::zero(),
+                        LayoutRect::from_origin_and_size(layout_box.min, LayoutSize::zero()),
+                        parent_scroll_node_id,
+                        parent_clip_chain_id,
+                    ));
+                }
+                Some(self.add_with_polygon(
+                    BorderRadius::zero(),
+                    bounds,
+                    Some(ClipPolygon {
+                        points,
+                        even_odd: polygon.fill == FillRule::Evenodd,
+                    }),
+                    parent_scroll_node_id,
+                    parent_clip_chain_id,
+                ))
             },
             _ => None,
         }

@@ -161,6 +161,45 @@ pub enum ImageResponse {
     FailedToLoadOrDecode,
 }
 
+/// A polygon to rasterize into an alpha mask image of `width` by `height` pixels.
+/// Its points are in the image's pixels, in sixteenths of a pixel, so that equal
+/// polygons compare and hash equal and their mask can be reused.
+#[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
+pub struct PolygonMask {
+    pub width: u32,
+    pub height: u32,
+    pub points: Vec<(i32, i32)>,
+    pub even_odd: bool,
+}
+
+impl PolygonMask {
+    /// The number of subdivisions of a pixel that [`PolygonMask::points`] are stored in.
+    pub const SUBPIXELS: f32 = 16.;
+
+    pub fn new(
+        width: u32,
+        height: u32,
+        points: impl IntoIterator<Item = (f32, f32)>,
+        even_odd: bool,
+    ) -> Self {
+        let points = points
+            .into_iter()
+            .map(|(x, y)| {
+                (
+                    (x * Self::SUBPIXELS).round() as i32,
+                    (y * Self::SUBPIXELS).round() as i32,
+                )
+            })
+            .collect();
+        Self {
+            width,
+            height,
+            points,
+            even_odd,
+        }
+    }
+}
+
 /// The unique id for an image that has previously been requested.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
 pub struct PendingImageId(pub u64);
@@ -279,6 +318,12 @@ pub trait ImageCache: Sync + Send {
     /// WebRender, and deleted with the image. Returns `None` for an image that has not
     /// been uploaded to WebRender itself.
     fn alpha_mask_key(&self, image: &RasterImage) -> Option<ImageKey>;
+
+    /// Synchronously get a WebRender alpha image that is opaque inside `mask`'s polygon
+    /// and transparent outside it, for painting `clip-path: polygon()`. Recently used
+    /// masks are kept and reused; older ones are deleted. Returns `None` if no image
+    /// could be made.
+    fn polygon_mask_key(&self, mask: &PolygonMask) -> Option<ImageKey>;
 
     /// Synchronously get the broken image icon for this [`ImageCache`]. This will
     /// allocate space for this icon and upload it to WebRender.

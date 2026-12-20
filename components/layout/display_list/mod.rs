@@ -9,12 +9,13 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 
 use app_units::{AU_PER_PX, Au};
-use clip::Clip;
+use clip::{Clip, ClipPolygon};
 pub(crate) use clip::ClipId;
 use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Vector2D};
 use fonts::{FontMetrics, ShapedTextSlice, TypographicMode};
 use gradient::WebRenderGradient;
 use layout_api::ReflowStatistics;
+use net_traits::image_cache::PolygonMask;
 use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo};
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
@@ -443,6 +444,10 @@ impl DisplayListBuilder<'_> {
         );
 
         let spatial_id = self.spatial_id(clip.parent_scroll_node_id);
+        let polygon_clip_id = clip
+            .polygon
+            .as_ref()
+            .and_then(|polygon| self.define_polygon_clip(spatial_id, clip.rect, polygon));
         let new_clip_id = if clip.radii.is_zero() {
             self.wr().define_clip_rect(spatial_id, clip.rect)
         } else {
@@ -464,11 +469,63 @@ impl DisplayListBuilder<'_> {
             ClipChainId::INVALID => None,
             parent => Some(parent),
         };
-        let clip_chain_id = self
-            .wr()
-            .define_clip_chain(parent_clip_chain_id, [new_clip_id]);
+        let clip_chain_id = match polygon_clip_id {
+            Some(polygon_clip_id) => self
+                .wr()
+                .define_clip_chain(parent_clip_chain_id, [new_clip_id, polygon_clip_id]),
+            None => self
+                .wr()
+                .define_clip_chain(parent_clip_chain_id, [new_clip_id]),
+        };
         self.clip_map.push(clip_chain_id);
         clip_chain_id
+    }
+
+    /// Define the mask clip of a `clip-path: polygon()` whose bounds are `rect`: an alpha
+    /// image of the polygon at device resolution, which WebRender also hit tests
+    /// against the polygon itself.
+    fn define_polygon_clip(
+        &mut self,
+        spatial_id: wr::SpatialId,
+        rect: units::LayoutRect,
+        polygon: &ClipPolygon,
+    ) -> Option<wr::ClipId> {
+        /// The largest side of a mask image, in pixels. A larger polygon's mask is
+        /// stretched to cover it.
+        const MAX_MASK_SIDE: f32 = 4096.;
+        let scale = self.device_pixel_ratio.get();
+        let width = (rect.width() * scale).ceil().clamp(1., MAX_MASK_SIDE);
+        let height = (rect.height() * scale).ceil().clamp(1., MAX_MASK_SIDE);
+        let (scale_x, scale_y) = (width / rect.width(), height / rect.height());
+        let mask = PolygonMask::new(
+            width as u32,
+            height as u32,
+            polygon.points.iter().map(|point| {
+                (
+                    (point.x - rect.min.x) * scale_x,
+                    (point.y - rect.min.y) * scale_y,
+                )
+            }),
+            polygon.even_odd,
+        );
+        let image = self.image_resolver.polygon_mask_key(&mask)?;
+        // WebRender takes the points relative to the mask's origin.
+        let points: Vec<_> = polygon
+            .points
+            .iter()
+            .map(|point| *point - rect.min.to_vector())
+            .collect();
+        let fill_rule = if polygon.even_odd {
+            wr::FillRule::Evenodd
+        } else {
+            wr::FillRule::Nonzero
+        };
+        Some(self.wr().define_clip_image_mask(
+            spatial_id,
+            wr::ImageMask { image, rect },
+            &points,
+            fill_rule,
+        ))
     }
 
     /// Add a new clip to the WebRender display list being built. This only happens during
@@ -491,6 +548,7 @@ impl DisplayListBuilder<'_> {
             rect,
             parent_scroll_node_id: state.spatial_id,
             parent_clip_id: state.clip_id,
+            polygon: None,
         }))
     }
 
