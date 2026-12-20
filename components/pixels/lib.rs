@@ -440,6 +440,20 @@ impl RasterImage {
         self.frames.get(index).map(|frame| self.frame_view(frame))
     }
 
+    /// The alpha channel of the first frame, one byte per pixel, as used for a
+    /// CSS mask image in `alpha` mode. Formats without alpha are fully opaque.
+    pub fn first_frame_alpha(&self) -> Vec<u8> {
+        let frame = self.first_frame();
+        let pixels = frame.width as usize * frame.height as usize;
+        match self.format {
+            PixelFormat::BGRA8 | PixelFormat::RGBA8 => {
+                frame.bytes.as_chunks::<4>().0.iter().map(|pixel| pixel[3]).collect()
+            },
+            PixelFormat::KA8 => frame.bytes.as_chunks::<2>().0.iter().map(|pixel| pixel[1]).collect(),
+            PixelFormat::RGB8 | PixelFormat::K8 => vec![0xff; pixels],
+        }
+    }
+
     pub fn first_frame(&self) -> ImageFrameView<'_> {
         self.frame(0)
             .expect("All images should have at least one frame")

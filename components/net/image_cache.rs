@@ -35,12 +35,16 @@ use resvg::tiny_skia;
 use resvg::usvg::{self, fontdb};
 use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::cross_process_instant::CrossProcessInstant;
+use servo_base::generic_channel::GenericSharedMemory;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_base::threadpool::ThreadPool;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use uuid::Uuid;
-use webrender_api::ImageKey as WebRenderImageKey;
 use webrender_api::units::DeviceIntSize;
+use webrender_api::{
+    ImageDescriptor, ImageDescriptorFlags, ImageFormat as WebRenderImageFormat,
+    ImageKey as WebRenderImageKey,
+};
 
 use crate::image_cache::KeyCacheState::PipelineClosed;
 
@@ -535,9 +539,23 @@ struct ImageCacheStore {
     /// Main struct to handle the cache of `WebRenderImageKey` and
     /// images that do not have a key yet.
     key_cache: KeyCache,
+
+    /// Alpha-only copies of images, used as CSS masks, by the key of the image they
+    /// were made from.
+    alpha_masks: FxHashMap<WebRenderImageKey, WebRenderImageKey>,
 }
 
 impl ImageCacheStore {
+    /// Delete the alpha mask made from the image with the given key, if there is one.
+    fn forget_alpha_mask(&mut self, image_key: WebRenderImageKey) {
+        if let Some(mask_key) = self.alpha_masks.remove(&image_key) {
+            self.paint_api.update_images(
+                self.webview_id.into(),
+                vec![ImageUpdate::DeleteImage(mask_key)].into(),
+            );
+        }
+    }
+
     #[cfg(feature = "test-util")]
     fn number_of_rasterize_tasks(&self) -> usize {
         self.svg_rasterization_task_store.0.len()
@@ -740,6 +758,7 @@ impl ImageCacheStore {
             && let ImageResponse::Loaded(Image::Raster(image), _) = loaded_image.image_response
             && let Some(id) = image.id
         {
+            self.forget_alpha_mask(id);
             self.paint_api.update_images(
                 self.webview_id.into(),
                 vec![ImageUpdate::DeleteImage(id)].into(),
@@ -758,6 +777,7 @@ impl ImageCacheStore {
         {
             if let Some(result) = entry.result {
                 if let Some(image_id) = result.id {
+                    self.forget_alpha_mask(image_id);
                     self.paint_api.update_images(
                         self.webview_id.into(),
                         vec![ImageUpdate::DeleteImage(image_id)].into(),
@@ -880,6 +900,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
                 pipeline_id,
                 webview_id,
                 key_cache: KeyCache::new(),
+                alpha_masks: Default::default(),
                 svg_rasterization_task_store: SvgRasterizationTaskStore::default(),
             })),
             svg_id_image_id_map: Arc::new(Mutex::new(FxHashMap::default())),
@@ -1394,6 +1415,29 @@ impl ImageCache for ImageCacheImpl {
         *self.svg_id_image_id_map.lock() = Default::default();
     }
 
+    fn alpha_mask_key(&self, image: &RasterImage) -> Option<WebRenderImageKey> {
+        let image_key = image.id?;
+        let mut store = self.store.lock();
+        if let Some(mask_key) = store.alpha_masks.get(&image_key) {
+            return Some(*mask_key);
+        }
+        let mask_key = store
+            .paint_api
+            .generate_image_key_blocking(store.webview_id)?;
+        let frame = image.first_frame();
+        let descriptor = ImageDescriptor::new(
+            frame.width as i32,
+            frame.height as i32,
+            WebRenderImageFormat::R8,
+            ImageDescriptorFlags::empty(),
+        );
+        let data =
+            SerializableImageData::Raw(GenericSharedMemory::from_vec(image.first_frame_alpha()));
+        store.paint_api.add_image(mask_key, descriptor, data, false);
+        store.alpha_masks.insert(image_key, mask_key);
+        Some(mask_key)
+    }
+
     fn get_broken_image_icon(&self) -> Option<Arc<RasterImage>> {
         let store = self.store.lock();
         store
@@ -1452,6 +1496,11 @@ impl ImageCacheStore {
                     .filter_map(|task| task.result.as_ref()?.id.map(ImageUpdate::DeleteImage)),
             )
             .chain(
+                self.alpha_masks
+                    .values()
+                    .map(|mask_key| ImageUpdate::DeleteImage(*mask_key)),
+            )
+            .chain(
                 self.broken_image_icon_image
                     .get()
                     .and_then(|icon| icon.as_ref())
@@ -1472,6 +1521,7 @@ impl ImageCacheStore {
         self.svg_rasterization_task_store = Default::default();
         self.pending_loads = Default::default();
         self.key_cache = Default::default();
+        self.alpha_masks = Default::default();
 
         let _ = self.broken_image_icon_image.take();
     }

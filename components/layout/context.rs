@@ -279,6 +279,12 @@ impl ImageResolver {
         }
     }
 
+    /// A WebRender image holding only the alpha channel of `image`, for painting a
+    /// CSS mask.
+    pub(crate) fn alpha_mask_key(&self, image: &RasterImage) -> Option<ImageKey> {
+        self.image_cache.alpha_mask_key(image)
+    }
+
     /// Resolve a cached image to a WebRender [`ImageKey`]
     pub(crate) fn image_key_from_cached_image(
         &self,

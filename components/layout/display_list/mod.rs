@@ -79,6 +79,7 @@ mod clip;
 mod conversions;
 mod gradient;
 mod hit_test;
+mod mask;
 mod paint_timing_handler;
 mod paint_traversal;
 mod painted_region;
@@ -578,6 +579,7 @@ impl DisplayListBuilder<'_> {
                     && effects.opacity == 1.0
                     && effects.mix_blend_mode == ComputedMixBlendMode::Normal
                     && style.get_svg().clip_path == ComputedClipPath::None
+                    && !style.has_mask_image()
                 {
                     return false;
                 }
@@ -618,6 +620,19 @@ impl DisplayListBuilder<'_> {
             clip_id => Some(self.clip_chain_id(clip_id)),
         };
         let spatial_id = self.spatial_id(stacking_context.scroll_tree_node_id);
+        let clip_chain_id = match &stacking_context.fragment {
+            StackingContextFragments::Fragment(fragment) if fragment.style().has_mask_image() => {
+                mask::define_mask_clip_chain(
+                    self,
+                    &fragment.with_style(),
+                    stacking_context.containing_block_origin,
+                    spatial_id,
+                    clip_chain_id,
+                )
+                .or(clip_chain_id)
+            },
+            _ => clip_chain_id,
+        };
 
         self.wr().push_stacking_context(
             spatial_id,

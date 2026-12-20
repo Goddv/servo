@@ -274,6 +274,12 @@ pub trait ImageCache: Sync + Send {
         cors_setting: &Option<CorsSettings>,
     );
 
+    /// Synchronously get a WebRender image holding only the alpha channel of `image`'s
+    /// first frame, for use as a CSS mask. It is made once per image, uploaded to
+    /// WebRender, and deleted with the image. Returns `None` for an image that has not
+    /// been uploaded to WebRender itself.
+    fn alpha_mask_key(&self, image: &RasterImage) -> Option<ImageKey>;
+
     /// Synchronously get the broken image icon for this [`ImageCache`]. This will
     /// allocate space for this icon and upload it to WebRender.
     fn get_broken_image_icon(&self) -> Option<Arc<RasterImage>>;

@@ -409,9 +409,19 @@ pub(crate) trait ComputedValuesExt {
     /// Whether this style indicates that a `Fragment` will participate in hit testing
     /// based on the vairous style properties that affect it.
     fn participates_in_hit_testing(&self, fragment_flags: FragmentFlags) -> bool;
+    /// Whether any layer of `mask-image` names an image.
+    fn has_mask_image(&self) -> bool;
 }
 
 impl ComputedValuesExt for ComputedValues {
+    fn has_mask_image(&self) -> bool {
+        self.get_svg()
+            .mask_image
+            .0
+            .iter()
+            .any(|image| !matches!(image, style::values::computed::Image::None))
+    }
+
     fn physical_box_offsets(&self) -> PhysicalSides<LengthPercentageOrAuto<'_>> {
         fn convert(inset: &Inset) -> LengthPercentageOrAuto<'_> {
             match inset {
@@ -892,6 +902,13 @@ impl ComputedValuesExt for ComputedValues {
         // > A computed value of other than `none` results in the creation of a stacking context
         // Note `will-change: filter` is handled above by `STACKING_CONTEXT_UNCONDITIONAL`.
         if !effects.filter.0.is_empty() {
+            return true;
+        }
+
+        // From <https://drafts.fxtf.org/css-masking/#the-mask-image>
+        // > A computed value of other than none results in the creation of a stacking context
+        // > [CSS21] the same way that CSS opacity does for values other than 1.
+        if self.has_mask_image() {
             return true;
         }
 
