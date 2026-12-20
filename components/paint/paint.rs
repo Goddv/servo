@@ -195,6 +195,8 @@ bitflags! {
         const BlinkingCaret = 1 << 5;
         /// The observers of the refresh driver wait for a paint after the next frame start.
         const FrameStart = 1 << 6;
+        /// A smooth scroll has started and a repaint needs to happen to process the animation.
+        const StartedSmoothScroll = 1 << 7;
     }
 }
 

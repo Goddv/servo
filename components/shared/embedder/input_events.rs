@@ -423,6 +423,12 @@ pub struct WheelDelta {
 pub struct WheelEvent {
     pub delta: WheelDelta,
     pub point: WebViewPoint,
+    /// Whether the page should glide to its new position over a few frames rather than jump
+    /// there, as for the notches of a mouse wheel. A device that already reports a smooth
+    /// stream of small deltas, such as a touchpad, does not need this. Script still receives
+    /// a single `wheel` event with the whole delta.
+    #[serde(default)]
+    pub smooth: bool,
 }
 
 impl WheelEvent {
@@ -436,7 +442,17 @@ impl WheelEvent {
         if modifiers.contains(Modifiers::SHIFT) && delta.x == 0. && delta.z == 0. {
             std::mem::swap(&mut delta.x, &mut delta.y);
         }
-        WheelEvent { delta, point }
+        WheelEvent {
+            delta,
+            point,
+            smooth: false,
+        }
+    }
+
+    /// Animate the scroll that this event causes. See [`Self::smooth`].
+    pub fn with_smooth_scrolling(mut self) -> Self {
+        self.smooth = true;
+        self
     }
 }
 

@@ -39,6 +39,7 @@ use crate::painter::Painter;
 use crate::pinch_zoom::PinchZoom;
 use crate::pipeline_details::PipelineDetails;
 use crate::refresh_driver::BaseRefreshDriver;
+use crate::smooth_scroll::{SmoothScroll, SmoothScrollRefreshDriverObserver};
 use crate::touch::{
     MoveDispatch, PanPolicyInput, PendingTouchInputEvent, TouchHandler, TouchIdMoveTracking,
     TouchMoveAllowed, TouchSequenceState,
@@ -53,6 +54,9 @@ pub(crate) struct ScrollEvent {
     /// The kind of input that originated this scroll. `Touch` respects `touch-action`
     /// restrictions; `InputEvents` (mouse wheel, keyboard) does not.
     pub scroll_type: ScrollType,
+    /// Whether this is a step of the [`SmoothScroll`] animation, which scrolls the node
+    /// that its first step scrolled.
+    pub smooth: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +108,8 @@ pub(crate) struct WebViewRenderer {
     /// but are waiting for processing. When they are handled by script, they may trigger
     /// scroll events depending on whether `preventDefault()` was called on the event.
     pending_wheel_events: FxHashMap<InputEventId, WheelEvent>,
+    /// The animation of scrolls from input that arrives in coarse steps, such as a mouse wheel.
+    smooth_scroll: SmoothScroll,
     /// Touch input state machine
     touch_handler: TouchHandler,
     /// "Desktop-style" zoom that resizes the viewport to fit the window.
@@ -160,6 +166,7 @@ impl WebViewRenderer {
             touch_handler: TouchHandler::new(webview_id),
             pending_scroll_zoom_events: Default::default(),
             pending_wheel_events: Default::default(),
+            smooth_scroll: Default::default(),
             page_zoom: DEFAULT_PAGE_ZOOM,
             pinch_zoom: PinchZoom::new(rect),
             hidpi_scale_factor: Scale::new(hidpi_scale_factor.0),
@@ -810,7 +817,44 @@ impl WebViewRenderer {
                 scroll,
                 point: cursor,
                 scroll_type,
+                smooth: false,
             }));
+    }
+
+    /// Take the next step of the smooth scroll animation during a `RefreshDriver`-based frame
+    /// tick. Returns `true` if we should continue observing frames (the animation is ongoing)
+    /// or `false` if we should stop observing frames (the animation has finished).
+    pub(crate) fn update_smooth_scroll_at_new_frame_start(&mut self) -> bool {
+        let Some((delta, point)) = self.smooth_scroll.step(std::time::Instant::now()) else {
+            self.smooth_scroll.observing_frames.set(false);
+            return false;
+        };
+        self.pending_scroll_zoom_events
+            .push(ScrollZoomEvent::Scroll(ScrollEvent {
+                scroll: Scroll::Delta(delta.into()),
+                point,
+                scroll_type: ScrollType::InputEvents,
+                smooth: true,
+            }));
+        true
+    }
+
+    /// Scroll by `delta` at `point` over the next few frames.
+    fn start_smooth_scroll(
+        &mut self,
+        delta: DeviceVector2D,
+        point: DevicePoint,
+        repaint_reason: &Cell<RepaintReason>,
+    ) {
+        self.smooth_scroll.add(delta, point);
+        if self.smooth_scroll.observing_frames.replace(true) {
+            return;
+        }
+        self.refresh_driver
+            .add_observer(Rc::new(SmoothScrollRefreshDriverObserver {
+                webview_id: self.id,
+            }));
+        repaint_reason.set(repaint_reason.get().union(RepaintReason::StartedSmoothScroll));
     }
 
     /// Process pending scroll events for this [`WebViewRenderer`]. Returns a tuple containing:
@@ -883,14 +927,28 @@ impl WebViewRenderer {
             )
         }
 
+        let smooth = combined_scroll_event.is_some_and(|event| event.smooth);
+        let latched = smooth
+            .then(|| self.smooth_scroll.latched().cloned())
+            .flatten();
         let scroll_result = combined_scroll_event.and_then(|combined_event| {
             self.scroll_node_at_device_point(
                 render_api,
                 combined_event.point.to_f32(),
                 combined_event.scroll,
                 combined_event.scroll_type,
+                latched,
             )
         });
+        if smooth {
+            match &scroll_result {
+                Some(scroll_result) => self
+                    .smooth_scroll
+                    .latch(scroll_result.hit_test_result.clone()),
+                // Nothing there can scroll any further this way.
+                None => self.smooth_scroll.stop(),
+            }
+        }
         if let Some(ref scroll_result) = scroll_result {
             self.send_scroll_positions_to_layout_for_pipeline(
                 scroll_result.hit_test_result.pipeline_id,
@@ -923,6 +981,7 @@ impl WebViewRenderer {
         cursor: DevicePoint,
         scroll: Scroll,
         scroll_type: ScrollType,
+        latched: Option<PaintHitTestResult>,
     ) -> Option<ScrollResult> {
         let scroll_location = match scroll {
             Scroll::Delta(delta) => {
@@ -935,9 +994,8 @@ impl WebViewRenderer {
             Scroll::End => ScrollLocation::End,
         };
 
-        let hit_test_results: Vec<_> = self
-            .touch_handler
-            .get_hit_test_result_cache_value()
+        let hit_test_results: Vec<_> = latched
+            .or_else(|| self.touch_handler.get_hit_test_result_cache_value())
             .map(|result| vec![result])
             .unwrap_or_else(|| self.hit_test(render_api, cursor));
 
@@ -1217,7 +1275,14 @@ impl WebViewRenderer {
             // A scroll delta for a wheel event is the inverse of the wheel delta.
             let scroll_delta =
                 DeviceVector2D::new(-wheel_event.delta.x as f32, -wheel_event.delta.y as f32);
-            self.notify_scroll_event(Scroll::Delta(scroll_delta.into()), wheel_event.point);
+            if wheel_event.smooth {
+                let point = wheel_event
+                    .point
+                    .as_device_point(self.device_pixels_per_page_pixel());
+                self.start_smooth_scroll(scroll_delta, point, repaint_reason);
+            } else {
+                self.notify_scroll_event(Scroll::Delta(scroll_delta.into()), wheel_event.point);
+            }
         }
     }
 

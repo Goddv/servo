@@ -613,6 +613,7 @@ impl TouchHandler {
                                 scroll: Scroll::Delta((-pan_delta).into()),
                                 point,
                                 scroll_type: ScrollType::Touch,
+                                smooth: false,
                             }))
                         },
                     }
@@ -657,6 +658,7 @@ impl TouchHandler {
                             scroll: Scroll::Delta((-pan_delta).into()),
                             point,
                             scroll_type: ScrollType::Touch,
+                            smooth: false,
                         }))
                     }
                 } else {
