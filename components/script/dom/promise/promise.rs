@@ -100,10 +100,8 @@ impl FromJSValConvertible for RootedPromise {
         value: HandleValue,
         _option: Self::Config,
     ) -> Result<ConversionResult<Self>, ()> {
-        if value.get().is_null() {
-            return Ok(ConversionResult::Failure(c"null not allowed".into()));
-        }
-
+        // <https://webidl.spec.whatwg.org/#js-promise>: converting any value, null
+        // included, resolves a new promise with it.
         let mut realm = CurrentRealm::assert(cx);
         let global_scope = GlobalScope::from_current_realm(&mut realm);
 
