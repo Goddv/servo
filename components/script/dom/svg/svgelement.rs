@@ -9,6 +9,7 @@ use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use script_bindings::str::DOMString;
+use servo_config::pref;
 use style::attr::AttrValue;
 use style::parser::ParserContext;
 use style::properties::{
@@ -38,6 +39,7 @@ use crate::dom::svg::svgellipseelement::SVGEllipseElement;
 use crate::dom::svg::svgimageelement::SVGImageElement;
 use crate::dom::svg::svgpathelement::SVGPathElement;
 use crate::dom::svg::svgrectelement::SVGRectElement;
+use crate::dom::svg::svgstopelement::SVGStopElement;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
 
 #[dom_struct]
@@ -150,6 +152,8 @@ impl VirtualMethods for SVGElement {
                 &local_name!("stroke-dashoffset") |
                 &local_name!("stroke-miterlimit") |
                 &local_name!("stroke-opacity") |
+                &local_name!("stop-color") |
+                &local_name!("stop-opacity") |
                 &local_name!("display") |
                 &local_name!("visibility") |
                 &local_name!("opacity") |
@@ -376,6 +380,14 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
             longhands::opacity::parse_declared,
             push,
         );
+
+        // <stop>: https://svgwg.org/svg2-draft/pservers.html#StopElement
+        if pref!(layout_css_svg_properties_enabled) &&
+            element.downcast::<SVGStopElement>().is_some()
+        {
+            self.parse_paint_attribute(&mut parser_context, LonghandId::StopColor, push);
+            self.parse_paint_attribute(&mut parser_context, LonghandId::StopOpacity, push);
+        }
 
         // Parse geometry attributes based on element type
         // <circle>: https://svgwg.org/svg2-draft/shapes.html#CircleElement

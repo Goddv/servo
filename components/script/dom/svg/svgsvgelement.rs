@@ -72,6 +72,9 @@ pub(crate) struct SVGSVGElement {
     #[no_trace]
     #[ignore_malloc_size_of = "SVG paint snapshot is shared with layout"]
     serialized_paint: AtomicRefCell<Option<Arc<SvgPaintSnapshot>>>,
+    /// Whether the subtree changed since it was serialized. The serialized image stays
+    /// in use until layout asks for a new one, so that there is always one to paint.
+    needs_serialization: Cell<bool>,
 }
 
 impl SVGSVGElement {
@@ -86,6 +89,7 @@ impl SVGSVGElement {
             viewbox_ratio: Default::default(),
             cached_serialized_data_url: Default::default(),
             serialized_paint: Default::default(),
+            needs_serialization: Default::default(),
         }
     }
 
@@ -110,11 +114,26 @@ impl SVGSVGElement {
         cx: &mut JSContext,
         paint: Arc<SvgPaintSnapshot>,
     ) {
-        if self.serialized_paint.borrow().is_some() {
-            self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
-        }
+        self.needs_serialization.set(false);
         *self.serialized_paint.borrow_mut() = Some(paint.clone());
 
+        let previous = self.cached_serialized_data_url.borrow_mut().take();
+        let serialized = self.serialize_subtree(cx, &paint);
+        // The rasterized image of the previous source is kept by the image cache until
+        // the new one can replace it. Only the source itself is no longer needed.
+        if let Some(Ok(previous)) = previous &&
+            serialized.as_ref() != Ok(&previous)
+        {
+            self.evict_serialized_source(&previous);
+        }
+        *self.cached_serialized_data_url.borrow_mut() = Some(serialized);
+    }
+
+    fn serialize_subtree(
+        &self,
+        cx: &mut JSContext,
+        paint: &SvgPaintSnapshot,
+    ) -> Result<ServoUrl, ()> {
         let document_fragment = self.owner_document().CreateDocumentFragment(cx);
         let cloned_node = Node::clone(
             cx,
@@ -129,35 +148,27 @@ impl SVGSVGElement {
             .is_err()
         {
             error!("Unable to clone SVG tree");
-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
+            return Err(());
         }
 
         let svg = cloned_node
             .downcast::<SVGElement>()
             .expect("cloned SVG root");
-        if Self::copy_root_paint(cx, svg, paint.root).is_err() {
-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
-        }
-        self.copy_paint_overrides(cx, &cloned_node, &paint);
+        Self::copy_root_paint(cx, svg, paint.root)?;
+        self.copy_paint_overrides(cx, &cloned_node, paint);
         self.process_use_elements(cx, &cloned_node);
 
-        let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
-        };
-
-        let xml_source: String = xml_source.into();
+        let xml_source: String = cloned_node
+            .xml_serialize(TraversalScope::IncludeNode)
+            .map_err(|_| ())?
+            .into();
         // Each element evicts its own serialized image when it changes.
         // Keep identical SVGs from sharing that image cache entry.
         let xml_source = format!("<!--{}-->{xml_source}", self.uuid);
         let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
         let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
-        match ServoUrl::parse(&data_url) {
-            Ok(url) => *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url)),
-            Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
-        };
+        ServoUrl::parse(&data_url)
+            .map_err(|error| error!("Unable to parse serialized SVG data url: {error}"))
     }
 
     fn copy_paint_overrides(&self, cx: &mut JSContext, clone: &Node, paint: &SvgPaintSnapshot) {
@@ -187,6 +198,8 @@ impl SVGSVGElement {
             };
             let fill = paint_value(next.fill);
             let stroke = paint_value(next.stroke);
+            let stop_color = next.stop_color.map(svg_color_to_css);
+            let stop_opacity = next.stop_opacity.map(|opacity| opacity.to_string());
             let mut style = String::new();
             for (name, value) in [
                 ("fill", fill.as_deref()),
@@ -194,6 +207,8 @@ impl SVGSVGElement {
                 ("stroke-width", next.width.as_deref()),
                 ("stroke-dasharray", next.dash_array.as_deref()),
                 ("stroke-dashoffset", next.dash_offset.as_deref()),
+                ("stop-color", stop_color.as_deref()),
+                ("stop-opacity", stop_opacity.as_deref()),
             ] {
                 if let Some(value) = value {
                     style.push_str(&format!("{name}:{value} !important;"));
@@ -316,30 +331,37 @@ impl SVGSVGElement {
     }
 
     pub(super) fn invalidate_after_descendant_mutation(&self, no_gc: &NoGC) {
-        // The first change clears the cached image and dirties the SVG root.
-        // Further changes before serialization will be captured by that redraw.
-        if self.serialized_paint.borrow().is_some() {
-            self.invalidate_cached_serialized_subtree_and_rasterization_result(no_gc);
+        // The first change dirties the SVG root. Further changes before serialization
+        // will be captured by that redraw.
+        if self.serialized_paint.borrow().is_some() && !self.needs_serialization.get() {
+            self.invalidate_serialized_subtree(no_gc);
         }
     }
 
-    fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
+    fn invalidate_serialized_subtree(&self, no_gc: &NoGC) {
+        self.needs_serialization.set(true);
+        self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
+    }
+
+    fn evict_serialized_source(&self, url: &ServoUrl) {
         let owner_window = self.owner_window();
-        owner_window
+        owner_window.layout_mut().remove_cached_image(url);
+        owner_window.image_cache().evict_completed_image(
+            url,
+            owner_window.origin().immutable(),
+            &None,
+        );
+    }
+
+    fn evict_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
+        self.owner_window()
             .image_cache()
             .evict_rasterized_image(&self.uuid);
-        if let Some(Ok(url)) = &*self.cached_serialized_data_url.borrow() {
-            owner_window.layout_mut().remove_cached_image(url);
-            owner_window.image_cache().evict_completed_image(
-                url,
-                owner_window.origin().immutable(),
-                &None,
-            );
+        if let Some(Ok(url)) = self.cached_serialized_data_url.borrow_mut().take() {
+            self.evict_serialized_source(&url);
         }
-
-        *self.cached_serialized_data_url.borrow_mut() = None;
         *self.serialized_paint.borrow_mut() = None;
-        self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
+        self.invalidate_serialized_subtree(no_gc);
     }
 
     /// <https://www.w3.org/TR/SVG11/coords.html#ViewBoxAttribute>
@@ -391,6 +413,7 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
                 .borrow()
                 .clone(),
             serialized_paint: self.unsafe_get().serialized_paint.borrow().clone(),
+            needs_serialization: self.unsafe_get().needs_serialization.get(),
             width,
             height,
             view_box_ratio,
@@ -414,7 +437,7 @@ impl VirtualMethods for SVGSVGElement {
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
 
-        self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+        self.invalidate_serialized_subtree(cx.no_gc());
     }
 
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
@@ -472,7 +495,7 @@ impl VirtualMethods for SVGSVGElement {
             super_type.children_changed(cx, mutation);
         }
 
-        self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+        self.invalidate_serialized_subtree(cx.no_gc());
     }
 
     fn unbind_from_tree(&self, cx: &mut js::context::JSContext, context: &UnbindContext<'_>) {
@@ -480,6 +503,6 @@ impl VirtualMethods for SVGSVGElement {
             s.unbind_from_tree(cx, context);
         }
 
-        self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+        self.evict_serialized_subtree_and_rasterization_result(cx.no_gc());
     }
 }

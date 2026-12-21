@@ -302,7 +302,16 @@ pub trait ImageCache: Sync + Send {
         callback: ImageCacheResponseCallback,
     );
 
-    /// Removes the rasterized image from the image_cache, identified by the id of the SVG
+    /// Whether the given `image_id` is a loaded vector image that has not been rasterized
+    /// at any size yet.
+    fn awaits_first_rasterization(&self, image_id: VectorImageId) -> bool;
+
+    /// Returns the newest finished rasterization of the inline SVG with the given id, along
+    /// with the natural size of the vector image it was made from. When the SVG changed,
+    /// this is what it looked like before until its new image is rasterized.
+    fn last_rasterized_svg(&self, svg_id: &Uuid) -> Option<(RasterImage, ImageMetadata)>;
+
+    /// Removes the rasterized images from the image_cache, identified by the id of the SVG
     fn evict_rasterized_image(&self, svg_id: &Uuid);
 
     /// Removes the completed image from the image_cache, identified by url, origin, and cors

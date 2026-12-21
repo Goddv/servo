@@ -500,10 +500,6 @@ impl SvgRasterizationTaskStore {
     fn remove_being_rasterized(&mut self, pending_image_id: PendingImageId, size: DeviceIntSize) {
         self.0.remove(&(pending_image_id, size));
     }
-
-    fn remove_all_for_id(&mut self, pending_image_id: PendingImageId) {
-        self.0.retain(|(id, _size)| *id != pending_image_id);
-    }
 }
 
 /// ## Image cache implementation.
@@ -807,6 +803,20 @@ impl ImageCacheStore {
         }
     }
 
+    /// Remove a vector image and everything rasterized from it.
+    fn remove_vector_image(&mut self, image_id: &PendingImageId) {
+        self.vector_images.remove(image_id);
+        let sizes = self
+            .rasterized_vector_images
+            .keys()
+            .filter(|(id, _size)| id == image_id)
+            .map(|(_id, size)| *size)
+            .collect::<Vec<_>>();
+        for size in sizes {
+            self.remove_rasterized_vector_image(image_id, &size);
+        }
+    }
+
     fn remove_rasterized_vector_image(
         &mut self,
         image_id: &PendingImageId,
@@ -946,7 +956,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
                 polygon_mask_order: Default::default(),
                 svg_rasterization_task_store: SvgRasterizationTaskStore::default(),
             })),
-            svg_id_image_id_map: Arc::new(Mutex::new(FxHashMap::default())),
+            svg_generations: Arc::new(Mutex::new(FxHashMap::default())),
             broken_image_icon_data: self.broken_image_icon_data.clone(),
             thread_pool: self.thread_pool.clone(),
             usvg_options: Arc::new(opt),
@@ -959,8 +969,10 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
 pub struct ImageCacheImpl {
     /// Per-[`ImageCache`] data.
     store: Arc<Mutex<ImageCacheStore>>,
-    /// Maps an SVGElement uuid to a pending image id in the store
-    svg_id_image_id_map: Arc<Mutex<FxHashMap<Uuid, PendingImageId>>>,
+    /// Maps an SVGElement uuid to the images in the store that were made from it, one for
+    /// each time it changed, oldest first. The last one that was rasterized is painted
+    /// until the newest is, and the one before that may still be on screen.
+    svg_generations: Arc<Mutex<FxHashMap<Uuid, Vec<PendingImageId>>>>,
     /// The data to use for the broken image icon used when images cannot load.
     broken_image_icon_data: Arc<ResourceBytes>,
     /// Thread pool for image decoding. This is shared with other [`ImageCache`]s in the
@@ -981,7 +993,7 @@ impl ImageCache for ImageCacheImpl {
         let store_size = self.store.lock().size_of(ops);
         let fontdb_size = self.usvg_options.conditional_size_of(ops);
         let broken_image_size = self.broken_image_icon_data.conditional_size_of(ops);
-        let svg_id_map = self.svg_id_image_id_map.conditional_size_of(ops);
+        let svg_id_map = self.svg_generations.conditional_size_of(ops);
         let svg_font_resolver = self.usvg_font_resolver.size_of(ops);
         vec![
             Report {
@@ -1147,6 +1159,15 @@ impl ImageCache for ImageCacheImpl {
             return RasterizationResult::InvalidSvgParameters;
         };
 
+        if let Some(svg_id) = svg_id {
+            let mut svg_generations = self.svg_generations.lock();
+            let generations = svg_generations.entry(svg_id).or_default();
+            if generations.last() != Some(&image_id) {
+                generations.retain(|id| *id != image_id);
+                generations.push(image_id);
+            }
+        }
+
         // This early return relies on the fact that the result of image rasterization cannot
         // ever be `None`. If that were the case we would need to check whether the entry
         // in the `HashMap` was `Occupied` or not.
@@ -1155,21 +1176,19 @@ impl ImageCache for ImageCacheImpl {
             .entry((image_id, requested_size))
             .or_default();
         if let Some(result) = entry.result.as_ref() {
-            return RasterizationResult::Image(result.clone());
-        }
-
-        if let Some(svg_id) = svg_id
-            && let Some(old_mapped_image_id) =
-                self.svg_id_image_id_map.lock().insert(svg_id, image_id)
-            && old_mapped_image_id != image_id
-        {
-            store.vector_images.remove(&old_mapped_image_id);
-            store
-                .rasterized_vector_images
-                .remove(&(old_mapped_image_id, requested_size));
-            store
-                .svg_rasterization_task_store
-                .remove_all_for_id(old_mapped_image_id);
+            let result = result.clone();
+            // This image is about to replace the one from before the SVG changed. The
+            // display list on screen can still use that one, so delete it only when the
+            // SVG changes again.
+            if let Some(svg_id) = svg_id
+                && let Some(generations) = self.svg_generations.lock().get_mut(&svg_id)
+            {
+                let retired = generations.len().saturating_sub(2);
+                for retired_image_id in generations.drain(..retired) {
+                    store.remove_vector_image(&retired_image_id);
+                }
+            }
+            return RasterizationResult::Image(result);
         }
 
         let natural_size = vector_image.svg_tree.size().to_int_size();
@@ -1313,20 +1332,47 @@ impl ImageCache for ImageCacheImpl {
         store.remove_loaded_image(url, origin, cors_setting);
     }
 
+    fn awaits_first_rasterization(&self, image_id: PendingImageId) -> bool {
+        let store = self.store.lock();
+        store.vector_images.contains_key(&image_id)
+            && !store
+                .rasterized_vector_images
+                .iter()
+                .any(|((id, _size), task)| *id == image_id && task.result.is_some())
+    }
+
+    fn last_rasterized_svg(&self, svg_id: &Uuid) -> Option<(RasterImage, ImageMetadata)> {
+        let store = self.store.lock();
+        let svg_generations = self.svg_generations.lock();
+        svg_generations.get(svg_id)?.iter().rev().find_map(|image_id| {
+            let natural_size = store
+                .vector_images
+                .get(image_id)?
+                .svg_tree
+                .size()
+                .to_int_size();
+            let image = store
+                .rasterized_vector_images
+                .iter()
+                .filter(|((id, _size), _task)| id == image_id)
+                .filter_map(|(_key, task)| task.result.as_ref())
+                .max_by_key(|image| image.metadata.width)?;
+            Some((
+                image.clone(),
+                ImageMetadata {
+                    width: natural_size.width(),
+                    height: natural_size.height(),
+                },
+            ))
+        })
+    }
+
     fn evict_rasterized_image(&self, svg_id: &Uuid) {
         let mut store = self.store.lock();
-        if let Some(mapped_image_id) = self.svg_id_image_id_map.lock().remove(svg_id) {
-            store.pending_loads.remove(&mapped_image_id);
-            store.vector_images.remove(&mapped_image_id);
-            let images_to_remove = store
-                .rasterized_vector_images
-                .keys()
-                .filter(|(id, _size)| *id == mapped_image_id)
-                .cloned()
-                .collect::<Vec<_>>();
-            for (id, requested_size) in images_to_remove {
-                store.remove_rasterized_vector_image(&id, &requested_size);
-            }
+        let generations = self.svg_generations.lock().remove(svg_id);
+        for image_id in generations.into_iter().flatten() {
+            store.pending_loads.remove(&image_id);
+            store.remove_vector_image(&image_id);
         }
     }
 
@@ -1455,7 +1501,7 @@ impl ImageCache for ImageCacheImpl {
 
     fn clear(&self) {
         self.store.lock().clear();
-        *self.svg_id_image_id_map.lock() = Default::default();
+        *self.svg_generations.lock() = Default::default();
     }
 
     fn alpha_mask_key(&self, image: &RasterImage) -> Option<WebRenderImageKey> {

@@ -13,6 +13,7 @@ use layout_api::{IFrameSize, LayoutElement, LayoutImageDestination, LayoutNode, 
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::image_cache::{Image, ImageOrMetadataAvailable, VectorImage};
 use net_traits::request::InternalRequest;
+use pixels::ImageMetadata;
 use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
@@ -30,12 +31,13 @@ use style::values::computed::image::Image as ComputedImage;
 use style::values::generics::counters::{GenericContentItem, GenericContentItems};
 use style::values::specified::length::LengthPercentage;
 use url::Url;
+use uuid::Uuid;
 use web_atoms::local_name;
 use webrender_api::ImageKey;
 
 use crate::SharedStyle;
 use crate::containing_block::{ConstraintSpace, ContainingBlock};
-use crate::context::{LayoutContext, LayoutImageCacheResult};
+use crate::context::{LayoutContext, LayoutImageCacheResult, ResolveImageError};
 use crate::dom::{NodeExt, svg_paint_snapshot};
 use crate::fragment_tree::{
     BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, FragmentAndLogicalRect,
@@ -159,6 +161,9 @@ pub(crate) enum ReplacedContentKind {
     Video(VideoInfo),
     SVGElement {
         vector_image: Option<VectorImage>,
+        /// The SVG whose last rasterized image can be painted while there is none for
+        /// `vector_image` yet.
+        fallback_svg_id: Option<Uuid>,
         has_viewbox: bool,
     },
     Audio,
@@ -287,34 +292,42 @@ impl ReplacedContents {
         };
 
         let paint = svg_paint_snapshot(node, &node.style(&context.style_context));
-        let svg_source = match svg_data
-            .source
-            .filter(|_| svg_data.serialized_paint.as_deref() == Some(&paint))
-        {
-            None => {
-                // The SVGSVGElement is not yet serialized, so we add it to a list
-                // and hand it over to script to peform the serialization.
-                context
-                    .image_resolver
-                    .queue_svg_element_for_serialization(node, Arc::new(paint));
-                None
+        let needs_serialization = svg_data.source.is_none() ||
+            svg_data.needs_serialization ||
+            svg_data.serialized_paint.as_deref() != Some(&paint);
+
+        // If the source is `Err()`, it means that the previous attempt to serialize had
+        // errored, so there is nothing to load.
+        let (cached_image, in_progress, failed) = match svg_data.source {
+            None => (None, false, false),
+            Some(Err(())) => (None, false, true),
+            Some(Ok(svg_source)) => match context.image_resolver.get_cached_image_for_url(
+                node.opaque(),
+                svg_source,
+                LayoutImageDestination::BoxTreeConstruction,
+                InternalRequest::Yes,
+            ) {
+                Ok(image) => {
+                    let in_progress = matches!(&image, Image::Vector(vector_image)
+                        if context.image_resolver.awaits_first_rasterization(vector_image.id));
+                    (Some(image), in_progress, false)
+                },
+                Err(ResolveImageError::ImagePending | ResolveImageError::OnlyMetadata) => {
+                    (None, true, false)
+                },
+                Err(_) => (None, false, true),
             },
-            // If `svg_source_result` is `Err()`, it means that the previous attempt
-            // had errored, then don't attempt to serialize again.
-            Some(svg_source_result) => svg_source_result.ok(),
         };
 
-        let cached_image = svg_source.and_then(|svg_source| {
+        // Hand the SVGSVGElement over to script to perform the serialization. One that is
+        // still being loaded or rasterized is finished and painted first. An SVG that keeps
+        // changing would otherwise start over each time and never be painted. This node is
+        // laid out again once that is done.
+        if needs_serialization && !in_progress {
             context
                 .image_resolver
-                .get_cached_image_for_url(
-                    node.opaque(),
-                    svg_source,
-                    LayoutImageDestination::BoxTreeConstruction,
-                    InternalRequest::Yes,
-                )
-                .ok()
-        });
+                .queue_svg_element_for_serialization(node, Arc::new(paint));
+        }
 
         let vector_image = cached_image.map(|image| match image {
             Image::Vector(mut vector_image) => {
@@ -327,6 +340,7 @@ impl ReplacedContents {
         (
             ReplacedContentKind::SVGElement {
                 vector_image,
+                fallback_svg_id: (!failed).then_some(svg_data.svg_id),
                 has_viewbox: svg_data.view_box_ratio.is_some(),
             },
             natural_size,
@@ -519,7 +533,7 @@ impl ReplacedContents {
         style: &ServoArc<ComputedValues>,
         size: PhysicalSize<Au>,
     ) -> Vec<FragmentAndLogicalRect> {
-        let (object_fit_size, mut rect) = self.calculate_fragment_rect(style, size);
+        let (object_fit_size, rect) = self.calculate_fragment_rect(style, size);
         let clip = PhysicalRect::new(PhysicalPoint::origin(), size);
 
         let base = BaseFragment::new(self.base_fragment_info, PhysicalSize::default());
@@ -639,45 +653,51 @@ impl ReplacedContents {
             },
             ReplacedContentKind::SVGElement {
                 vector_image,
+                fallback_svg_id,
                 has_viewbox,
             } => {
-                let Some(vector_image) = vector_image else {
-                    return vec![];
-                };
-
-                if !has_viewbox {
-                    rect = PhysicalSize::new(
-                        vector_image
-                            .metadata
-                            .width
-                            .try_into()
-                            .map_or(MAX_AU, Au::from_px),
-                        vector_image
-                            .metadata
-                            .height
-                            .try_into()
-                            .map_or(MAX_AU, Au::from_px),
+                let rect_for_image = |metadata: ImageMetadata| {
+                    if *has_viewbox {
+                        return rect;
+                    }
+                    PhysicalSize::new(
+                        metadata.width.try_into().map_or(MAX_AU, Au::from_px),
+                        metadata.height.try_into().map_or(MAX_AU, Au::from_px),
                     )
-                    .into();
+                    .into()
                 };
 
                 let scale = layout_context.style_context.device_pixel_ratio();
-                let raster_size = Size2D::new(
-                    rect.width().scale_by(scale.0).to_px(),
-                    rect.height().scale_by(scale.0).to_px(),
-                );
+                let raster_size = |rect: PhysicalRect<Au>| {
+                    Size2D::new(
+                        rect.width().scale_by(scale.0).to_px(),
+                        rect.height().scale_by(scale.0).to_px(),
+                    )
+                };
 
                 let tag = self.base_fragment_info.tag.unwrap();
-                layout_context
-                    .image_resolver
-                    .rasterize_vector_image(
-                        vector_image.id,
-                        raster_size,
-                        tag.node,
-                        vector_image.svg_id,
-                    )
-                    .and_then(|image| image.id)
-                    .map(|image_key| {
+                let image_resolver = &layout_context.image_resolver;
+                vector_image
+                    .as_ref()
+                    .and_then(|vector_image| {
+                        let rect = rect_for_image(vector_image.metadata);
+                        let image = image_resolver.rasterize_vector_image(
+                            vector_image.id,
+                            raster_size(rect),
+                            tag.node,
+                            vector_image.svg_id,
+                        )?;
+                        Some((image, rect))
+                    })
+                    .or_else(|| {
+                        // Keep painting what the SVG looked like before it changed, rather
+                        // than nothing, until its new image is ready.
+                        let (image, metadata) =
+                            image_resolver.last_rasterized_svg(fallback_svg_id.as_ref()?)?;
+                        Some((image, rect_for_image(metadata)))
+                    })
+                    .and_then(|(image, rect)| Some((image.id?, rect)))
+                    .map(|(image_key, rect)| {
                         FragmentAndLogicalRect::new(
                             Fragment::Image(Arc::new(ImageFragment {
                                 base,

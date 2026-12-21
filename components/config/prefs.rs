@@ -119,6 +119,10 @@ pub fn set(preferences: Preferences) {
         preferences.layout_css_has_selector_enabled
     );
     stylo_static_prefs::set_pref!(
+        "layout.css.svg-properties.enabled",
+        preferences.layout_css_svg_properties_enabled
+    );
+    stylo_static_prefs::set_pref!(
         "layout.css.webkit-text-fill-color.enabled",
         preferences.layout_css_webkit_text_fill_color_enabled
     );
@@ -401,6 +405,8 @@ pub struct Preferences {
     pub layout_css_font_variations_enabled: bool,
     // feature: CSS :has() selector | #25133 | Web/CSS/Reference/Selectors/:has
     pub layout_css_has_selector_enabled: bool,
+    // feature: SVG-only CSS properties, such as stop-color | #10646 | Web/SVG/Reference/Attribute/stop-color
+    pub layout_css_svg_properties_enabled: bool,
     pub layout_css_webkit_text_fill_color_enabled: bool,
     // feature: CSS writing modes | #2560 | Web/CSS/Guides/Writing_modes
     pub layout_css_writing_mode_enabled: bool,
@@ -669,6 +675,7 @@ impl Preferences {
             layout_css_ellipse_corners_enabled: false,
             layout_css_font_variations_enabled: false,
             layout_css_has_selector_enabled: false,
+            layout_css_svg_properties_enabled: false,
             layout_css_webkit_text_fill_color_enabled: false,
             layout_css_writing_mode_enabled: false,
             layout_style_sharing_cache_enabled: true,

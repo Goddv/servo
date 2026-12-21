@@ -17,7 +17,7 @@ use net_traits::image_cache::{
 };
 use net_traits::request::InternalRequest;
 use parking_lot::{Mutex, RwLock};
-use pixels::RasterImage;
+use pixels::{ImageMetadata, RasterImage};
 use script::layout_dom::ServoLayoutNode;
 use servo_base::id::PainterId;
 use servo_url::{ImmutableOrigin, ServoUrl};
@@ -277,6 +277,20 @@ impl ImageResolver {
             },
             RasterizationResult::InvalidSvgParameters => None,
         }
+    }
+
+    /// Whether an image is loaded but has not been rasterized at any size yet.
+    pub(crate) fn awaits_first_rasterization(&self, image_id: PendingImageId) -> bool {
+        self.image_cache.awaits_first_rasterization(image_id)
+    }
+
+    /// The newest finished image of an inline SVG, which can be from before its last
+    /// change, and the natural size it had then.
+    pub(crate) fn last_rasterized_svg(
+        &self,
+        svg_id: &Uuid,
+    ) -> Option<(RasterImage, ImageMetadata)> {
+        self.image_cache.last_rasterized_svg(svg_id)
     }
 
     /// A WebRender image holding only the alpha channel of `image`, for painting a

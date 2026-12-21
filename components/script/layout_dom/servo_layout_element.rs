@@ -11,6 +11,7 @@ use std::hash::Hash;
 use html5ever::{LocalName, Namespace, local_name, ns};
 use layout_api::{
     LayoutDataTrait, LayoutElement, LayoutNode, LayoutNodeType, PseudoElementChain, StyleData,
+    is_never_rendered_svg_element,
 };
 use servo_arc::Arc;
 use style::attr::AttrValue;
@@ -224,6 +225,10 @@ impl<'dom> LayoutElement<'dom> for ServoLayoutElement<'dom> {
 
     fn local_name(&self) -> &LocalName {
         self.element.local_name()
+    }
+
+    fn is_never_rendered_svg_element(&self) -> bool {
+        is_never_rendered_svg_element(self.element.namespace(), self.element.local_name())
     }
 
     fn attribute(&self, namespace: &Namespace, name: &LocalName) -> Option<&AttrValue> {

@@ -31,7 +31,8 @@ use js::realm::CurrentRealm;
 use js::rust::HandleObject;
 use layout_api::{
     ACCESSKIT_ROLE_TO_ARIA_ROLE, AccessibilityDamage, LayoutDamage, QueryMsg,
-    RelativeSelectorMutation, ScrollContainerQueryFlags, StyleData, with_layout_state,
+    RelativeSelectorMutation, ScrollContainerQueryFlags, StyleData, is_never_rendered_svg_element,
+    with_layout_state,
 };
 use net_traits::ReferrerPolicy;
 use net_traits::request::{CorsSettings, CredentialsMode};
@@ -564,7 +565,16 @@ impl Element {
     /// the element is styled and isn't `display: none`. Callers should be examined to see if they
     /// should really be calling `Self::has_css_layout_box` instead.
     pub(crate) fn has_css_layout_box_deprecated(&self, cx: &mut JSContext) -> bool {
-        self.style(cx).is_some_and(|s| !s.get_display().is_none())
+        self.style(cx).is_some_and(|s| !s.get_display().is_none()) &&
+            !self.is_in_never_rendered_svg_element(cx.no_gc())
+    }
+
+    /// Whether this is, or is inside, an SVG element that is never rendered.
+    fn is_in_never_rendered_svg_element(&self, no_gc: &NoGC) -> bool {
+        self.upcast::<Node>()
+            .inclusive_ancestors_in_flat_tree_unrooted(no_gc)
+            .filter_map(UnrootedDom::downcast::<Element>)
+            .any(|element| is_never_rendered_svg_element(element.namespace(), element.local_name()))
     }
 
     /// <https://drafts.csswg.org/css-display-4/#box>

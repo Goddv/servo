@@ -86,6 +86,13 @@ pub trait LayoutElement<'dom>: Copy + Debug + Send + Sync {
     /// <https://dom.spec.whatwg.org/#concept-element-local-name>.
     fn local_name(&self) -> &LocalName;
 
+    /// Whether this is a [never-rendered] SVG element or a gradient stop. These have
+    /// computed styles, and their `display` is usually `inline`, but neither they nor
+    /// their descendants are rendered.
+    ///
+    /// [never-rendered]: https://svgwg.org/svg2-draft/render.html#TermNeverRenderedElement
+    fn is_never_rendered_svg_element(&self) -> bool;
+
     /// Get the attribute with the given `namespace` and `name` as an [`AttrValue`] if it
     /// exists, otherwise return `None`.
     fn attribute(&self, namespace: &Namespace, name: &LocalName) -> Option<&AttrValue>;

@@ -790,3 +790,94 @@ fn test_svg_rasterize_zero_size_fallback() {
         RasterizationResult::InvalidSvgParameters
     ));
 }
+
+/// Load an SVG image from `url` and wait until it is parsed.
+fn load_svg(
+    cache: &Arc<dyn ImageCache>,
+    key_receiver: &Receiver<PipelineId>,
+    url: &str,
+) -> PendingImageId {
+    let url = ServoUrl::parse(url).unwrap();
+    let origin = mock_origin();
+    let ImageCacheResult::ReadyForRequest(id) =
+        cache.get_cached_image_status(url.clone(), &origin, None)
+    else {
+        panic!("Expected ReadyForRequest");
+    };
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponse(
+            create_request_id(),
+            Ok(create_test_metadata(Some(mime::IMAGE_SVG))),
+        ),
+    );
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponseChunk(create_request_id(), svg_image_bytes().into()),
+    );
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponseEOF(create_request_id(), Ok(()), create_timing()),
+    );
+    loop {
+        handle_pending_key_requests(cache, key_receiver);
+        if let ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable { .. }) =
+            cache.get_cached_image_status(url.clone(), &origin, None)
+        {
+            return id;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+/// An inline SVG that changed can still be painted as it was until its new image is ready.
+fn test_changed_svg_keeps_last_rasterization() {
+    let (cache, key_receiver) = create_test_image_cache();
+    let svg_id = Uuid::new_v4();
+    // A different size for each version tells their images apart.
+    let size = |width| webrender_api::units::DeviceIntSize::new(width, 100);
+    let last_width = || {
+        cache
+            .last_rasterized_svg(&svg_id)
+            .map(|(image, _)| image.metadata.width)
+    };
+    let finish_rasterization = |id, width| {
+        while !matches!(
+            cache.rasterize_vector_image(id, size(width), Some(svg_id)),
+            RasterizationResult::Image(_)
+        ) {
+            handle_pending_key_requests(&cache, &key_receiver);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    let first = load_svg(&cache, &key_receiver, "http://example.com/1.svg");
+    assert!(cache.awaits_first_rasterization(first));
+    assert_eq!(last_width(), None);
+    finish_rasterization(first, 10);
+    assert!(!cache.awaits_first_rasterization(first));
+    assert_eq!(last_width(), Some(10));
+
+    // The new version is loaded, but it is not rasterized yet.
+    let second = load_svg(&cache, &key_receiver, "http://example.com/2.svg");
+    assert!(cache.awaits_first_rasterization(second));
+    assert_eq!(last_width(), Some(10));
+    finish_rasterization(second, 20);
+    assert_eq!(last_width(), Some(20));
+
+    // The first version can still be on screen, so it goes only after the next change.
+    assert!(matches!(
+        cache.rasterize_vector_image(first, size(10), None),
+        RasterizationResult::Image(_)
+    ));
+    let third = load_svg(&cache, &key_receiver, "http://example.com/3.svg");
+    finish_rasterization(third, 30);
+    assert!(matches!(
+        cache.rasterize_vector_image(first, size(10), None),
+        RasterizationResult::InvalidSvgParameters
+    ));
+
+    cache.evict_rasterized_image(&svg_id);
+    assert_eq!(last_width(), None);
+}

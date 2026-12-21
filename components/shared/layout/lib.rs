@@ -39,6 +39,7 @@ use embedder_traits::{
 };
 use euclid::{Point2D, Rect};
 use fonts::{FontContext, WebFontDocumentContext, WebFontSetDifference};
+use html5ever::{LocalName, Namespace, ns};
 pub use largest_contentful_paint_candidate::LCPCandidate;
 pub use layout_damage::LayoutDamage;
 pub use layout_dom::{
@@ -220,11 +221,38 @@ pub struct HTMLCanvasData {
     pub height: u32,
 }
 
+/// Whether an element with this name is a [never-rendered] SVG element or a gradient stop.
+///
+/// [never-rendered]: https://svgwg.org/svg2-draft/render.html#TermNeverRenderedElement
+pub fn is_never_rendered_svg_element(namespace: &Namespace, local_name: &LocalName) -> bool {
+    *namespace == ns!(svg) &&
+        matches!(
+            &**local_name,
+            "clipPath" |
+                "defs" |
+                "desc" |
+                "filter" |
+                "linearGradient" |
+                "marker" |
+                "mask" |
+                "metadata" |
+                "pattern" |
+                "radialGradient" |
+                "script" |
+                "stop" |
+                "style" |
+                "symbol" |
+                "title"
+        )
+}
+
 pub struct SVGElementData<'dom> {
     /// The SVG's XML source represented as a base64 encoded `data:` url.
     pub source: Option<Result<ServoUrl, ()>>,
     /// The paint properties used when serializing the SVG.
     pub serialized_paint: Option<Arc<SvgPaintSnapshot>>,
+    /// Whether the subtree changed after `source` was made from it.
+    pub needs_serialization: bool,
     pub view_box_ratio: Option<f32>,
     pub width: Option<&'dom AttrValue>,
     pub height: Option<&'dom AttrValue>,
@@ -252,6 +280,8 @@ pub struct SvgPaintOverrides {
     pub width: Option<String>,
     pub dash_array: Option<String>,
     pub dash_offset: Option<String>,
+    pub stop_color: Option<AbsoluteColor>,
+    pub stop_opacity: Option<f32>,
 }
 
 impl SvgPaintOverrides {
@@ -286,11 +316,20 @@ impl SvgPaintOverrides {
             })
             .then(|| svg.stroke_dashoffset.to_css_string());
 
+        // These are not inherited, and their initial values are also what the
+        // rasterizer uses for a stop that does not specify them.
+        let svg_reset = style.get_svg();
+        let stop_color = (svg_reset.stop_color != Color::BLACK)
+            .then(|| svg_reset.stop_color.resolve_to_absolute(style.get_color()));
+        let stop_opacity = (svg_reset.stop_opacity != 1.0).then_some(svg_reset.stop_opacity);
+
         if fill.is_none() &&
             stroke.is_none() &&
             width.is_none() &&
             dash_array.is_none() &&
-            dash_offset.is_none()
+            dash_offset.is_none() &&
+            stop_color.is_none() &&
+            stop_opacity.is_none()
         {
             return None;
         }
@@ -302,6 +341,8 @@ impl SvgPaintOverrides {
             width,
             dash_array,
             dash_offset,
+            stop_color,
+            stop_opacity,
         })
     }
 }

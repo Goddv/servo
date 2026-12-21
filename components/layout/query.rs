@@ -1232,6 +1232,9 @@ fn rendered_text_collection_steps(
             let Some(element) = node.as_element() else {
                 return items;
             };
+            if element.is_never_rendered_svg_element() {
+                return items;
+            }
             let Some(style_data) = element.style_data() else {
                 return items;
             };
