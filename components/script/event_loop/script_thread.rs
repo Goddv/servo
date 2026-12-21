@@ -1331,7 +1331,7 @@ impl ScriptThread {
         let running_animations = self.documents.borrow().iter().any(|(_, document)| {
             document.is_fully_active() &&
                 !document.window().throttled() &&
-                (document.animation_manager().running_animation_count() != 0 ||
+                (document.animation_manager().needs_animation_ticks() ||
                     document.has_active_request_animation_frame_callbacks())
         });
 

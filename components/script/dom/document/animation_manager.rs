@@ -35,6 +35,7 @@ use stylo_atoms::Atom;
 use timers::TimerId;
 
 use crate::dom::NodeFlags;
+use crate::dom::animation::Animation as WebAnimation;
 use crate::dom::animationevent::AnimationEvent;
 use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::AnimationEventInit;
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventInit;
@@ -77,6 +78,16 @@ pub(crate) struct AnimationManager {
     /// A list of pending animation-related events.
     pending_events: DomRefCell<Vec<TransitionOrAnimationEvent>>,
 
+    /// Animations made from script that need this document's animation frames, to run a pending
+    /// play or pause task or to notice that they have finished.
+    web_animations: DomRefCell<Vec<Dom<WebAnimation>>>,
+
+    /// Whether [`Self::web_animations`] was last reported as needing animation frames.
+    has_web_animations: Cell<bool>,
+
+    /// Events queued by animations made from script, in the order they were queued.
+    pending_web_animation_events: DomRefCell<Vec<WebAnimationEvent>>,
+
     /// The timeline value at the last time all animations were marked dirty.
     /// This is used to prevent marking animations dirty when the timeline
     /// has not changed.
@@ -96,6 +107,9 @@ impl AnimationManager {
             rooted_animation_nodes: Default::default(),
             rooted_image_nodes: Default::default(),
             pending_events: Default::default(),
+            web_animations: Default::default(),
+            has_web_animations: Cell::new(false),
+            pending_web_animation_events: Default::default(),
             timeline_value_at_last_dirty: Cell::new(0.0),
             image_callback_timer_id: Default::default(),
         }
@@ -115,6 +129,81 @@ impl AnimationManager {
         self.rooted_animation_nodes.borrow_mut().clear();
         self.rooted_image_nodes.borrow_mut().clear();
         self.pending_events.borrow_mut().clear();
+        self.web_animations.borrow_mut().clear();
+        self.pending_web_animation_events.borrow_mut().clear();
+    }
+
+    /// Update `animation` on this document's animation frames until it no longer needs them.
+    pub(crate) fn add_web_animation(&self, window: &Window, animation: &WebAnimation) {
+        {
+            let mut animations = self.web_animations.borrow_mut();
+            if animations.iter().any(|existing| &**existing == animation) {
+                return;
+            }
+            animations.push(Dom::from_ref(animation));
+        }
+        self.update_web_animations_presence(window);
+    }
+
+    /// Run the pending tasks of animations made from script and update their finished state, as
+    /// part of updating the current time of the document's timeline.
+    pub(crate) fn update_web_animations(&self, window: &Window, cx: &mut js::context::JSContext) {
+        let animations: Vec<DomRoot<WebAnimation>> =
+            std::mem::take(&mut *self.web_animations.borrow_mut())
+                .iter()
+                .map(|animation| DomRoot::from_ref(&**animation))
+                .collect();
+        if animations.is_empty() {
+            return;
+        }
+        let still_animating: Vec<_> = animations
+            .into_iter()
+            .filter(|animation| animation.update_on_animation_frame(cx))
+            .collect();
+        {
+            let mut animations = self.web_animations.borrow_mut();
+            for animation in still_animating {
+                if !animations.iter().any(|existing| **existing == *animation) {
+                    animations.push(Dom::from_ref(&*animation));
+                }
+            }
+        }
+        self.update_web_animations_presence(window);
+    }
+
+    fn update_web_animations_presence(&self, window: &Window) {
+        let has_web_animations = !self.web_animations.borrow().is_empty();
+        if has_web_animations == self.has_web_animations.get() {
+            return;
+        }
+        self.has_web_animations.set(has_web_animations);
+        self.handle_animation_presence_or_pending_events_change(window);
+    }
+
+    /// Append an event for an animation made from script to the document's pending animation
+    /// event queue.
+    pub(crate) fn queue_web_animation_event(
+        &self,
+        window: &Window,
+        animation: &WebAnimation,
+        event_type: Atom,
+        current_time: Option<f64>,
+        timeline_time: Option<f64>,
+    ) {
+        let was_empty = {
+            let mut events = self.pending_web_animation_events.borrow_mut();
+            let was_empty = events.is_empty();
+            events.push(WebAnimationEvent {
+                animation: Dom::from_ref(animation),
+                event_type,
+                current_time,
+                timeline_time,
+            });
+            was_empty
+        };
+        if was_empty {
+            self.handle_animation_presence_or_pending_events_change(window);
+        }
     }
 
     // Mark all animations dirty, if they haven't been marked dirty since the
@@ -338,8 +427,10 @@ impl AnimationManager {
     }
 
     fn handle_animation_presence_or_pending_events_change(&self, window: &Window) {
-        let has_running_animations = self.has_running_animations.get();
-        let has_pending_events = !self.pending_events.borrow().is_empty();
+        let has_running_animations =
+            self.has_running_animations.get() || self.has_web_animations.get();
+        let has_pending_events = !self.pending_events.borrow().is_empty() ||
+            !self.pending_web_animation_events.borrow().is_empty();
 
         // Do not send the AnimationCallbacksAbsent state until all pending
         // animation events are delivered.
@@ -350,6 +441,12 @@ impl AnimationManager {
         window.send_to_constellation(ScriptToConstellationMessage::ChangeRunningAnimationsState(
             state,
         ));
+    }
+
+    /// Whether CSS animations and transitions, or animations made from script, need the
+    /// document's animation ticks.
+    pub(crate) fn needs_animation_ticks(&self) -> bool {
+        self.running_animation_count() != 0 || !self.web_animations.borrow().is_empty()
     }
 
     pub(crate) fn running_animation_count(&self) -> usize {
@@ -625,7 +722,27 @@ impl AnimationManager {
         // Take all of the events here, in case sending one of these events
         // triggers adding new events by forcing a layout.
         let events = std::mem::take(&mut *self.pending_events.safe_borrow_mut(cx.no_gc()));
+        let web_animation_events: Vec<_> =
+            std::mem::take(&mut *self.pending_web_animation_events.borrow_mut())
+                .into_iter()
+                .map(|event| {
+                    (
+                        DomRoot::from_ref(&*event.animation),
+                        event.event_type,
+                        event.current_time,
+                        event.timeline_time,
+                    )
+                })
+                .collect();
+        for (animation, event_type, current_time, timeline_time) in web_animation_events {
+            animation.dispatch_playback_event(cx, event_type, current_time, timeline_time);
+        }
         if events.is_empty() {
+            if self.pending_events.borrow().is_empty() &&
+                self.pending_web_animation_events.borrow().is_empty()
+            {
+                self.handle_animation_presence_or_pending_events_change(window);
+            }
             return;
         }
 
@@ -753,6 +870,17 @@ impl TransitionOrAnimationEventType {
             Self::AnimationCancel => false,
         }
     }
+}
+
+/// An event queued by an animation made from script.
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct WebAnimationEvent {
+    animation: Dom<WebAnimation>,
+    #[no_trace]
+    event_type: Atom,
+    current_time: Option<f64>,
+    timeline_time: Option<f64>,
 }
 
 #[derive(Deserialize, JSTraceable, MallocSizeOf, Serialize)]

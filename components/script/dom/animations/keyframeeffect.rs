@@ -48,9 +48,11 @@ use style_traits::{CssWriter, ParsingMode, ToCss};
 use crate::css::css::parser_context_for_document;
 use crate::dom::Document;
 use crate::dom::animationeffect::AnimationEffect;
+use crate::dom::bindings::codegen::Bindings::AnimationEffectBinding::OptionalEffectTiming;
 use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::{
     BaseComputedKeyframe, KeyframeEffectMethods,
 };
+use crate::dom::bindings::codegen::UnionTypes::UnrestrictedDoubleOrString;
 use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::element::Element;
 use crate::dom::window::Window;
@@ -92,6 +94,68 @@ impl KeyframeEffect {
     pub(crate) fn new(cx: &mut JSContext, window: &Window) -> DomRoot<Self> {
         Self::new_with_proto(cx, window, None)
     }
+
+    /// <https://drafts.csswg.org/web-animations-1/#effect-target-target-element>
+    pub(crate) fn target(&self) -> Option<DomRoot<Element>> {
+        self.target_element.get()
+    }
+
+    /// The CSS declarations of the keyframe nearest to `progress`, as pairs of property name and
+    /// serialized value.
+    ///
+    /// Effect values are not interpolated yet, so this is what is committed for an animation's
+    /// current progress: the keyframe it is closest to, which for an animation that has run to
+    /// its end is its last one.
+    pub(crate) fn declarations_nearest_to(&self, progress: f64) -> Vec<(String, String)> {
+        let window = self.upcast::<AnimationEffect>().window();
+        let keyframes = self.keyframes.borrow();
+        let count = keyframes.len();
+        // <https://drafts.csswg.org/web-animations-1/#compute-missing-keyframe-offsets>, simplified
+        // to spacing every keyframe without an offset evenly between 0 and 1.
+        let offset_of = |index: usize, keyframe: &Keyframe| match keyframe.offset {
+            Some(offset) => *offset,
+            None if count <= 1 => 1.0,
+            None => index as f64 / (count - 1) as f64,
+        };
+        let Some(keyframe) = keyframes
+            .iter()
+            .enumerate()
+            .min_by(|(a_index, a), (b_index, b)| {
+                let a = (offset_of(*a_index, a) - progress).abs();
+                let b = (offset_of(*b_index, b) - progress).abs();
+                // Prefer the later keyframe on a tie, so that the end of an animation wins.
+                a.total_cmp(&b).then(std::cmp::Ordering::Greater)
+            })
+            .map(|(_, keyframe)| keyframe)
+        else {
+            return Vec::new();
+        };
+        let mut declarations = Vec::new();
+        for pair in &keyframe.declarations {
+            let mut property_name = String::new();
+            if pair
+                .property_id
+                .to_css(&mut CssWriter::new(&mut property_name))
+                .is_err()
+            {
+                continue;
+            }
+            let mut value = String::new();
+            let serialized = {
+                let mut layout = window.layout_mut();
+                pair.block.single_value_to_css(
+                    &pair.property_id,
+                    &mut value,
+                    None,
+                    layout.stylist_mut(),
+                )
+            };
+            if serialized.is_ok() {
+                declarations.push((property_name, value));
+            }
+        }
+        declarations
+    }
 }
 
 impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
@@ -102,8 +166,8 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
         _: Option<HandleObject>,
         target: Option<&Element>,
         keyframes: *mut JSObject,
-        _options: UnrestrictedDoubleOrKeyframeEffectOptions,
-    ) -> DomRoot<KeyframeEffect> {
+        options: UnrestrictedDoubleOrKeyframeEffectOptions,
+    ) -> Fallible<DomRoot<KeyframeEffect>> {
         // Step 1. Create a new KeyframeEffect object, effect.
         let effect = KeyframeEffect::new(cx, window);
 
@@ -113,12 +177,46 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
         // TODO: Step 3. Set the target pseudo-selector to the result corresponding to
         // the first matching condition below:
 
-        // TODO: Step 4. Let timing input be the result corresponding to the first matching
+        // Step 4. Let timing input be the result corresponding to the first matching
         // condition below:
+        let timing_input = match options {
+            // > If options is a KeyframeEffectOptions object, let timing input be options.
+            UnrestrictedDoubleOrKeyframeEffectOptions::KeyframeEffectOptions(options) => {
+                let timing = &options.parent;
+                OptionalEffectTiming {
+                    delay: Some(timing.delay),
+                    direction: Some(timing.direction),
+                    duration: Some(match &timing.duration {
+                        UnrestrictedDoubleOrString::UnrestrictedDouble(duration) => {
+                            UnrestrictedDoubleOrString::UnrestrictedDouble(*duration)
+                        },
+                        UnrestrictedDoubleOrString::String(string) => {
+                            UnrestrictedDoubleOrString::String(string.clone())
+                        },
+                    }),
+                    easing: Some(timing.easing.clone()),
+                    endDelay: Some(timing.endDelay),
+                    fill: Some(timing.fill),
+                    iterationStart: Some(timing.iterationStart),
+                    iterations: Some(timing.iterations),
+                }
+            },
+            // > Otherwise, if options is a double, let timing input be a new EffectTiming object
+            // > with all members set to their default values and duration set to options.
+            UnrestrictedDoubleOrKeyframeEffectOptions::UnrestrictedDouble(duration) => {
+                OptionalEffectTiming {
+                    duration: Some(UnrestrictedDoubleOrString::UnrestrictedDouble(duration)),
+                    ..Default::default()
+                }
+            },
+        };
 
         // Step 5. Call the procedure to update the timing properties of an animation effect of
         // effect from timing input.
         // If that procedure causes an exception to be thrown, propagate the exception and abort this procedure.
+        effect
+            .upcast::<AnimationEffect>()
+            .update_the_timing_properties(&timing_input)?;
 
         // TODO: Step 6. If options is a KeyframeEffectOptions object, assign the composite property of effect
         // to the corresponding value from options.
@@ -131,7 +229,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
         // passing keyframes as the input.
         effect.SetKeyframes(cx, keyframes);
 
-        effect
+        Ok(effect)
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-getkeyframes>

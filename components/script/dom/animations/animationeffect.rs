@@ -13,17 +13,19 @@ use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::error::{Error, Fallible};
 use script_bindings::num::Finite;
 use script_bindings::reflector::Reflector;
-use script_bindings::root::Dom;
+use script_bindings::root::{Dom, DomRoot};
 use script_bindings::str::DOMString;
 use style::parser::Parse;
 use style::stylesheets::CssRuleType;
-use style::values::generics::easing::TimingKeyword;
+use style::values::generics::easing::{BeforeFlag, TimingKeyword};
 use style::values::specified::TimingFunction;
 use style_traits::{ParsingMode, ToCss};
 
 use crate::css::css::parser_context_for_document;
 use crate::dom::Window;
+use crate::dom::animation::Animation;
 use crate::dom::bindings::codegen::UnionTypes::UnrestrictedDoubleOrString;
+use crate::dom::bindings::root::MutNullableDom;
 
 /// <https://drafts.csswg.org/web-animations-1/#animationeffect>
 #[dom_struct]
@@ -34,6 +36,18 @@ pub(crate) struct AnimationEffect {
     window: Dom<Window>,
 
     specified_timing_properties: DomRefCell<SpecifiedTimingProperties>,
+
+    /// <https://drafts.csswg.org/web-animations-1/#animation-effect-associated-animation>
+    associated_animation: MutNullableDom<Animation>,
+}
+
+/// <https://drafts.csswg.org/web-animations-1/#animation-effect-phases-and-states>
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Phase {
+    Before,
+    Active,
+    After,
+    Idle,
 }
 
 #[derive(Clone, JSTraceable, MallocSizeOf)]
@@ -70,19 +84,219 @@ impl AnimationEffect {
             reflector: Reflector::new(),
             window: Dom::from_ref(window),
 
-            // The default values of the timing properties specified here don't matter.
-            // There is no way to construct a AnimationEffect without subsequently initializing them,
-            // even if they're not passed to the constructor.
+            // These are the defaults of the EffectTiming dictionary, which apply to any timing
+            // property that the constructor's options leave out.
             specified_timing_properties: DomRefCell::new(SpecifiedTimingProperties {
                 start_delay: Default::default(),
                 end_delay: Default::default(),
-                fill_mode: FillMode::None,
-                iteration_count: Default::default(),
+                fill_mode: FillMode::Auto,
+                iteration_count: 1.0,
                 iteration_start: Default::default(),
                 iteration_duration: IterationDurationOrAuto::Auto,
                 playback_direction: PlaybackDirection::Normal,
                 easing_function: TimingFunction::Keyword(TimingKeyword::Linear),
             }),
+            associated_animation: Default::default(),
+        }
+    }
+
+    pub(crate) fn associated_animation(&self) -> Option<DomRoot<Animation>> {
+        self.associated_animation.get()
+    }
+
+    pub(crate) fn set_associated_animation(&self, animation: Option<&Animation>) {
+        self.associated_animation.set(animation);
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#iteration-duration>, in milliseconds.
+    fn iteration_duration(&self) -> f64 {
+        self.specified_timing_properties
+            .borrow()
+            .iteration_duration
+            .computed_value()
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#active-duration>, in milliseconds.
+    pub(crate) fn active_duration(&self) -> f64 {
+        let iteration_count = self.specified_timing_properties.borrow().iteration_count;
+        let iteration_duration = self.iteration_duration();
+        // > If either the iteration duration or iteration count are zero, the active duration is
+        // > zero. This clarification is needed since the result of infinity multiplied by zero is
+        // > undefined according to IEEE 754-2008.
+        if iteration_duration == 0.0 || iteration_count == 0.0 {
+            return 0.0;
+        }
+        iteration_duration * iteration_count
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#end-time>, in milliseconds.
+    pub(crate) fn end_time(&self) -> f64 {
+        let (start_delay, end_delay) = {
+            let timing = self.specified_timing_properties.borrow();
+            (*timing.start_delay, *timing.end_delay)
+        };
+        (start_delay + self.active_duration() + end_delay).max(0.0)
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#local-time>, in milliseconds.
+    pub(crate) fn local_time(&self) -> Option<f64> {
+        // > If the animation effect is associated with an animation, the local time is the current
+        // > time of the animation. Otherwise, the local time is unresolved.
+        self.associated_animation
+            .get()
+            .and_then(|animation| animation.current_time())
+    }
+
+    fn computed_fill_mode(&self) -> FillMode {
+        match self.specified_timing_properties.borrow().fill_mode {
+            FillMode::Auto => FillMode::None,
+            fill_mode => fill_mode,
+        }
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#animation-effect-phases-and-states>
+    pub(crate) fn phase(&self) -> Phase {
+        let Some(local_time) = self.local_time() else {
+            return Phase::Idle;
+        };
+        let start_delay = *self.specified_timing_properties.borrow().start_delay;
+        let end_time = self.end_time();
+        let active_duration = self.active_duration();
+        let before_active_boundary_time = start_delay.min(end_time).max(0.0);
+        let active_after_boundary_time = (start_delay + active_duration).min(end_time).max(0.0);
+        let playback_rate = self
+            .associated_animation
+            .get()
+            .map_or(1.0, |animation| animation.playback_rate());
+        let animation_direction_backwards = playback_rate < 0.0;
+        if local_time < before_active_boundary_time ||
+            (animation_direction_backwards && local_time == before_active_boundary_time)
+        {
+            return Phase::Before;
+        }
+        if local_time > active_after_boundary_time ||
+            (!animation_direction_backwards && local_time == active_after_boundary_time)
+        {
+            return Phase::After;
+        }
+        Phase::Active
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#active-time>
+    fn active_time(&self) -> Option<f64> {
+        let local_time = self.local_time()?;
+        let start_delay = *self.specified_timing_properties.borrow().start_delay;
+        let fill_mode = self.computed_fill_mode();
+        match self.phase() {
+            Phase::Before => matches!(fill_mode, FillMode::Backwards | FillMode::Both)
+                .then(|| (local_time - start_delay).max(0.0)),
+            Phase::Active => Some(local_time - start_delay),
+            Phase::After => matches!(fill_mode, FillMode::Forwards | FillMode::Both).then(|| {
+                (local_time - start_delay)
+                    .min(self.active_duration())
+                    .max(0.0)
+            }),
+            Phase::Idle => None,
+        }
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#overall-progress>
+    fn overall_progress(&self) -> Option<f64> {
+        let active_time = self.active_time()?;
+        let iteration_start = *self.specified_timing_properties.borrow().iteration_start;
+        let iteration_duration = self.iteration_duration();
+        let overall_progress = if iteration_duration == 0.0 {
+            if self.phase() == Phase::Before {
+                0.0
+            } else {
+                self.specified_timing_properties.borrow().iteration_count
+            }
+        } else {
+            active_time / iteration_duration
+        };
+        Some(overall_progress + iteration_start)
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#simple-iteration-progress>
+    fn simple_iteration_progress(&self) -> Option<f64> {
+        let overall_progress = self.overall_progress()?;
+        let (iteration_count, iteration_start) = {
+            let timing = self.specified_timing_properties.borrow();
+            (timing.iteration_count, *timing.iteration_start)
+        };
+        let mut progress = if overall_progress.is_infinite() {
+            iteration_start % 1.0
+        } else {
+            overall_progress % 1.0
+        };
+        let active_time = self.active_time()?;
+        if progress == 0.0 &&
+            matches!(self.phase(), Phase::Active | Phase::After) &&
+            active_time == self.active_duration() &&
+            iteration_count != 0.0
+        {
+            progress = 1.0;
+        }
+        Some(progress)
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#current-iteration>
+    fn current_iteration(&self) -> Option<f64> {
+        // > If the active time is unresolved, return unresolved.
+        self.active_time()?;
+        let iteration_count = self.specified_timing_properties.borrow().iteration_count;
+        if self.phase() == Phase::After && iteration_count.is_infinite() {
+            return Some(f64::INFINITY);
+        }
+        let simple_iteration_progress = self.simple_iteration_progress()?;
+        let overall_progress = self.overall_progress()?;
+        if simple_iteration_progress == 1.0 {
+            return Some(overall_progress.floor() - 1.0);
+        }
+        Some(overall_progress.floor())
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#directed-progress>
+    fn directed_progress(&self) -> Option<f64> {
+        let simple_iteration_progress = self.simple_iteration_progress()?;
+        Some(if self.directed_progress_is_forwards() {
+            simple_iteration_progress
+        } else {
+            1.0 - simple_iteration_progress
+        })
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#transformed-progress>
+    pub(crate) fn transformed_progress(&self) -> Option<f64> {
+        let directed_progress = self.directed_progress()?;
+        let current_direction_forwards = self.directed_progress_is_forwards();
+        let before_flag = if (self.phase() == Phase::Before && current_direction_forwards) ||
+            (self.phase() == Phase::After && !current_direction_forwards)
+        {
+            BeforeFlag::Set
+        } else {
+            BeforeFlag::Unset
+        };
+        let easing = self
+            .specified_timing_properties
+            .borrow()
+            .easing_function
+            .to_computed_value_without_context();
+        Some(easing.calculate_output(directed_progress, before_flag, 1e-7))
+    }
+
+    /// Whether the <https://drafts.csswg.org/web-animations-1/#current-direction> is forwards.
+    fn directed_progress_is_forwards(&self) -> bool {
+        match self.specified_timing_properties.borrow().playback_direction {
+            PlaybackDirection::Normal => true,
+            PlaybackDirection::Reverse => false,
+            direction => {
+                let mut d = self.current_iteration().unwrap_or(0.0);
+                if direction == PlaybackDirection::Alternate_reverse {
+                    d += 1.0;
+                }
+                d.is_infinite() || d % 2.0 == 0.0
+            },
         }
     }
 
@@ -240,7 +454,7 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationeffect-getcomputedtiming>
     fn GetComputedTiming(&self) -> ComputedEffectTiming {
         // > Returns the calculated timing properties for this animation effect.
-        let specified_timing_properties = self.specified_timing_properties.borrow();
+        let specified_timing_properties = self.specified_timing_properties.borrow().clone();
 
         // > while getTiming() can return the string auto, getComputedTiming() must return a number
         // > corresponding to the calculated value of the iteration duration as defined in the description
@@ -274,12 +488,11 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
                 iterationStart: specified_timing_properties.iteration_start,
                 iterations: specified_timing_properties.iteration_count,
             },
-            // FIXME: These are just placeholder values
-            endTime: None,
-            activeDuration: None,
-            localTime: None,
-            progress: None,
-            currentIteration: None,
+            endTime: Some(self.end_time()),
+            activeDuration: Some(self.active_duration()),
+            localTime: Some(self.local_time().and_then(Finite::new)),
+            progress: Some(self.transformed_progress().and_then(Finite::new)),
+            currentIteration: Some(self.current_iteration()),
         }
     }
 
