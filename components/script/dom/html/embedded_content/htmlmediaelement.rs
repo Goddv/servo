@@ -2989,7 +2989,15 @@ impl HTMLMediaElement {
         match *state {
             PlaybackState::Paused => {
                 media_session_playback_state = MediaSessionPlaybackState::Paused;
-                if self.ready_state.get() == ReadyState::HaveMetadata {
+                // The backend reports paused once it has prerolled, so the data is
+                // there again, including after a seek, where buffering lowered the
+                // ready state to HAVE_CURRENT_DATA. Left there, the element is
+                // blocked, never asks the player to play, and the player never
+                // reports anything that would raise it.
+                if matches!(
+                    self.ready_state.get(),
+                    ReadyState::HaveMetadata | ReadyState::HaveCurrentData
+                ) {
                     self.change_ready_state(cx, ReadyState::HaveEnoughData);
                 }
             },
