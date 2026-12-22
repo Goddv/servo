@@ -101,9 +101,7 @@ use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::EventHandlerNo
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
 use crate::dom::bindings::codegen::Bindings::HTMLTemplateElementBinding::HTMLTemplateElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
-use crate::dom::bindings::codegen::Bindings::SanitizerBinding::{
-    SetHTMLOptions, SetHTMLUnsafeOptions,
-};
+use crate::dom::bindings::codegen::Bindings::SanitizerBinding::SetHTMLOptions;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
     ShadowRootMethods, ShadowRootMode, SlotAssignmentMode,
 };
@@ -111,8 +109,8 @@ use crate::dom::bindings::codegen::Bindings::WindowBinding::{
     ScrollBehavior, ScrollToOptions, WindowMethods,
 };
 use crate::dom::bindings::codegen::UnionTypes::{
-    BooleanOrScrollIntoViewOptions, NodeOrString, TrustedHTMLOrNullIsEmptyString,
-    TrustedHTMLOrString,
+    BooleanOrScrollIntoViewOptions, NodeOrString, SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+    TrustedHTMLOrNullIsEmptyString, TrustedHTMLOrString,
     TrustedHTMLOrTrustedScriptOrTrustedScriptURLOrString as TrustedTypeOrString,
     UnrestrictedDoubleOrKeyframeAnimationOptions, UnrestrictedDoubleOrKeyframeEffectOptions,
 };
@@ -2352,19 +2350,16 @@ impl Element {
     }
 
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-change>
-    pub(crate) fn change_attribute(&self, cx: &mut JSContext, attr: &Attr, mut value: AttrValue) {
+    pub(crate) fn change_attribute(&self, cx: &mut JSContext, attr: &Attr, value: AttrValue) {
         // Step 1. Let oldValue be attribute’s value.
-        //
-        // Clone to avoid double borrow
-        let old_value = &attr.value().clone();
         // Step 2. Set attribute’s value to value.
         self.will_mutate_attr(cx, AttrRef::Dom(attr));
-        attr.swap_value(&mut value);
+        let old_value = attr.replace_value(value);
         // Step 3. Handle attribute changes for attribute with attribute’s element, oldValue, and value.
         //
         // Clone: attribute change steps can mutates this attribute again in beforetoggle handler.
         let new_value = attr.value().clone();
-        self.handle_attribute_changes(cx, AttrRef::Dom(attr), Some(old_value), Some(&new_value));
+        self.handle_attribute_changes(cx, AttrRef::Dom(attr), Some(&old_value), Some(&new_value));
     }
 
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-append>
@@ -2735,9 +2730,7 @@ impl Element {
         // This ensures that the attribute is of the expected kind for this
         // specific element. This is inefficient and should probably be done
         // differently.
-        attr.swap_value(
-            &mut vtable.parse_plain_attribute(attr.local_name(), verified_value.clone()),
-        );
+        attr.replace_value(vtable.parse_plain_attribute(attr.local_name(), verified_value.clone()));
 
         // Step 3. Let oldAttr be the result of getting an attribute given attr’s namespace, attr’s local name, and element.
         let position = self.attrs.borrow().iter().position(|old_attr| {
@@ -4083,7 +4076,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         &self,
         cx: &mut JSContext,
         html: TrustedHTMLOrString,
-        options: &SetHTMLUnsafeOptions,
+        options: SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
     ) -> ErrorResult {
         // Step 1. Let compliantHTML be the result of invoking the
         // Get Trusted Type compliant string algorithm with TrustedHTML,
@@ -4102,7 +4095,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         };
 
         // Step 3. Set and filter HTML given target, this, compliantHTML, options, and false.
-        Sanitizer::set_and_filter_html(cx, &target, self, compliant_html, options, false)?;
+        Sanitizer::set_and_filter_html(cx, &target, self, compliant_html, &options, false)?;
 
         Ok(())
     }
