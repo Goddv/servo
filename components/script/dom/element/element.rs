@@ -6201,20 +6201,25 @@ impl Element {
         //
         // We use None instead of -1. Since None < Some(_), `max` below matches the spec's
         // maximum with -1.
-        let last_flat_tree_ancestor_index = |node: &Node| {
+        let last_flat_tree_ancestor_index = |node: &Node, inclusive: bool| {
             combined_popovers.iter().rposition(|popover| {
                 node.inclusive_ancestors_in_flat_tree_unrooted(no_gc)
+                    .skip(!inclusive as usize)
                     .any(|ancestor| **ancestor == *popover.upcast::<Node>())
             })
         };
-        let popover_ancestor_index = last_flat_tree_ancestor_index(self.upcast());
+        let popover_ancestor_index = last_flat_tree_ancestor_index(self.upcast(), false);
 
         // Step 6. Let sourceAncestorIndex be -1.
         // Step 7. If source is not null, then set sourceAncestorIndex to the index of the last
         // item in combinedPopovers of which source is a flat tree descendant, or -1 if there is
         // none.
+        //
+        // See https://github.com/whatwg/html/issues/13504
+        // This actually has to be the inclusive flat tree descendant, as the source itself can be
+        // an open popover. We thus have to include it so that it stays open.
         let source_ancestor_index =
-            source.and_then(|source| last_flat_tree_ancestor_index(source.upcast()));
+            source.and_then(|source| last_flat_tree_ancestor_index(source.upcast(), true));
 
         // Step 8. Let ancestorIndex be the maximum of popoverAncestorIndex and
         // sourceAncestorIndex.
@@ -6411,6 +6416,13 @@ impl AttributeMutation<'_> {
         match *self {
             AttributeMutation::Set(old) => old.map(|value| value.to_string()),
             AttributeMutation::Removed => Some(attr.value().to_string()),
+        }
+    }
+
+    pub(crate) fn old_value_as_atom(&self, attr: AttrRef<'_>) -> Option<Atom> {
+        match *self {
+            AttributeMutation::Set(old) => old.map(|value| value.as_atom().clone()),
+            AttributeMutation::Removed => Some(attr.value().as_atom().clone()),
         }
     }
 }

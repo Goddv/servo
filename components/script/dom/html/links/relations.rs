@@ -517,7 +517,14 @@ pub(crate) fn follow_hyperlink(
         );
         load_data.download = download;
         debug!("following hyperlink to {}", load_data.url);
-        navigate(cx, target_window, history_handling, false, load_data);
+        let _ = navigate(
+            cx,
+            target_window,
+            Some(&*document),
+            history_handling,
+            false,
+            load_data,
+        );
     };
 }
 
