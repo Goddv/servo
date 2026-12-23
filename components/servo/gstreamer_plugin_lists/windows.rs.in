@@ -2,5 +2,8 @@
 // and a valid python list[str] after stripping the `//` comments at the beginning of lines (from gstreamer.py).
 [
 // gst-plugins-bad
-"gstwasapi"
+"gstopusparse",
+"gstwasapi",
+// gst-plugins-rs
+"gstdav1d",
 ]

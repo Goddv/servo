@@ -328,15 +328,16 @@ impl Backend for GStreamerBackend {
 
     #[cfg(feature = "media-source")]
     fn supports_media_source_type(&self, media_type: &str) -> bool {
-        if cfg!(target_os = "macos") &&
+        if cfg!(any(target_os = "macos", target_os = "windows")) &&
             let Ok(mime) = media_type.parse::<Mime>() &&
             let Some(codecs) = mime.get_parameter("codecs") &&
             codecs.split(',').map(str::trim).any(|codec| {
                 matches!(codec.split('.').next(), Some("av01" | "av1" | "x-av1"))
             })
         {
-            // On macOS the available AV1 decoders can fail partway through
-            // adaptive playback. Allow sites to select a different MSE codec.
+            // The AV1 decoders available on macOS and Windows can fail partway
+            // through adaptive playback. Allow sites to select a different MSE
+            // codec.
             return false;
         }
         !media_type.contains('\0')
