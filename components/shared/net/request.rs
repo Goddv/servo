@@ -589,9 +589,11 @@ pub struct RequestBuilder {
     pub download_filename: Option<String>,
 /// Servo internal: Whether the response body is potentially throttled
     pub backpressure_mode: BackpressureMode,
+    pub retain_response_for_cache: bool,
 }
 
 impl RequestBuilder {
+    /// <https://fetch.spec.whatwg.org/#concept-request>
     pub fn new(
         webview_id: Option<WebViewId>,
         url: UrlWithBlobClaim,
@@ -636,6 +638,7 @@ impl RequestBuilder {
             download_handling: None,
             download_filename: None,
             backpressure_mode: BackpressureMode::Disabled,
+            retain_response_for_cache: false,
         }
     }
 

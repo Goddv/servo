@@ -85,8 +85,12 @@ pub(crate) struct RTCPeerConnection {
     ice_connection_state: Cell<RTCIceConnectionState>,
     /// <https://w3c.github.io/webrtc-pc/#dfn-icegatheringstate>
     ice_gathering_state: Cell<RTCIceGatheringState>,
+    /// <https://w3c.github.io/webrtc-pc/#dfn-pendinglocaldescription>
+    pending_local_description: MutNullableDom<RTCSessionDescription>,
     /// <https://w3c.github.io/webrtc-pc/#dfn-currentlocaldescription>
     current_local_description: MutNullableDom<RTCSessionDescription>,
+    /// <https://w3c.github.io/webrtc-pc/#dfn-pendingremotedescription>
+    pending_remote_description: MutNullableDom<RTCSessionDescription>,
     /// <https://w3c.github.io/webrtc-pc/#dfn-currentremotedescription>
     current_remote_description: MutNullableDom<RTCSessionDescription>,
 
@@ -193,7 +197,9 @@ impl RTCPeerConnection {
             signaling_state: Cell::new(RTCSignalingState::Stable),
             ice_connection_state: Cell::new(RTCIceConnectionState::New),
             ice_gathering_state: Cell::new(RTCIceGatheringState::New),
+            pending_local_description: MutNullableDom::new(None),
             current_local_description: MutNullableDom::new(None),
+            pending_remote_description: MutNullableDom::new(None),
             current_remote_description: MutNullableDom::new(None),
             offer_answer_generation: Cell::new(0),
             offer_promises: DomRefCell::new(vec![]),
@@ -978,43 +984,6 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         Ok(connection)
     }
 
-    // https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-icecandidate
-    event_handler!(icecandidate, GetOnicecandidate, SetOnicecandidate);
-
-    // https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-ontrack
-    event_handler!(track, GetOntrack, SetOntrack);
-
-    // https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-iceconnectionstatechange
-    event_handler!(
-        iceconnectionstatechange,
-        GetOniceconnectionstatechange,
-        SetOniceconnectionstatechange
-    );
-
-    // https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-icegatheringstatechange
-    event_handler!(
-        icegatheringstatechange,
-        GetOnicegatheringstatechange,
-        SetOnicegatheringstatechange
-    );
-
-    // https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-onnegotiationneeded
-    event_handler!(
-        negotiationneeded,
-        GetOnnegotiationneeded,
-        SetOnnegotiationneeded
-    );
-
-    // https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-signalingstatechange
-    event_handler!(
-        signalingstatechange,
-        GetOnsignalingstatechange,
-        SetOnsignalingstatechange
-    );
-
-    // https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-ondatachannel
-    event_handler!(datachannel, GetOndatachannel, SetOndatachannel);
-
     /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-addicecandidate>
     fn AddIceCandidate(
         &self,
@@ -1090,16 +1059,6 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         self.chain_operation(cx, Operation::CreateAnswer)
     }
 
-    /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-localdescription>
-    fn GetLocalDescription(&self) -> Option<DomRoot<RTCSessionDescription>> {
-        self.current_local_description.get()
-    }
-
-    /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-remotedescription>
-    fn GetRemoteDescription(&self) -> Option<DomRoot<RTCSessionDescription>> {
-        self.current_remote_description.get()
-    }
-
     /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-setlocaldescription>
     fn SetLocalDescription(
         &self,
@@ -1150,6 +1109,29 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         p
     }
 
+    /// <https://w3c.github.io/webrtc-pc/#dom-peerconnection-localdescription>
+    fn GetLocalDescription(&self) -> Option<DomRoot<RTCSessionDescription>> {
+        // The localDescription attribute MUST return the local description.
+        //
+        // The local description is [[PendingLocalDescription]] if it is not null, otherwise it is
+        // [[CurrentLocalDescription]].
+        self.pending_local_description
+            .get()
+            .or_else(|| self.current_local_description.get())
+    }
+
+    /// <https://w3c.github.io/webrtc-pc/#dom-peerconnection-currentlocaldesc>
+    fn GetCurrentLocalDescription(&self) -> Option<DomRoot<RTCSessionDescription>> {
+        // The currentLocalDescription attribute MUST return [[CurrentLocalDescription]].
+        self.current_local_description.get()
+    }
+
+    /// <https://w3c.github.io/webrtc-pc/#dom-peerconnection-pendinglocaldesc>
+    fn GetPendingLocalDescription(&self) -> Option<DomRoot<RTCSessionDescription>> {
+        // The pendingLocalDescription attribute MUST return [[PendingLocalDescription]].
+        self.pending_local_description.get()
+    }
+
     /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-setremotedescription>
     fn SetRemoteDescription(
         &self,
@@ -1198,6 +1180,29 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         );
 
         p
+    }
+
+    /// <https://w3c.github.io/webrtc-pc/#dom-peerconnection-remotedescription>
+    fn GetRemoteDescription(&self) -> Option<DomRoot<RTCSessionDescription>> {
+        // The remoteDescription attribute MUST return the remote description.
+        //
+        // The remote description is [[PendingRemoteDescription]] if it is not null, otherwise it is
+        // [[CurrentRemoteDescription]].
+        self.pending_remote_description
+            .get()
+            .or_else(|| self.current_remote_description.get())
+    }
+
+    /// <https://w3c.github.io/webrtc-pc/#dom-peerconnection-currentremotedesc>
+    fn GetCurrentRemoteDescription(&self) -> Option<DomRoot<RTCSessionDescription>> {
+        // The currentRemoteDescription attribute MUST return [[CurrentRemoteDescription]].
+        self.current_remote_description.get()
+    }
+
+    /// <https://w3c.github.io/webrtc-pc/#dom-peerconnection-pendingremotedesc>
+    fn GetPendingRemoteDescription(&self) -> Option<DomRoot<RTCSessionDescription>> {
+        // The pendingRemoteDescription attribute MUST return [[PendingRemoteDescription]].
+        self.pending_remote_description.get()
     }
 
     /// <https://w3c.github.io/webrtc-pc/#legacy-interface-extensions>
@@ -1290,6 +1295,54 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         // (no current support for connection state)
     }
 
+    // <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-onnegotiationneeded>
+    event_handler!(
+        negotiationneeded,
+        GetOnnegotiationneeded,
+        SetOnnegotiationneeded
+    );
+
+    // <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-onicecandidate>
+    event_handler!(icecandidate, GetOnicecandidate, SetOnicecandidate);
+
+    // <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-onicecandidateerror>
+    event_handler!(
+        icecandidateerror,
+        GetOnicecandidateerror,
+        SetOnicecandidateerror
+    );
+
+    // <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-signalingstatechange>
+    event_handler!(
+        signalingstatechange,
+        GetOnsignalingstatechange,
+        SetOnsignalingstatechange
+    );
+
+    // <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-iceconnectionstatechange>
+    event_handler!(
+        iceconnectionstatechange,
+        GetOniceconnectionstatechange,
+        SetOniceconnectionstatechange
+    );
+
+    // <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-icegatheringstatechange>
+    event_handler!(
+        icegatheringstatechange,
+        GetOnicegatheringstatechange,
+        SetOnicegatheringstatechange
+    );
+
+    // <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-onconnectionstatechange>
+    event_handler!(
+        connectionstatechange,
+        GetOnconnectionstatechange,
+        SetOnconnectionstatechange
+    );
+
+    // <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-ontrack>
+    event_handler!(track, GetOntrack, SetOntrack);
+
     /// <https://www.w3.org/TR/webrtc/#dom-peerconnection-createdatachannel>
     fn CreateDataChannel(
         &self,
@@ -1319,6 +1372,9 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
             channel_id,
         ))
     }
+
+    // <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-ondatachannel>
+    event_handler!(datachannel, GetOndatachannel, SetOndatachannel);
 
     /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-addtransceiver>
     fn AddTransceiver(
