@@ -5,6 +5,7 @@
 use std::sync::LazyLock;
 
 use app_units::Au;
+use embedder_traits::Theme;
 use fonts::TypographicMode;
 use layout_api::{AxesOverflow, LayoutElementType, LayoutNode, LayoutNodeType};
 use malloc_size_of_derive::MallocSizeOf;
@@ -18,6 +19,7 @@ use style::computed_values::mix_blend_mode::T as ComputedMixBlendMode;
 use style::computed_values::position::T as ComputedPosition;
 use style::computed_values::transform_style::T as ComputedTransformStyle;
 use style::computed_values::unicode_bidi::T as UnicodeBidi;
+use style::device::Device;
 use style::logical_geometry::{LogicalAxis, PhysicalSide, WritingMode};
 use style::properties::ComputedValues;
 use style::properties::longhands::backface_visibility::computed_value::T as BackfaceVisiblity;
@@ -313,6 +315,17 @@ pub(crate) struct OverflowDirection {
     pub rightward: bool,
     /// Whether block-end or inline-end direction is [PhysicalSide::Bottom].
     pub downward: bool,
+}
+
+/// The color scheme that an element with the given style uses.
+///
+/// <https://drafts.csswg.org/css-color-adjust/#used-color-scheme>
+pub(crate) fn used_theme(device: &Device, style: &ComputedValues) -> Theme {
+    if device.is_dark_color_scheme(style.get_inherited_ui().color_scheme.bits) {
+        Theme::Dark
+    } else {
+        Theme::Light
+    }
 }
 
 pub(crate) trait ComputedValuesExt {

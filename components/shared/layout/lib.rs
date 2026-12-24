@@ -93,6 +93,7 @@ use style::values::computed::Overflow;
 use style::values::computed::color::Color;
 use style::values::computed::svg::{SVGLength, SVGPaintKind, SVGWidth};
 use style::values::computed::ui::CursorImage;
+use style::values::specified::color::ColorSchemeFlags;
 use style_traits::{CSSPixel, ToCss};
 use uuid::Uuid;
 use webrender_api::units::{DeviceIntSize, LayoutPoint, LayoutVector2D};
@@ -497,6 +498,13 @@ pub trait Layout {
     /// new layout when this happens, though it can happen later. Returns `true` if the
     /// [`Theme`] actually changed or `false` otherwise.
     fn set_theme(&mut self, theme: Theme) -> bool;
+
+    /// Set the color schemes that the page supports, which `color-scheme: normal` uses. The
+    /// caller should also trigger a new layout when this happens, though it can happen later.
+    /// Returns `true` if they actually changed or `false` otherwise.
+    ///
+    /// <https://drafts.csswg.org/css-color-adjust/#pages-supported-color-schemes>
+    fn set_page_color_schemes(&mut self, page_color_schemes: ColorSchemeFlags) -> bool;
 
     /// Set the [`ViewportDetails`] on this [`Layout`]'s [`Device`]. The caller should also
     /// trigger a new layout when this happens, though it can happen later. Returns `true`

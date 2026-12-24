@@ -47,6 +47,7 @@ use servo_config::pref;
 use servo_constellation_traits::TargetSnapshotParams;
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use style::context::QuirksMode as ServoQuirksMode;
+use style::values::specified::color::ColorSchemeFlags;
 use tendril::stream::LossyDecoder;
 use tendril::{ByteTendril, TendrilSink};
 
@@ -1239,6 +1240,7 @@ impl ParserContext {
         // Step 1. Let document be the result of creating and initializing a Document
         // object given "html", type, and navigationParams.
         self.initialize_document_object(cx, &parser.document);
+        support_all_color_schemes(&parser.document);
         // Step 4. Create an HTML parser and associate it with the document.
         // Act as if the tokenizer had emitted a start tag token with the tag name "pre" followed by
         // a single U+000A LINE FEED (LF) character, and switch the HTML parser's tokenizer to the PLAINTEXT state.
@@ -1268,6 +1270,7 @@ impl ParserContext {
         // Step 1. Let document be the result of creating and initializing a Document
         // object given "html", type, and navigationParams.
         self.initialize_document_object(cx, &parser.document);
+        support_all_color_schemes(&parser.document);
         // Step 8. Act as if the user agent had stopped parsing document.
         self.is_synthesized_document = true;
         parser.last_chunk_received.set(true);
@@ -1349,6 +1352,7 @@ impl ParserContext {
     ) {
         self.is_synthesized_document = true;
         parser.document.mark_as_internal();
+        support_all_color_schemes(&parser.document);
         parser.push_string_input_chunk(cx, page);
         // Step 7. Act as if the user agent had stopped parsing document.
         parser.last_chunk_received.set(true);
@@ -2435,6 +2439,14 @@ fn attach_declarative_shadow_inner(
         },
         Err(_) => false,
     }
+}
+
+/// Let a document that the browser itself fills in follow the user's preferred color scheme.
+/// It has no colors of its own that would only suit one of them.
+fn support_all_color_schemes(document: &Document) {
+    document
+        .window()
+        .set_page_color_schemes(ColorSchemeFlags::LIGHT | ColorSchemeFlags::DARK);
 }
 
 /// <https://html.spec.whatwg.org/multipage/#populate-with-html/head/body>

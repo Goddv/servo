@@ -1193,6 +1193,7 @@ impl WebViewRenderer {
                     hidpi_scale_factor: device_pixel_ratio,
                     size: layout_viewport,
                     device_size: self.screen_size,
+                    iframe_theme: None,
                 },
                 WindowSizeType::Resize,
             ),

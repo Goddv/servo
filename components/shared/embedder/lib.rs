@@ -367,6 +367,11 @@ pub struct ViewportDetails {
 
     /// The device dimensions that this viewport is displayed within.
     pub device_size: Size2D<f32, DevicePixel>,
+
+    /// The color scheme used by the `<iframe>` element that this viewport is for. This is
+    /// `None` for a `WebView` or when that element has not been laid out yet. A `Document`
+    /// using a different color scheme than its `<iframe>` has an opaque canvas.
+    pub iframe_theme: Option<Theme>,
 }
 
 impl ViewportDetails {

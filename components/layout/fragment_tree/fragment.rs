@@ -7,14 +7,15 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use app_units::Au;
-use atomic_refcell::AtomicRef;
+use atomic_refcell::{AtomicRef, AtomicRefCell};
+use embedder_traits::ViewportDetails;
 use euclid::{Point2D, Rect, Size2D};
 use fonts::{FontRef, ShapedTextSlice};
 use layout_api::BoxAreaType;
 use malloc_size_of_derive::MallocSizeOf;
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
-use servo_base::id::{PipelineId, ScrollTreeNodeId};
+use servo_base::id::{BrowsingContextId, PipelineId, ScrollTreeNodeId};
 use servo_base::print_tree::PrintTree;
 use servo_base::text::Utf32CodeUnits;
 use servo_url::ServoUrl;
@@ -170,7 +171,10 @@ pub(crate) struct ImageFragment {
 pub(crate) struct IFrameFragment {
     pub base: BaseFragment,
     pub style: SharedStyle,
+    pub browsing_context_id: BrowsingContextId,
     pub pipeline_id: PipelineId,
+    /// What the contents of the `<iframe>` were last told about their viewport.
+    pub viewport_details: AtomicRefCell<ViewportDetails>,
 }
 
 impl Fragment {
@@ -449,6 +453,15 @@ impl Fragment {
             Fragment::Float(fragment) => &fragment.style,
         };
         *shared_style.borrow_mut() = new_style.clone();
+
+        // The contents of a replaced element are painted with the style of its box.
+        if let Some(box_fragment) = self.retrieve_box_fragment() {
+            for child in box_fragment.children.iter() {
+                if matches!(child, Fragment::Image(..) | Fragment::IFrame(..)) {
+                    child.repair_style(new_style);
+                }
+            }
+        }
     }
 
     pub(crate) fn retrieve_box_fragment(&self) -> Option<RefOrAtomicRef<'_, Arc<BoxFragment>>> {

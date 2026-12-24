@@ -14,7 +14,7 @@ pub(crate) use clip::ClipId;
 use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Vector2D};
 use fonts::{FontMetrics, ShapedTextSlice, TypographicMode};
 use gradient::WebRenderGradient;
-use layout_api::ReflowStatistics;
+use layout_api::{IFrameSize, IFrameSizes, ReflowStatistics};
 use net_traits::image_cache::PolygonMask;
 use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo, TouchAction};
 use servo_arc::Arc as ServoArc;
@@ -31,6 +31,7 @@ use style::computed_values::border_image_outset::T as BorderImageOutset;
 use style::computed_values::mix_blend_mode::T as ComputedMixBlendMode;
 use style::computed_values::text_decoration_style::T as ComputedTextDecorationStyle;
 use style::computed_values::text_decoration_thickness::T as TextDecorationThickness;
+use style::device::Device;
 use style::dom::OpaqueNode;
 use style::properties::ComputedValues;
 use style::properties::longhands::visibility::computed_value::T as Visibility;
@@ -73,7 +74,7 @@ use crate::geom::{
     AuOrAuto, LengthPercentageOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize,
 };
 use crate::replaced::NaturalSizes;
-use crate::style_ext::{BorderStyleColor, ComputedValuesExt};
+use crate::style_ext::{BorderStyleColor, ComputedValuesExt, used_theme};
 
 mod background;
 mod clip;
@@ -207,6 +208,17 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// The background color used for the shell.
     shell_background_color: AbsoluteColor,
 
+    /// The color to paint beneath the background of the document, or `None` if its canvas is
+    /// transparent.
+    canvas_color: Option<AbsoluteColor>,
+
+    /// The style system's [`Device`], which knows the preferred color scheme.
+    device: &'a Device,
+
+    /// The `<iframe>`s whose contents have to be told about a change of color scheme. This is
+    /// found here rather than in layout, because such a change only causes a repaint.
+    iframe_sizes: &'a mut IFrameSizes,
+
     /// Whether or not the `WebView` this display list is being rendered for has system focus
     /// and is the focused frame in the frame tree.
     frame_focused: bool,
@@ -259,8 +271,10 @@ impl DisplayListBuilder<'_> {
     pub(crate) fn build(
         stacking_context_tree: &mut StackingContextTree,
         fragment_tree: &FragmentTree,
+        canvas_color: Option<AbsoluteColor>,
+        device: &Device,
+        iframe_sizes: &mut IFrameSizes,
         image_resolver: Arc<ImageResolver>,
-        device_pixel_ratio: Scale<f32, StyloCSSPixel, StyloDevicePixel>,
         highlighted_dom_node: Option<OpaqueNode>,
         debug: &DiagnosticsLogging,
         paint_timing_handler: &mut PaintTimingHandler,
@@ -305,12 +319,16 @@ impl DisplayListBuilder<'_> {
             paint_body_background: true,
             clip_map: Default::default(),
             image_resolver,
-            device_pixel_ratio,
+            device_pixel_ratio: device.device_pixel_ratio(),
             paint_timing_handler,
             reflow_statistics,
             largest_contentful_paint_enabled: pref!(largest_contentful_paint_enabled),
             container_timing_enabled: pref!(container_timing_enabled),
             shell_background_color,
+            // An embedder with a transparent shell wants to see through its pages.
+            canvas_color: canvas_color.filter(|_| shell_background_color.alpha >= 1.0),
+            device,
+            iframe_sizes,
             frame_focused,
             glyph_buffer: Vec::new(),
         };
@@ -1077,6 +1095,20 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             return;
         }
 
+        let theme = used_theme(self.device, &style);
+        let mut viewport_details = fragment.viewport_details.borrow_mut();
+        if viewport_details.iframe_theme != Some(theme) {
+            viewport_details.iframe_theme = Some(theme);
+            self.iframe_sizes.insert(
+                fragment.browsing_context_id,
+                IFrameSize {
+                    browsing_context_id: fragment.browsing_context_id,
+                    pipeline_id: fragment.pipeline_id,
+                    viewport_details: *viewport_details,
+                },
+            );
+        }
+
         let rect = fragment
             .base
             .rect()
@@ -1288,6 +1320,10 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         };
         let fragment = fragment.with_style();
 
+        // Until there is something to show, leave the canvas to the shell. This prevents a flash
+        // of the canvas color before a page that is still loading has its own background.
+        let mut canvas_has_content = !fragment.children.is_empty();
+
         let source_style = {
             // > For documents whose root element is an HTML HTML element or an XHTML html element
             // > [HTML]: if the computed value of background-image on the root element is none and its
@@ -1298,6 +1334,9 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             if root_fragment_style.background_is_transparent() {
                 let body_fragment = self.fragment_tree.body_fragment();
                 self.paint_body_background = body_fragment.is_none();
+                if let Some(body_fragment) = &body_fragment {
+                    canvas_has_content = !body_fragment.children.is_empty();
+                }
                 body_fragment
                     .map(|body_fragment| body_fragment.style().clone())
                     .unwrap_or(fragment.style().clone())
@@ -1305,12 +1344,6 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
                 root_fragment_style.clone()
             }
         };
-
-        // This can happen if the root fragment does not have a `<body>` child (either because it is
-        // `display: none` or `display: contents`) or if the `<body>`'s background is transparent.
-        if source_style.background_is_transparent() {
-            return;
-        }
 
         // The painting area is theoretically the infinite 2D plane,
         // but we need a rectangle with finite coordinates.
@@ -1324,8 +1357,24 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             .union(&self.fragment_tree.scrollable_overflow())
             .to_webrender();
 
+        let background_is_transparent = source_style.background_is_transparent();
         let background_color =
             source_style.resolve_color(&source_style.get_background().background_color);
+        if let Some(canvas_color) = self.canvas_color
+            && background_color.alpha < 1.0
+            && (canvas_has_content || !background_is_transparent)
+        {
+            let common = self.common_properties(state, painting_area, &source_style);
+            self.wr()
+                .push_rect(&common, painting_area, rgba(canvas_color));
+        }
+
+        // This can happen if the root fragment does not have a `<body>` child (either because it is
+        // `display: none` or `display: contents`) or if the `<body>`'s background is transparent.
+        if background_is_transparent {
+            return;
+        }
+
         if background_color.alpha > 0.0 {
             let common = self.common_properties(state, painting_area, &source_style);
             let color = rgba(background_color);

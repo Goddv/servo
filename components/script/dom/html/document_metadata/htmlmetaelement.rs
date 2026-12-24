@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::str::FromStr;
 
 use content_security_policy::{Policy, PolicyDisposition, PolicySource};
+use cssparser::Parser;
 use dom_struct::dom_struct;
 use embedder_traits::Theme;
 use html5ever::{LocalName, Prefix, local_name};
@@ -15,8 +16,13 @@ use net_traits::ReferrerPolicy;
 use paint_api::viewport_description::ViewportDescription;
 use script_bindings::dom::UnrootedDom;
 use servo_config::pref;
+use style::parser::Parse;
 use style::str::HTML_SPACE_CHARACTERS;
+use style::stylesheets::{CssRuleType, UrlExtraData};
+use style::values::specified::color::{ColorScheme, ColorSchemeFlags};
+use style_traits::ParsingMode;
 
+use crate::css::css::parser_context_for_document;
 use crate::dom::bindings::codegen::Bindings::HTMLMetaElementBinding::HTMLMetaElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::inheritance::Castable;
@@ -164,9 +170,12 @@ impl HTMLMetaElement {
     /// <https://html.spec.whatwg.org/multipage/#meta-color-scheme>
     fn obtain_page_supported_color_schemes(&self, cx: &mut JSContext) {
         let doc = self.owner_document();
+        let url_data = UrlExtraData(doc.url().get_arc());
+        let context =
+            parser_context_for_document(&doc, CssRuleType::Style, ParsingMode::DEFAULT, &url_data);
         // Step 1. Let candidate elements be the list of all meta elements
         // that meet the following criteria, in tree order:
-        let new_theme = doc
+        let page_color_schemes = doc
             .upcast::<Node>()
             // Do not traverse shadow trees for optimization, which also implies:
             // > the element is in a document tree;
@@ -190,17 +199,27 @@ impl HTMLMetaElement {
                 // component values given the value of element's content attribute.
                 // Step 2.2. If parsed is a valid CSS 'color-scheme' property value,
                 // then return parsed.
-                // TODO: Allow for more different themes than the ones that embedders can set
-                if content.eq_ignore_ascii_case("dark") {
-                    Some(Theme::Dark)
-                } else if content.eq_ignore_ascii_case("light") {
-                    Some(Theme::Light)
-                } else {
-                    // Step 3. Return null.
-                    None
-                }
-            });
+                Parser::new(&content)
+                    .parse_entirely(|input| ColorScheme::parse(&context, input))
+                    .ok()
+                    .map(|color_scheme| color_scheme.bits)
+            })
+            // Step 3. Return null.
+            .unwrap_or(ColorSchemeFlags::empty());
 
+        // Other documents share the `Window` of the one that created them.
+        if doc.has_browsing_context() {
+            doc.window().set_page_color_schemes(page_color_schemes);
+        }
+
+        // A page that supports a single color scheme is also given that one as its preference.
+        let supports_light = page_color_schemes.contains(ColorSchemeFlags::LIGHT);
+        let supports_dark = page_color_schemes.contains(ColorSchemeFlags::DARK);
+        let new_theme = match (supports_light, supports_dark) {
+            (true, false) => Some(Theme::Light),
+            (false, true) => Some(Theme::Dark),
+            _ => None,
+        };
         doc.set_theme(new_theme);
     }
 

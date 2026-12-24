@@ -294,6 +294,7 @@ impl WebView {
             size: scaled_viewport_size / Scale::new(1.0),
             hidpi_scale_factor: Scale::new(inner.hidpi_scale_factor.0),
             device_size,
+            iframe_theme: None,
         }
     }
 

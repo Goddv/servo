@@ -56,6 +56,7 @@ use servo_config::opts::{self, DiagnosticsLogging, DiagnosticsLoggingOption};
 use servo_config::pref;
 use servo_url::ServoUrl;
 use style::animation::DocumentAnimationSet;
+use style::color::AbsoluteColor;
 use style::context::{
     QuirksMode, RegisteredSpeculativePainter, RegisteredSpeculativePainters, SharedStyleContext,
 };
@@ -81,6 +82,7 @@ use style::traversal::DomTraversal;
 use style::traversal_flags::TraversalFlags;
 use style::values::computed::font::GenericFontFamily;
 use style::values::computed::{CSSPixelLength, ContainerType, FontSize, Length, NonNegativeLength};
+use style::values::specified::color::ColorSchemeFlags;
 use style::values::specified::font::{KeywordInfo, QueryFontMetricsFlags};
 use style::{Zero, driver};
 use style_traits::{CSSPixel, SpeculativePainter};
@@ -105,6 +107,7 @@ use crate::query::{
     process_scroll_container_query,
 };
 use crate::selection::PositionInInlineFormattingContext;
+use crate::style_ext::used_theme;
 use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
 use crate::{BoxTree, FragmentTree, relative_selectors};
 
@@ -150,6 +153,9 @@ pub struct LayoutThread {
 
     /// Is the current reflow of an iframe, as opposed to a root window?
     is_iframe: bool,
+
+    /// The color scheme used by the `<iframe>` element that contains this document, if any.
+    iframe_theme: Option<Theme>,
 
     /// The channel on which messages can be sent to the time profiler.
     time_profiler_chan: profile_time::ProfilerChan,
@@ -303,13 +309,28 @@ impl Layout for LayoutThread {
         true
     }
 
+    fn set_page_color_schemes(&mut self, page_color_schemes: ColorSchemeFlags) -> bool {
+        let device = self.stylist.device_mut();
+        if page_color_schemes == device.page_color_schemes() {
+            return false;
+        }
+
+        device.set_page_color_schemes(page_color_schemes);
+        self.device_has_changed = true;
+        true
+    }
+
     fn set_viewport_details(&mut self, viewport_details: ViewportDetails) -> bool {
+        let iframe_theme_changed = self.iframe_theme != viewport_details.iframe_theme;
+        self.iframe_theme = viewport_details.iframe_theme;
+
         let device = self.stylist.device_mut();
         let device_pixel_ratio = Scale::new(viewport_details.hidpi_scale_factor.get());
         let device_size = viewport_details.device_size.cast_unit();
         if device.viewport_size() == viewport_details.size
             && device.device_pixel_ratio() == device_pixel_ratio
             && device.device_size() == device_size
+            && !iframe_theme_changed
         {
             return false;
         }
@@ -941,6 +962,7 @@ impl LayoutThread {
             webview_id: config.webview_id,
             url: config.url,
             is_iframe: config.is_iframe,
+            iframe_theme: config.viewport_details.iframe_theme,
             time_profiler_chan: config.time_profiler_chan,
             embedder_chan: config.embedder_chan.clone(),
             registered_painters: RegisteredPaintersImpl(Default::default()),
@@ -1184,7 +1206,7 @@ impl LayoutThread {
                 animation_timeline_value: reflow_request.animation_timeline_value,
             });
 
-            let (mut reflow_phases_run, iframe_sizes, changed_web_fonts) = self
+            let (mut reflow_phases_run, mut iframe_sizes, changed_web_fonts) = self
                 .restyle_and_build_trees(
                     &mut reflow_request,
                     document,
@@ -1196,7 +1218,12 @@ impl LayoutThread {
             if self.build_stacking_context_tree_for_reflow(&reflow_request) {
                 reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
             }
-            if self.build_display_list(&reflow_request, &image_resolver, &mut reflow_statistics) {
+            if self.build_display_list(
+                &reflow_request,
+                &image_resolver,
+                &mut iframe_sizes,
+                &mut reflow_statistics,
+            ) {
                 reflow_phases_run.insert(ReflowPhasesRun::BuiltDisplayList);
             }
             if self.handle_update_scroll_node_request(&reflow_request) {
@@ -1445,8 +1472,10 @@ impl LayoutThread {
         };
         // Relative selector invalidation may have dirtied elements outside of the
         // subtree of the dirty root, in which case the traversal must start from the
-        // root of the document.
-        if style_root != dangerous_root_element && dangerous_root_element.has_dirty_descendants() {
+        // root of the document. A change to the device affects the whole document as well.
+        if style_root != dangerous_root_element
+            && (device_has_changed || dangerous_root_element.has_dirty_descendants())
+        {
             relative_selectors::note_dirty_ancestors(style_root);
             style_root = dangerous_root_element;
         }
@@ -1709,6 +1738,7 @@ impl LayoutThread {
         &self,
         reflow_request: &ReflowRequest,
         image_resolver: &Arc<ImageResolver>,
+        iframe_sizes: &mut IFrameSizes,
         reflow_statistics: &mut ReflowStatistics,
     ) -> bool {
         if !ReflowPhases::necessary(&reflow_request.reflow_goal)
@@ -1753,8 +1783,10 @@ impl LayoutThread {
         let built_display_list = DisplayListBuilder::build(
             stacking_context_tree,
             fragment_tree,
+            self.canvas_color(fragment_tree),
+            self.device(),
+            iframe_sizes,
             image_resolver.clone(),
-            self.device().device_pixel_ratio(),
             reflow_request.highlighted_dom_node,
             &self.debug,
             paint_timing_handler,
@@ -1842,6 +1874,28 @@ impl LayoutThread {
         } else {
             false
         }
+    }
+
+    /// The color to paint beneath the background of this document, or `None` if its canvas
+    /// is transparent.
+    ///
+    /// <https://drafts.csswg.org/css-color-adjust/#color-scheme-effect>
+    fn canvas_color(&self, fragment_tree: &FragmentTree) -> Option<AbsoluteColor> {
+        let root_fragment = fragment_tree.root_box_fragment()?;
+        let style = root_fragment.style();
+        // The canvas of an `<iframe>` is only opaque if its color scheme differs from that of
+        // the `<iframe>` element, as its text might not be readable on what is behind it.
+        if self.is_iframe
+            && self
+                .iframe_theme
+                .is_none_or(|iframe_theme| iframe_theme == used_theme(self.device(), &style))
+        {
+            return None;
+        }
+        Some(
+            self.device()
+                .canvas_color(style.get_inherited_ui().color_scheme.bits),
+        )
     }
 
     /// Returns profiling information which is passed to the time profiler.

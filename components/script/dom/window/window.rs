@@ -106,6 +106,7 @@ use style::properties::style_structs::Font;
 use style::selector_parser::{PseudoElement, SelectorParser};
 use style::str::HTML_SPACE_CHARACTERS;
 use style::stylesheets::{Origin as StyleOrigin, UrlExtraData};
+use style::values::specified::color::ColorSchemeFlags;
 use style_traits::CSSPixel;
 use stylo_atoms::Atom;
 use time::Duration as TimeDuration;
@@ -3745,6 +3746,14 @@ impl Window {
         // The change in `prefers-color-scheme` may flip `MediaQueryList`
         // results so we flag the next "update the rendering" turn to re-evaluate them.
         self.pending_media_query_evaluation.set(true);
+    }
+
+    /// Set the color schemes that the page supports, restyling it if they changed.
+    pub(crate) fn set_page_color_schemes(&self, page_color_schemes: ColorSchemeFlags) {
+        if self.layout_mut().set_page_color_schemes(page_color_schemes) {
+            self.Document()
+                .add_restyle_reason(RestyleReason::ThemeChanged);
+        }
     }
 
     /// Returns true and clears the flag if a media-feature change has

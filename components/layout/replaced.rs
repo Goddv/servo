@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use app_units::{Au, MAX_AU};
+use atomic_refcell::AtomicRefCell;
 use data_url::DataUrl;
 use embedder_traits::ViewportDetails;
 use euclid::{Scale, Size2D};
@@ -48,7 +49,7 @@ use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBox
 use crate::sizing::{
     ComputeInlineContentSizes, InlineContentSizesResult, LazySize, SizeConstraint,
 };
-use crate::style_ext::{AspectRatio, Clamp, ComputedValuesExt, LayoutStyle};
+use crate::style_ext::{AspectRatio, Clamp, ComputedValuesExt, LayoutStyle, used_theme};
 
 #[derive(Debug, MallocSizeOf)]
 pub(crate) struct ReplacedContents {
@@ -602,23 +603,31 @@ impl ReplacedContents {
                 let size = Size2D::new(rect.size.width.to_f32_px(), rect.size.height.to_f32_px());
                 let hidpi_scale_factor = layout_context.style_context.device_pixel_ratio();
 
+                let viewport_details = ViewportDetails {
+                    size,
+                    hidpi_scale_factor: Scale::new(hidpi_scale_factor.0),
+                    device_size: layout_context.device_size.cast_unit(),
+                    iframe_theme: Some(used_theme(
+                        layout_context.style_context.stylist.device(),
+                        style,
+                    )),
+                };
+
                 layout_context.iframe_sizes.lock().insert(
                     iframe.browsing_context_id,
                     IFrameSize {
                         browsing_context_id: iframe.browsing_context_id,
                         pipeline_id: iframe.pipeline_id,
-                        viewport_details: ViewportDetails {
-                            size,
-                            hidpi_scale_factor: Scale::new(hidpi_scale_factor.0),
-                            device_size: layout_context.device_size.cast_unit(),
-                        },
+                        viewport_details,
                     },
                 );
                 vec![FragmentAndLogicalRect::new(
                     Fragment::IFrame(Arc::new(IFrameFragment {
                         base,
                         style: style.clone().into(),
+                        browsing_context_id: iframe.browsing_context_id,
                         pipeline_id: iframe.pipeline_id,
+                        viewport_details: AtomicRefCell::new(viewport_details),
                     })),
                     logical_rect(rect),
                 )]
