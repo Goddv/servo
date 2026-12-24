@@ -1985,7 +1985,15 @@ where
                 self.handle_activate_document_msg(webview_id, source_pipeline_id);
             },
             ScriptToConstellationMessage::TopLevelHeadParsed => {
-                if self.is_top_level_pipeline_in_webview(webview_id, source_pipeline_id) {
+                // A `<body>` can also be inserted once the page has loaded, for instance by
+                // script that replaces it or that parses another document in the same `Window`.
+                let is_loading = self
+                    .webviews
+                    .get(&webview_id)
+                    .is_some_and(|webview| webview.load_status() == LoadStatus::Started);
+                if is_loading &&
+                    self.is_top_level_pipeline_in_webview(webview_id, source_pipeline_id)
+                {
                     self.set_webview_load_status(webview_id, LoadStatus::HeadParsed);
                 }
             },
