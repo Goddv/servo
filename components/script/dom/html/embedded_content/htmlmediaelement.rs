@@ -2489,6 +2489,14 @@ impl HTMLMediaElement {
             return;
         }
 
+        // The player's last position update may fall short of the end, for example
+        // when an Opus frame ends between milliseconds. Once the player reports
+        // end of stream, use the actual end for the final cues and events.
+        let duration = self.Duration();
+        if duration.is_finite() && self.current_playback_position.get() < duration {
+            self.playback_position_changed(cx, duration);
+        }
+
         // Step 2. As defined above, the ended IDL attribute starts returning true once the event
         // loop returns to step 1.
 

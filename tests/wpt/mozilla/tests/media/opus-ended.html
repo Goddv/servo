@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Playback ends at the full duration of an Opus stream</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/media.html#reaches-the-end">
+<meta name="timeout" content="long">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<video muted></video>
+<script>
+promise_test(async t => {
+  const type = 'audio/webm; codecs="opus"';
+  assert_implements_optional(window.MediaSource && MediaSource.isTypeSupported(type),
+                             "Opus in WebM through Media Source Extensions");
+
+  // Five seconds of silence. The final packet ends between whole milliseconds.
+  // ffmpeg -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=48000:d=5 \
+  //   -c:a libopus -b:a 64k -f webm -live 1 -cluster_time_limit 750 silence-opus.webm
+  const response = await fetch("support/silence-opus.webm");
+  assert_true(response.ok);
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const video = document.querySelector("video");
+  const source = new MediaSource();
+  const url = URL.createObjectURL(source);
+  t.add_cleanup(() => {
+    video.removeAttribute("src");
+    video.load();
+    URL.revokeObjectURL(url);
+  });
+  const once = (target, event) =>
+    new Promise(resolve => target.addEventListener(event, resolve, {once: true}));
+  const opened = once(source, "sourceopen");
+  video.src = url;
+  await opened;
+  source.duration = 5;
+  const buffer = source.addSourceBuffer(type);
+  // Append the initialization segment and then one WebM cluster at a time.
+  let start = 0;
+  for (const end of [461, 803, 1146, 1489, 1832, 2175, 2518, bytes.length]) {
+    const appended = once(buffer, "updateend");
+    buffer.appendBuffer(bytes.subarray(start, end));
+    await appended;
+    start = end;
+  }
+  source.endOfStream();
+  const events = [];
+  for (const event of ["pause", "ended"]) {
+    video.addEventListener(event, () => events.push(event));
+  }
+  const ended = once(video, "ended");
+  await video.play();
+  await ended;
+  assert_true(video.ended, "ended is true when the event fires");
+  assert_true(video.paused, "playback has paused");
+  assert_equals(video.currentTime, video.duration, "position includes the last fraction of a millisecond");
+  assert_array_equals(events, ["pause", "ended"]);
+}, "End of stream updates the position before pause and ended");
+</script>
