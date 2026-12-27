@@ -725,8 +725,15 @@ impl ServiceWorkerGlobalScopeMethods<crate::DomTypeHolder> for ServiceWorkerGlob
         // > getting the service worker registration object representing
         // > this’s service worker’s containing service worker registration
         // > in this’s relevant settings object.
+        let global = self.upcast::<GlobalScope>();
+        // This global does not know the registration's workers, so an object that
+        // `navigator.serviceWorker` made earlier keeps the ones it was given.
+        if let Some(registration) = global.existing_serviceworker_registration(self.registration_id)
+        {
+            return registration;
+        }
         let scope_url = self.scope_url();
-        self.upcast::<GlobalScope>().get_serviceworker_registration(
+        global.get_serviceworker_registration(
             cx,
             &scope_url, // Pass in dummy value as `script_url` which is actually unused
             &scope_url,

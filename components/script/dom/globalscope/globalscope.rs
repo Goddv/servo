@@ -560,6 +560,17 @@ impl GlobalScope {
         }
     }
 
+    /// The object for a registration, if this global has one already.
+    pub(crate) fn existing_serviceworker_registration(
+        &self,
+        registration_id: ServiceWorkerRegistrationId,
+    ) -> Option<DomRoot<ServiceWorkerRegistration>> {
+        self.registration_map
+            .borrow()
+            .get(&registration_id)
+            .map(|registration| DomRoot::from_ref(&**registration))
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#get-the-service-worker-registration-object>
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn get_serviceworker_registration(
@@ -577,12 +588,7 @@ impl GlobalScope {
         };
 
         // Step 1
-        let existing = self
-            .registration_map
-            .borrow()
-            .get(&registration_id)
-            .map(|registration| DomRoot::from_ref(&**registration));
-        if let Some(registration) = existing {
+        if let Some(registration) = self.existing_serviceworker_registration(registration_id) {
             // Note: update registration state tasks are not queued yet, so bring the
             // existing object up to date with the workers the manager reported.
             let installing = worker(cx, installing_worker);
