@@ -5,14 +5,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use embedder_traits::resources::ResourceBytes;
 use malloc_size_of_derive::MallocSizeOf;
 use net::image_cache::ImageCacheFactoryImpl;
 use net_traits::image_cache::{
     FontResolver, ImageCache, ImageCacheFactory, ImageCacheResponseMessage, ImageCacheResult,
     ImageLoadListener, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
-    PendingImageResponse, RasterizationResult,
+    PendingImageResponse, RasterizationResult, VectorImageNaturalSizes,
 };
 use net_traits::request::RequestId;
 use net_traits::{
@@ -604,6 +604,95 @@ fn test_svg_rasterization() {
 
     let size = webrender_api::units::DeviceIntSize::new(100, 100);
     cache.rasterize_vector_image(vec_img.id, size, None);
+}
+
+fn svg_natural_sizes(root_attributes: &str) -> VectorImageNaturalSizes {
+    let (cache, key_receiver) = create_test_image_cache();
+    let url = ServoUrl::parse("http://example.com/image.svg").unwrap();
+    let origin = mock_origin();
+
+    let id = match cache.get_cached_image_status(url.clone(), &origin, None) {
+        ImageCacheResult::ReadyForRequest(id) => id,
+        _ => panic!("Expected ReadyForRequest"),
+    };
+    let (sender, receiver) = unbounded();
+    cache.add_listener(create_test_listener(id, sender));
+
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" {root_attributes}><path d="M0 0H30V20z"/></svg>"#
+    );
+    for message in [
+        FetchResponseMsg::ProcessResponse(
+            create_request_id(),
+            Ok(create_test_metadata(Some(mime::IMAGE_SVG))),
+        ),
+        FetchResponseMsg::ProcessResponseChunk(create_request_id(), svg.into_bytes().into()),
+        FetchResponseMsg::ProcessResponseEOF(create_request_id(), Ok(()), create_timing()),
+    ] {
+        cache.notify_pending_response(id, message);
+    }
+
+    loop {
+        handle_pending_key_requests(&cache, &key_receiver);
+        match receiver.recv_timeout(Duration::from_millis(10)) {
+            Ok(ImageResponse::Loaded(net_traits::image_cache::Image::Vector(image), _)) => {
+                return image.natural_sizes;
+            },
+            Ok(ImageResponse::FailedToLoadOrDecode) => panic!("Invalid SVG: {root_attributes}"),
+            Err(RecvTimeoutError::Disconnected) => panic!("No response: {root_attributes}"),
+            _ => {},
+        }
+    }
+}
+
+#[test]
+fn test_svg_natural_sizes() {
+    let sizes = |width, height, ratio| VectorImageNaturalSizes {
+        width,
+        height,
+        ratio,
+    };
+
+    for (root_attributes, expected) in [
+        // A dimension that is missing, a percentage or invalid is not a natural dimension.
+        (r#"viewBox="0 0 30 20""#, sizes(None, None, 1.5)),
+        (r#"viewBox="0,0,1.5,1""#, sizes(None, None, 1.5)),
+        (
+            r#"width="100%" height="100%" viewBox="0 0 30 20""#,
+            sizes(None, None, 1.5),
+        ),
+        (
+            r#"width="auto" viewBox="0 0 30 20""#,
+            sizes(None, None, 1.5),
+        ),
+        (
+            r#"width="60" viewBox="0 0 30 20""#,
+            sizes(Some(60.), None, 1.5),
+        ),
+        (
+            r#"height="60px" viewBox="0 0 30 20""#,
+            sizes(None, Some(60.), 1.5),
+        ),
+        // An invalid `viewBox` is ignored.
+        (r#"viewBox="0 0 30 20 1""#, sizes(Some(30.), Some(20.), 1.5)),
+        // The width and the height decide the ratio over the `viewBox`.
+        (
+            r#"width="60" height="30" viewBox="0 0 30 20""#,
+            sizes(Some(60.), Some(30.), 2.),
+        ),
+        // The image cache cannot resize these without distorting them.
+        (r#""#, sizes(Some(30.), Some(20.), 1.5)),
+        (
+            r#"width="60" height="100%" viewBox="0 0 30 20""#,
+            sizes(Some(60.), Some(20.), 3.),
+        ),
+    ] {
+        assert_eq!(
+            svg_natural_sizes(root_attributes),
+            expected,
+            "{root_attributes}"
+        );
+    }
 }
 
 #[test]

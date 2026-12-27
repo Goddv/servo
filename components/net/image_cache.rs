@@ -20,7 +20,7 @@ use net_traits::image_cache::{
     FontResolver, Image, ImageCache, ImageCacheFactory, ImageCacheResponseCallback,
     ImageCacheResponseMessage, ImageCacheResult, ImageLoadListener, ImageOrMetadataAvailable,
     ImageResponse, PendingImageId, PolygonMask, RasterizationCompleteResponse, RasterizationResult,
-    VectorImage,
+    VectorImage, VectorImageNaturalSizes,
 };
 use net_traits::request::CorsSettings;
 use net_traits::{FetchResponseMsg, Metadata, NetworkError};
@@ -33,7 +33,7 @@ use pixels::{
 use profile_traits::mem::{Report, ReportKind};
 use profile_traits::path;
 use resvg::tiny_skia;
-use resvg::usvg::{self};
+use resvg::usvg::{self, roxmltree};
 use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::GenericSharedMemory;
@@ -74,6 +74,9 @@ pub fn should_panic_hook_suppress_termination() -> bool {
 // something of higher resolution.
 const FALLBACK_RIPPY: &[u8] = include_bytes!("resources/rippy.png");
 
+/// The bytes that every gzip file, and so every SVGZ image, starts with.
+const GZIP_MAGIC_NUMBER: [u8; 2] = [0x1f, 0x8b];
+
 /// The current SVG stack relies on `resvg` to provide the natural dimensions of
 /// the SVG, which it automatically infers from the width/height/viewBox properties
 /// of the SVG. Since these can be arbitrarily large, this can cause us to allocate
@@ -101,7 +104,7 @@ fn parse_svg_document_in_memory(
     bytes: &[u8],
     usvg_options: Arc<usvg::Options>,
     font_resolver: Arc<dyn FontResolver>,
-) -> Result<usvg::Tree, &'static str> {
+) -> Result<(usvg::Tree, VectorImageNaturalSizes), &'static str> {
     let image_string_href_resolver =
         Box::new(move |_: &str, _: &usvg::Options, _: &usvg::Resolvers| {
             // Do not try to load `href` in <image> as local file path.
@@ -115,11 +118,87 @@ fn parse_svg_document_in_memory(
         font: font_resolver.as_ref(),
     };
 
-    usvg::Tree::from_data(bytes, &usvg_options, &resolvers)
-        .inspect_err(|error| {
+    // This is `usvg::Tree::from_data()`, but it keeps the XML document around, because the
+    // tree does not tell which dimensions the root element has.
+    let parse = || {
+        let decompressed_bytes;
+        let bytes: &[u8] = if bytes.starts_with(&GZIP_MAGIC_NUMBER) {
+            decompressed_bytes = usvg::decompress_svgz(bytes)?;
+            &decompressed_bytes
+        } else {
+            bytes
+        };
+        let text = std::str::from_utf8(bytes).map_err(|_| usvg::Error::NotAnUtf8Str)?;
+        let xml_options = roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        };
+        let document = roxmltree::Document::parse_with_options(text, xml_options)
+            .map_err(usvg::Error::ParsingFailed)?;
+        let tree = usvg::Tree::from_xmltree(&document, &usvg_options, &resolvers)?;
+        let natural_sizes = svg_natural_sizes(document.root_element(), tree.size());
+        Ok((tree, natural_sizes))
+    };
+
+    parse()
+        .inspect_err(|error: &usvg::Error| {
             warn!("Error when parsing SVG data: {error}");
         })
         .map_err(|_| "Not a valid SVG document")
+}
+
+/// The natural dimensions of an SVG document with the given root element, which `usvg` has
+/// laid out at `size`.
+///
+/// `usvg` gives every document a size: it takes a `width` or `height` that is missing or a
+/// percentage from the `viewBox`. For CSS the document does not have that dimension, only
+/// an aspect ratio.
+///
+/// <https://svgwg.org/svg2-draft/coords.html#SizingSVGInCSS>
+fn svg_natural_sizes(root: roxmltree::Node, size: usvg::Size) -> VectorImageNaturalSizes {
+    let ratio = size.width() / size.height();
+    // The image is rasterized by stretching what `usvg` has laid out. That only gives the
+    // right result at another size if the layout has the shape of the `viewBox`, so a
+    // document without a `viewBox`, or with percentages that change its shape, keeps the
+    // size from `usvg`.
+    let can_be_resized = root
+        .attribute("viewBox")
+        .and_then(svg_view_box_ratio)
+        .is_some_and(|view_box_ratio| (view_box_ratio / ratio - 1.0).abs() < 0.001);
+    let has_length = |name| {
+        let value = root.attribute(name);
+        value.is_some_and(is_non_percentage_svg_length)
+    };
+
+    VectorImageNaturalSizes {
+        width: (!can_be_resized || has_length("width")).then_some(size.width()),
+        height: (!can_be_resized || has_length("height")).then_some(size.height()),
+        ratio,
+    }
+}
+
+/// The width of a `viewBox` divided by its height, if it is valid.
+fn svg_view_box_ratio(view_box: &str) -> Option<f32> {
+    let mut numbers = view_box
+        .split(|character: char| character == ',' || character.is_ascii_whitespace())
+        .filter(|number| !number.is_empty())
+        .map(|number| number.parse::<f32>().ok());
+    let mut next_number = || numbers.next().flatten();
+    let (_x, _y) = (next_number()?, next_number()?);
+    let (width, height) = (next_number()?, next_number()?);
+    (width > 0.0 && height > 0.0 && numbers.next().is_none()).then_some(width / height)
+}
+
+/// Whether `value` is a length that `usvg` accepts, other than a percentage. `usvg` treats an
+/// invalid value, such as `auto`, as a missing one.
+fn is_non_percentage_svg_length(value: &str) -> bool {
+    let value = value.trim_ascii();
+    let number = value.trim_end_matches(|character: char| character.is_ascii_alphabetic());
+    let unit = &value[number.len()..];
+    matches!(
+        unit,
+        "" | "em" | "ex" | "px" | "in" | "cm" | "mm" | "pt" | "pc"
+    ) && number.parse::<f32>().is_ok()
 }
 
 fn decode_bytes_sync(
@@ -142,9 +221,10 @@ fn decode_bytes_sync(
     let image = if is_svg_document {
         parse_svg_document_in_memory(bytes, usvg_options, font_resolver)
             .ok()
-            .map(|svg_tree| {
+            .map(|(svg_tree, natural_sizes)| {
                 RasterOrVectorImage::Vector(VectorImageData {
                     svg_tree: Arc::new(svg_tree),
+                    natural_sizes,
                     cors_status: cors,
                 })
             })
@@ -280,6 +360,7 @@ impl CompletedLoad {
 struct VectorImageData {
     #[conditional_malloc_size_of]
     svg_tree: Arc<usvg::Tree>,
+    natural_sizes: VectorImageNaturalSizes,
     cors_status: CorsStatus,
 }
 
@@ -775,6 +856,7 @@ impl ImageCacheStore {
                     id: key,
                     svg_id: None,
                     metadata,
+                    natural_sizes: vector_image.natural_sizes,
                     cors_status: vector_image.cors_status,
                     load_time: pending_load.response_end,
                 };
@@ -1187,8 +1269,9 @@ impl ImageCache for ImageCacheImpl {
             return RasterizationResult::Image(result);
         }
 
-        let natural_size = vector_image.svg_tree.size().to_int_size();
+        let natural_size = vector_image.svg_tree.size();
         let natural_tinyskia_size = {
+            let natural_size = natural_size.to_int_size();
             let width = natural_size.width().min(MAX_SVG_PIXMAP_DIMENSION);
             let height = natural_size.height().min(MAX_SVG_PIXMAP_DIMENSION);
             tiny_skia::IntSize::from_wh(width, height)
@@ -1229,8 +1312,8 @@ impl ImageCache for ImageCacheImpl {
         let store = self.store.clone();
         self.thread_pool.spawn(move || {
             let transform = tiny_skia::Transform::from_scale(
-                tinyskia_requested_size.width() as f32 / natural_size.width() as f32,
-                tinyskia_requested_size.height() as f32 / natural_size.height() as f32,
+                tinyskia_requested_size.width() as f32 / natural_size.width(),
+                tinyskia_requested_size.height() as f32 / natural_size.height(),
             );
             let mut pixmap = tiny_skia::Pixmap::new(
                 tinyskia_requested_size.width(),
