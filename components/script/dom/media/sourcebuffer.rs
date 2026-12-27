@@ -243,8 +243,8 @@ impl SourceBufferMethods<crate::DomTypeHolder> for SourceBuffer {
 
     fn Abort(&self) -> ErrorResult {
         self.ensure_attached()?;
-        if self.source.ready_state() != ReadyState::Open
-            || self.operation.get() == Some(BufferOperation::Remove)
+        if self.source.ready_state() != ReadyState::Open ||
+            self.operation.get() == Some(BufferOperation::Remove)
         {
             return Err(Error::InvalidState(None));
         }
