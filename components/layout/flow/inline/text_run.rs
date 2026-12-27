@@ -74,8 +74,8 @@ pub(crate) struct FontAndScriptInfo {
 
 impl FontAndScriptInfo {
     /// Creates a minimal [`FontAndScriptInfo`] for a single font, with generic language settings
-    /// and the default shaping configuration. This is only used to generate placeholders for
-    /// text carets on otherwise empty lines.
+    /// and the default shaping configuration. This is only used to shape the ellipsis
+    /// of a clamped line.
     pub(crate) fn simple_for_font(font: FontRef) -> Self {
         Self {
             script: Script::Common,
@@ -309,7 +309,9 @@ impl TextRunSegment {
             ifc.push_shaped_text_slice_to_unbreakable_segment(
                 run.clone(),
                 text_run,
-                &self.info,
+                self.info.font_info.font.clone(),
+                self.info.font_info.bidi_level,
+                self.info.orientation,
                 character_range_start - run_start..new_character_range_end - run_start,
             );
 

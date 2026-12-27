@@ -38,7 +38,6 @@ use servo_constellation_traits::{
 use servo_url::{MutableOrigin, ServoUrl};
 use style::thread_state::{self, ThreadState};
 
-use crate::dom::CookieStore;
 use crate::dom::abstractworker::WorkerScriptMsg;
 use crate::dom::abstractworkerglobalscope::{WorkerEventLoopMethods, run_worker_event_loop};
 use crate::dom::bindings::codegen::Bindings::ClientBinding::FrameType;
@@ -62,6 +61,7 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::extendableevent::ExtendableEvent;
 use crate::dom::extendablemessageevent::ExtendableMessageEvent;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::serviceworker::installevent::InstallEvent;
 use crate::dom::serviceworker::serviceworkerregistration::ServiceWorkerRegistration;
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
@@ -69,6 +69,7 @@ use crate::dom::worker::TrustedWorkerAddress;
 use crate::dom::workerglobalscope::{
     WorkerDebuggerGlobalScope, WorkerDevtoolsControlMsg, WorkerGlobalScope,
 };
+use crate::dom::{CookieStore, EventBubbles, EventCancelable};
 use crate::fetch::fetch::{CspViolationsProcessor, load_whole_resource};
 use crate::messaging::{CommonScriptMsg, ScriptEventLoopSender};
 use crate::realms::enter_auto_realm;
@@ -88,6 +89,10 @@ pub(crate) enum ServiceWorkerScriptMsg {
     WakeUp,
     /// Message to set online state on service worker
     SetNetworkOnlineState(bool),
+    /// Fire the installevent on self
+    InstallEvent,
+    /// Fire the activateevent on self
+    ActivateEvent,
 }
 
 impl QueuedTaskConversion for ServiceWorkerScriptMsg {
@@ -143,6 +148,7 @@ impl QueuedTaskConversion for ServiceWorkerScriptMsg {
 
 /// Messages sent from the owning registration.
 pub(crate) enum ServiceWorkerControlMsg {
+    ServiceWorkerUpdateFound(ServiceWorkerRegistrationId),
     /// Shutdown.
     Exit,
 }
@@ -537,7 +543,6 @@ impl ServiceWorkerGlobalScope {
                         RethrowErrors::No,
                         None, // return_value
                     );
-                    service_worker_global_scope.dispatch_activate(&mut realm);
                 }
 
                 let reporter_name = format!("service-worker-reporter-{}", random::<u64>());
@@ -578,6 +583,12 @@ impl ServiceWorkerGlobalScope {
             MixedMessage::Control(ServiceWorkerControlMsg::Exit) => {
                 return false;
             },
+            MixedMessage::Control(ServiceWorkerControlMsg::ServiceWorkerUpdateFound(
+                registration_id,
+            )) => {
+                self.upcast::<GlobalScope>()
+                    .fire_update_found(cx, registration_id);
+            },
             MixedMessage::Timer => {},
         }
         true
@@ -589,10 +600,8 @@ impl ServiceWorkerGlobalScope {
     }
 
     fn handle_script_event(&self, msg: ServiceWorkerScriptMsg, cx: &mut JSContext) {
-        use self::ServiceWorkerScriptMsg::*;
-
         match msg {
-            CommonWorker(WorkerScriptMsg::DOMMessage(msg)) => {
+            ServiceWorkerScriptMsg::CommonWorker(WorkerScriptMsg::DOMMessage(msg)) => {
                 let scope = self.upcast::<WorkerGlobalScope>();
                 let target = self.upcast();
 
@@ -623,32 +632,60 @@ impl ServiceWorkerGlobalScope {
                     ExtendableMessageEvent::dispatch_error(cx, target, scope.upcast());
                 }
             },
-            CommonWorker(WorkerScriptMsg::Common(msg)) => {
+            ServiceWorkerScriptMsg::CommonWorker(WorkerScriptMsg::Common(msg)) => {
                 self.upcast::<WorkerGlobalScope>().process_event(msg, cx);
             },
-            Response(mediator) => {
+            ServiceWorkerScriptMsg::Response(mediator) => {
                 // TODO XXXcreativcoder This will eventually use a FetchEvent interface to fire event
                 // when we have the Request and Response dom api's implemented
                 // https://w3c.github.io/ServiceWorker/#fetchevent-interface
                 self.upcast::<EventTarget>().fire_event(cx, atom!("fetch"));
                 let _ = mediator.response_chan.send(None);
             },
-            WakeUp => {},
-            SetNetworkOnlineState(online) => {
+            ServiceWorkerScriptMsg::WakeUp => {},
+            ServiceWorkerScriptMsg::SetNetworkOnlineState(online) => {
                 self.upcast::<WorkerGlobalScope>()
                     .set_network_online_state(online);
+            },
+            ServiceWorkerScriptMsg::InstallEvent => {
+                self.dispatch_install_event(cx);
+            },
+            ServiceWorkerScriptMsg::ActivateEvent => {
+                self.dispatch_activate_event(cx);
             },
         }
     }
 
-    pub(crate) fn event_loop_sender(&self) -> ScriptEventLoopSender {
-        ScriptEventLoopSender::ServiceWorker(self.own_sender.clone())
+    /// Step 10.3.1 of <https://www.w3.org/TR/service-workers/#install>
+    fn dispatch_install_event(&self, cx: &mut JSContext) {
+        // Step 10.3.1.1. Let e be the result of creating an event with InstallEvent.
+        // Step 10.3.1.2. Initialize e’s type attribute to install.
+        let event = InstallEvent::new(
+            cx,
+            self,
+            atom!("install"),
+            EventBubbles::DoesNotBubble,
+            EventCancelable::NotCancelable,
+        );
+        // Step 10.3.1.3. Dispatch e at installingWorker’s global object.
+        event.upcast::<Event>().dispatch(cx, self.upcast(), false);
+        // Step 10.3.1.4. WaitForAsynchronousExtensions: Run the following substeps in parallel:
+        // TODO
     }
 
-    fn dispatch_activate(&self, cx: &mut CurrentRealm) {
+    /// Step 10.1.1 of <https://w3c.github.io/ServiceWorker/#activate>
+    fn dispatch_activate_event(&self, cx: &mut JSContext) {
+        // Step 10.1.1.1. Let e be the result of creating an event with ExtendableEvent.
+        // Step 10.1.1.2. Initialize e’s type attribute to activate.
         let event = ExtendableEvent::new(cx, self, atom!("activate"), false, false);
-        let event = (*event).upcast::<Event>();
-        event.dispatch(cx, self.upcast(), false);
+        // Step 10.1.1.3. Dispatch e at activeWorker’s global object.
+        event.upcast::<Event>().dispatch(cx, self.upcast(), false);
+        // Step 10.1.1.4. WaitForAsynchronousExtensions: Wait, in parallel, until e is not active.
+        // TODO
+    }
+
+    pub(crate) fn event_loop_sender(&self) -> ScriptEventLoopSender {
+        ScriptEventLoopSender::ServiceWorker(self.own_sender.clone())
     }
 
     pub(crate) fn scope_url(&self) -> ServoUrl {
@@ -708,6 +745,12 @@ impl ServiceWorkerGlobalScopeMethods<crate::DomTypeHolder> for ServiceWorkerGlob
 
     // https://cookiestore.spec.whatwg.org/#dom-serviceworkerglobalscope-oncookiechange
     event_handler!(cookiechange, GetOncookiechange, SetOncookiechange);
+
+    // https://www.w3.org/TR/service-workers/#dom-serviceworkerglobalscope-oninstall
+    event_handler!(install, GetOninstall, SetOninstall);
+
+    // https://www.w3.org/TR/service-workers/#dom-serviceworkerglobalscope-onactivate
+    event_handler!(activate, GetOnactivate, SetOnactivate);
 }
 
 impl HasOrigin for ServiceWorkerGlobalScope {

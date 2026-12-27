@@ -17,6 +17,7 @@ use crate::dom::bindings::utils::to_frozen_array;
 use crate::dom::navigator::hardware_concurrency;
 use crate::dom::navigatorinfo;
 use crate::dom::permissions::Permissions;
+use crate::dom::serviceworkercontainer::ServiceWorkerContainer;
 use crate::dom::storagemanager::StorageManager;
 use crate::dom::weblocks::lockmanager::LockManager;
 #[cfg(feature = "webgpu")]
@@ -32,6 +33,7 @@ pub(crate) struct WorkerNavigator {
     locks: MutNullableDom<LockManager>,
     #[cfg(feature = "webgpu")]
     gpu: MutNullableDom<GPU>,
+    service_worker: MutNullableDom<ServiceWorkerContainer>,
 }
 
 impl WorkerNavigator {
@@ -43,6 +45,7 @@ impl WorkerNavigator {
             locks: Default::default(),
             #[cfg(feature = "webgpu")]
             gpu: Default::default(),
+            service_worker: Default::default(),
         }
     }
 
@@ -146,5 +149,11 @@ impl WorkerNavigatorMethods<crate::DomTypeHolder> for WorkerNavigator {
     /// <https://w3c.github.io/web-locks/#dom-navigatorlocks-locks>
     fn Locks(&self, cx: &mut JSContext) -> DomRoot<LockManager> {
         self.locks.or_init(|| LockManager::new(cx, &self.global()))
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-attribute>
+    fn ServiceWorker(&self, cx: &mut JSContext) -> DomRoot<ServiceWorkerContainer> {
+        self.service_worker
+            .or_init(|| ServiceWorkerContainer::new(cx, &self.global()))
     }
 }

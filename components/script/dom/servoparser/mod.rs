@@ -44,7 +44,7 @@ use script_bindings::script_runtime::temp_cx;
 use script_traits::DocumentActivity;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_config::pref;
-use servo_constellation_traits::TargetSnapshotParams;
+use servo_constellation_traits::{TargetSnapshotParams, determine_the_origin};
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use style::context::QuirksMode as ServoQuirksMode;
 use style::values::specified::color::ColorSchemeFlags;
@@ -102,7 +102,6 @@ use crate::dom::text::Text;
 use crate::dom::types::{HTMLElement, HTMLMediaElement, HTMLOptionElement};
 use crate::event_loop::document_loader::{DocumentLoader, LoadType};
 use crate::event_loop::script_thread::ScriptThread;
-use crate::navigation::determine_the_origin;
 use crate::realms::enter_auto_realm;
 use crate::runtime::script_runtime::IntroductionType;
 
@@ -1401,26 +1400,18 @@ impl ParserContext {
         meta_result: Result<FetchMetadata, NetworkError>,
     ) {
         let (metadata, mut error) = match meta_result {
-            Ok(meta) => (Some(meta.into()), None),
-            Err(error) => (
-                // Check variant without moving
-                match &error {
-                    NetworkError::LoadCancelled => {
-                        return;
-                    },
-                    _ => {
-                        let mut meta = Metadata::default(self.url.clone());
-                        let mime: Option<Mime> = "text/html".parse().ok();
-                        meta.set_content_type(mime.as_ref());
-                        Some(meta)
-                    },
-                },
-                Some(error),
-            ),
+            Ok(meta) => (meta.into(), None),
+            Err(NetworkError::LoadCancelled) => return,
+            Err(error) => {
+                let mut meta = Metadata::default(self.url.clone());
+                let mime: Option<Mime> = "text/html".parse().ok();
+                meta.set_content_type(mime.as_ref());
+                (meta, Some(error))
+            },
         };
         let content_type: Option<Mime> = metadata
+            .content_type
             .clone()
-            .and_then(|meta| meta.content_type)
             .map(Serde::into_inner)
             .map(Into::into);
 
@@ -1428,27 +1419,17 @@ impl ParserContext {
         // Step 21.9. Set responsePolicyContainer to the result of creating a
         // policy container from a fetch response given response and request's
         // reserved client.
-        let (policy_container, endpoints_list, link_headers, content_language, redirect_taint) =
-            metadata
-                .as_ref()
-                .map(|metadata| {
-                    (
-                        Self::create_policy_container_from_fetch_response(metadata),
-                        ReportingEndpoint::parse_reporting_endpoints_header(
-                            &self.url,
-                            &metadata.headers,
-                        ),
-                        extract_links_from_headers(&metadata.headers),
-                        metadata
-                            .headers
-                            .as_ref()
-                            .and_then(|headers| headers.get("Content-Language"))
-                            .and_then(|header| header.to_str().ok())
-                            .map(|string| string.to_owned()),
-                        metadata.redirect_taint,
-                    )
-                })
-                .unwrap_or_default();
+        let policy_container = Self::create_policy_container_from_fetch_response(&metadata);
+        let endpoints_list =
+            ReportingEndpoint::parse_reporting_endpoints_header(&self.url, &metadata.headers);
+        let link_headers = extract_links_from_headers(&metadata.headers);
+        let content_language = metadata
+            .headers
+            .as_ref()
+            .and_then(|headers| headers.get("Content-Language"))
+            .and_then(|header| header.to_str().ok())
+            .map(|string| string.to_owned());
+        let redirect_taint = metadata.redirect_taint;
 
         // Step 21.10. Set finalSandboxFlags to the union of targetSnapshotParams's
         // sandboxing flags and responsePolicyContainer's CSP list's CSP-derived
@@ -1464,7 +1445,7 @@ impl ParserContext {
         // given response's URL, finalSandboxFlags, and entry's document state's
         // initiator origin.
         let origin = determine_the_origin(
-            metadata.as_ref().map(|metadata| &metadata.final_url),
+            Some(&metadata.final_url),
             final_sandboxing_flag_set,
             self.source_origin.clone(),
         );
@@ -1473,7 +1454,7 @@ impl ParserContext {
             cx,
             self.webview_id,
             self.pipeline_id,
-            metadata.as_ref(),
+            &metadata,
             origin.clone(),
             self.navigation_params.inherited_cookie_url.clone(),
         ) else {
@@ -1519,9 +1500,7 @@ impl ParserContext {
             window,
             policy_container.csp_list.as_ref(),
             &origin,
-            metadata
-                .as_ref()
-                .and_then(|metadata| metadata.headers.as_ref()),
+            metadata.headers.as_ref(),
         ) {
             // Step 4.1. Set entry's document state's document to the result of creating a document for inline content
             // that doesn't have a DOM, given navigable, null, navTimingType, and userInvolvement.
