@@ -43,6 +43,12 @@ impl Drop for EventRegistration {
     }
 }
 
+#[derive(Clone, Copy, JSTraceable, MallocSizeOf, PartialEq)]
+enum BufferOperation {
+    Append,
+    Remove,
+}
+
 #[dom_struct]
 pub(crate) struct SourceBuffer {
     eventtarget: EventTarget,
@@ -53,7 +59,8 @@ pub(crate) struct SourceBuffer {
     #[no_trace]
     #[ignore_malloc_size_of = "Fixed-size identifier"]
     _registration: EventRegistration,
-    updating: Cell<bool>,
+    operation: Cell<Option<BufferOperation>>,
+    pending_aborts: Cell<usize>,
 }
 
 impl SourceBuffer {
@@ -71,7 +78,8 @@ impl SourceBuffer {
                 source: Dom::from_ref(source),
                 backend,
                 _registration: EventRegistration(id),
-                updating: Cell::new(false),
+                operation: Cell::new(None),
+                pending_aborts: Cell::new(0),
             }),
             &*global,
             None,
@@ -99,10 +107,25 @@ impl SourceBuffer {
     }
 
     pub(crate) fn is_updating(&self) -> bool {
-        self.updating.get()
+        self.operation.get().is_some()
     }
 
     fn dispatch_event(&self, cx: &mut JSContext, event: SourceBufferEvent) {
+        // Backend events arrive in order, even when an append completed before
+        // abort() but its event is still queued. Deliver one abort in place of
+        // that result and leave the following operation alone. The backend
+        // already queues exactly one updateend after each result.
+        let event = match event {
+            SourceBufferEvent::UpdateStart | SourceBufferEvent::UpdateEnd => event,
+            _ if self.pending_aborts.get() > 0 => {
+                self.pending_aborts.set(self.pending_aborts.get() - 1);
+                SourceBufferEvent::Abort
+            },
+            _ => {
+                self.operation.set(None);
+                event
+            },
+        };
         let name = match event {
             SourceBufferEvent::UpdateStart => Atom::from("updatestart"),
             SourceBufferEvent::Update => Atom::from("update"),
@@ -110,12 +133,6 @@ impl SourceBuffer {
             SourceBufferEvent::Abort => Atom::from("abort"),
             SourceBufferEvent::Error => Atom::from("error"),
         };
-        if matches!(
-            event,
-            SourceBufferEvent::Update | SourceBufferEvent::Abort | SourceBufferEvent::Error
-        ) {
-            self.updating.set(false);
-        }
         if matches!(event, SourceBufferEvent::Update) {
             self.source.refresh_active_buffers();
         }
@@ -219,17 +236,24 @@ impl SourceBufferMethods<crate::DomTypeHolder> for SourceBuffer {
         .ok_or_else(|| Error::Type(cformat!("Cannot append a detached buffer")))?;
         let state = self.source.ready_state();
         self.backend.append(bytes).map_err(dom_error)?;
-        self.updating.set(true);
+        self.operation.set(Some(BufferOperation::Append));
         self.source.update_after_buffer_operation(state);
         Ok(())
     }
 
     fn Abort(&self) -> ErrorResult {
         self.ensure_attached()?;
-        if self.source.ready_state() != ReadyState::Open {
+        if self.source.ready_state() != ReadyState::Open
+            || self.operation.get() == Some(BufferOperation::Remove)
+        {
             return Err(Error::InvalidState(None));
         }
-        self.backend.abort().map_err(dom_error)
+        self.backend.abort().map_err(dom_error)?;
+        // A new append is allowed before the abort event reaches the page.
+        if self.operation.take().is_some() {
+            self.pending_aborts.set(self.pending_aborts.get() + 1);
+        }
+        Ok(())
     }
 
     fn Remove(&self, start: Finite<f64>, end: f64) -> ErrorResult {
@@ -239,7 +263,7 @@ impl SourceBufferMethods<crate::DomTypeHolder> for SourceBuffer {
         }
         let state = self.source.ready_state();
         self.backend.remove(*start..end).map_err(dom_error)?;
-        self.updating.set(true);
+        self.operation.set(Some(BufferOperation::Remove));
         self.source.update_after_buffer_operation(state);
         Ok(())
     }

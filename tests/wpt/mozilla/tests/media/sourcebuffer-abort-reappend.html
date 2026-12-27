@@ -1,0 +1,54 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>A new append can start before the abort event</title>
+<link rel="help" href="https://www.w3.org/TR/media-source-2/#dom-sourcebuffer-abort">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<video muted></video>
+<script>
+promise_test(async t => {
+  const type = 'audio/webm; codecs="opus"';
+  assert_implements_optional(window.MediaSource && MediaSource.isTypeSupported(type),
+                             "Opus in WebM through Media Source Extensions");
+  const response = await fetch("support/silence-opus.webm");
+  assert_true(response.ok);
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const video = document.querySelector("video");
+  const source = new MediaSource();
+  const url = URL.createObjectURL(source);
+  t.add_cleanup(() => {
+    video.removeAttribute("src");
+    video.load();
+    URL.revokeObjectURL(url);
+  });
+  const opened = new Promise(resolve => source.onsourceopen = resolve);
+  video.src = url;
+  await opened;
+  const buffer = source.addSourceBuffer(type);
+  // Append just the initialization segment, then cancel the first cluster.
+  const initialized = new Promise(resolve => buffer.onupdateend = resolve);
+  buffer.appendBuffer(bytes.subarray(0, 461));
+  await initialized;
+
+  const events = [];
+  for (const event of ["updatestart", "abort", "update", "error", "updateend"]) {
+    buffer.addEventListener(event, () => events.push([event, buffer.updating]));
+  }
+  const finished = new Promise(resolve => {
+    let count = 0;
+    buffer.onupdateend = () => {
+      if (++count === 2) resolve();
+    };
+  });
+  buffer.appendBuffer(bytes.subarray(461, 803));
+  assert_true(buffer.updating);
+  buffer.abort();
+  assert_false(buffer.updating, "abort clears updating synchronously");
+  buffer.appendBuffer(bytes.subarray(803, 1146));
+  await finished;
+  assert_array_equals(events.map(e => e[0]),
+    ["updatestart", "abort", "updateend", "updatestart", "update", "updateend"]);
+  assert_array_equals(events.map(e => e[1]), [true, true, true, true, false, false]);
+  assert_greater_than(buffer.buffered.length, 0, "new data was parsed");
+}, "A cancelled append cannot finish the subsequent append");
+</script>
