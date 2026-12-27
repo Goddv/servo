@@ -46,9 +46,7 @@ use style::values::generics::color::ColorOrAuto;
 use style::values::generics::rect::Rect as StyleRect;
 use style::values::specified::text::TextDecorationLine;
 use style_traits::{CSSPixel as StyloCSSPixel, DevicePixel as StyloDevicePixel};
-use webrender_api::units::{
-    DeviceIntSize, DevicePixel, LayoutPixel, LayoutRect, LayoutSideOffsets, LayoutSize,
-};
+use webrender_api::units::{DevicePixel, LayoutPixel, LayoutRect, LayoutSideOffsets, LayoutSize};
 use webrender_api::{
     self as wr, BorderDetails, BorderRadius, BorderSide, BoxShadowClipMode, BuiltDisplayList,
     ClipChainId, ClipMode, ColorF, CommonItemProperties, ComplexClipRegion, ExternalScrollId,
@@ -2194,20 +2192,18 @@ impl<'a> BuilderForBoxFragment<'a> {
                 ResolvedImage::Image { image, size, url } => {
                     // FIXME: https://drafts.csswg.org/css-images-4/#the-image-resolution
                     let dppx = 1.0;
-                    let intrinsic =
-                        NaturalSizes::from_width_and_height(size.width / dppx, size.height / dppx);
+                    let intrinsic = NaturalSizes::from_css_image(&image, size / dppx);
                     let layer =
                         background::layout_layer(self, painter, builder, state, index, intrinsic);
 
                     let scale = builder.device_pixel_ratio.get();
-                    let default_size: DeviceIntSize =
-                        Size2D::new(size.width * scale, size.height * scale).to_i32();
+                    let default_size =
+                        background::raster_size(size.width * scale, size.height * scale);
                     let preferred_size = layer.as_ref().map(|layer| {
-                        Size2D::new(
+                        background::raster_size(
                             layer.tile_size.width * scale,
                             layer.tile_size.height * scale,
                         )
-                        .to_i32()
                     });
 
                     let Some(image_key) = builder.image_resolver.image_key_from_cached_image(

@@ -311,6 +311,13 @@ pub(super) fn tile_size(
     }
 }
 
+/// The size in whole pixels to rasterize a tile at. A vector image with an extreme aspect
+/// ratio can have a tile that is larger than any whole number of pixels, so this saturates
+/// where `to_i32()` would panic. The image cache limits the size further.
+pub(super) fn raster_size(width: f32, height: f32) -> units::DeviceIntSize {
+    units::DeviceIntSize::new(width as i32, height as i32)
+}
+
 /// Abstract over the horizontal or vertical dimension
 /// Coordinates (0, 0) for the purpose of this function are the positioning area’s origin.
 fn layout_1d(

@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Masks and backgrounds with an SVG that has a viewBox but no width or height</title>
+<link rel="help" href="https://drafts.fxtf.org/css-masking/#the-mask-size">
+<link rel="help" href="https://drafts.csswg.org/css-backgrounds/#background-size">
+<link rel="match" href="mask-image-svg-viewbox-ref.html">
+<style>
+  :root {
+    --ratio: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Crect x='2' y='2' width='6' height='6' fill='green'/%3E%3C/svg%3E");
+    --width: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='50' viewBox='0 0 10 10'%3E%3Crect x='2' y='2' width='6' height='6' fill='green'/%3E%3C/svg%3E");
+  }
+  div { width: 100px; height: 100px; margin-bottom: 10px; }
+  .wide { width: 200px; }
+  .mask { background: green; }
+</style>
+<!-- With `auto`, an image that only has a ratio is sized as with `contain`. -->
+<div class="mask" style="mask: var(--ratio)"></div>
+<div class="mask wide" style="mask: var(--ratio) no-repeat"></div>
+<div class="mask wide" style="mask: var(--ratio) right no-repeat"></div>
+<div class="wide" style="background: var(--ratio) right no-repeat"></div>
+<!-- Other sizes are not changed. -->
+<div class="mask" style="mask: var(--ratio) right bottom / 50px no-repeat"></div>
+<div class="mask" style="mask: var(--width) no-repeat"></div>

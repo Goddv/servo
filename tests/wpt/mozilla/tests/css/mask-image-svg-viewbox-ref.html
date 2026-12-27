@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Reference: masks and backgrounds with an SVG that has a viewBox but no width or height</title>
+<style>
+  div { width: 200px; height: 100px; margin-bottom: 10px; position: relative; }
+  span { position: absolute; left: 20px; top: 20px; width: 60px; height: 60px; background: green; }
+  .right { left: 120px; }
+  .small { left: 10px; top: 10px; width: 30px; height: 30px; }
+  .corner { left: 60px; top: 60px; }
+</style>
+<div><span></span></div>
+<div><span></span></div>
+<div><span class="right"></span></div>
+<div><span class="right"></span></div>
+<div><span class="small corner"></span></div>
+<div><span class="small"></span></div>

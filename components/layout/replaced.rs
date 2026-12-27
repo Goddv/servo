@@ -35,6 +35,7 @@ use url::Url;
 use uuid::Uuid;
 use web_atoms::local_name;
 use webrender_api::ImageKey;
+use webrender_api::units::DeviceSize;
 
 use crate::SharedStyle;
 use crate::containing_block::{ConstraintSpace, ContainingBlock};
@@ -106,6 +107,22 @@ impl NaturalSizes {
             width: Some(Au::from_f32_px(width)),
             height: Some(Au::from_f32_px(height)),
             ratio,
+        }
+    }
+
+    /// The natural sizes of an image used in CSS, where `size` is the size of a raster image
+    /// at its natural resolution.
+    pub(crate) fn from_css_image(image: &Image, size: DeviceSize) -> Self {
+        match image {
+            Image::Raster(..) => Self::from_width_and_height(size.width, size.height),
+            Image::Vector(vector_image) => {
+                let natural_sizes = vector_image.natural_sizes;
+                Self {
+                    width: natural_sizes.width.map(Au::from_f32_px),
+                    height: natural_sizes.height.map(Au::from_f32_px),
+                    ratio: Some(natural_sizes.ratio).filter(|ratio| ratio.is_normal()),
+                }
+            },
         }
     }
 

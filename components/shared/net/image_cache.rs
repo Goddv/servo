@@ -41,9 +41,24 @@ pub enum Image {
 pub struct VectorImage {
     pub id: VectorImageId,
     pub svg_id: Option<Uuid>,
+    /// The size the image is rendered at by default, in whole pixels.
     pub metadata: ImageMetadata,
+    /// The dimensions the image itself gives, for sizing it in CSS.
+    pub natural_sizes: VectorImageNaturalSizes,
     pub cors_status: CorsStatus,
     pub load_time: Option<CrossProcessInstant>,
+}
+
+/// The natural dimensions of a vector image. Unlike a raster image, it can have an aspect
+/// ratio without a width or a height, such as an SVG with only a `viewBox`.
+///
+/// <https://svgwg.org/svg2-draft/coords.html#SizingSVGInCSS>
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub struct VectorImageNaturalSizes {
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    /// The width divided by the height.
+    pub ratio: f32,
 }
 
 impl Image {

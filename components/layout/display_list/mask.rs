@@ -11,7 +11,7 @@
 //! repeats into a larger area is clipped to its first tile.
 
 use app_units::Au;
-use euclid::{Size2D, Vector2D};
+use euclid::Vector2D;
 use net_traits::image_cache::Image as CachedImage;
 use style::computed_values::background_clip::single_value::T as Clip;
 use style::computed_values::background_origin::single_value::T as Origin;
@@ -19,7 +19,7 @@ use style::values::computed::Image;
 use webrender_api::units::LayoutRect;
 use webrender_api::{self as wr, ClipChainId, SpatialId};
 
-use super::background::{get_cyclic, tile_size};
+use super::background::{get_cyclic, raster_size, tile_size};
 use super::{BuilderForBoxFragment, DisplayListBuilder};
 use crate::context::ResolvedImage;
 use crate::fragment_tree::BoxFragmentWithStyle;
@@ -66,7 +66,7 @@ pub(super) fn define_mask_clip_chain(
         },
     };
 
-    let natural_sizes = NaturalSizes::from_width_and_height(size.width, size.height);
+    let natural_sizes = NaturalSizes::from_css_image(&image, size);
     let tile = tile_size(
         get_cyclic(&svg.mask_size.0, layer_index),
         positioning_area,
@@ -94,9 +94,8 @@ pub(super) fn define_mask_clip_chain(
     let raster_image = match image {
         CachedImage::Raster(raster_image) => raster_image,
         CachedImage::Vector(vector_image) => {
-            let device_size = Size2D::new(tile.width * scale, tile.height * scale)
-                .ceil()
-                .to_i32();
+            let device_size =
+                raster_size((tile.width * scale).ceil(), (tile.height * scale).ceil());
             std::sync::Arc::new(builder.image_resolver.rasterize_vector_image(
                 vector_image.id,
                 device_size,
