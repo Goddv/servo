@@ -2455,7 +2455,7 @@ impl<'a> BuilderForBoxFragment<'a> {
             Err(_) => return false,
             Ok(ResolvedImage::Image { image, size, .. }) => {
                 let scale = builder.device_pixel_ratio.get();
-                let raster_size = Size2D::new(size.width * scale, size.height * scale).to_i32();
+                let raster_size = background::raster_size(size.width * scale, size.height * scale);
                 let Some(key) =
                     builder
                         .image_resolver
