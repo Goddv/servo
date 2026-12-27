@@ -311,9 +311,9 @@ pub(super) fn tile_size(
     }
 }
 
-/// The size in whole pixels to rasterize a tile at. A vector image with an extreme aspect
-/// ratio can have a tile that is larger than any whole number of pixels, so this saturates
-/// where `to_i32()` would panic. The image cache limits the size further.
+/// The size in whole pixels to rasterize an image or a tile of it at. A vector image with an
+/// extreme aspect ratio can be larger than an `i32` of pixels, so this saturates where
+/// `to_i32()` would panic. The image cache limits the size further.
 pub(super) fn raster_size(width: f32, height: f32) -> units::DeviceIntSize {
     units::DeviceIntSize::new(width as i32, height as i32)
 }

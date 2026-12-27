@@ -1,12 +1,17 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>An SVG mask or background with an extreme aspect ratio does not crash</title>
+<title>An SVG mask, background or border image with an extreme aspect ratio does not crash</title>
 <link rel="help" href="https://drafts.fxtf.org/css-masking/#the-mask-size">
+<link rel="help" href="https://drafts.csswg.org/css-backgrounds/#border-images">
 <style>
-  :root { --image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 2147483647 1'%3E%3Crect width='100%25' height='100%25'/%3E%3C/svg%3E"); }
+  :root { --image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 2147483647 1'%3E%3Crect width='100%25' height='100%25'/%3E%3C/svg%3E");
+          --tall: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 2147483647'%3E%3Crect width='100%25' height='100%25'/%3E%3C/svg%3E"); }
   div { width: 100px; height: 100px; background: green; }
 </style>
 <div style="mask: var(--image) 0 0 / cover"></div>
 <div style="mask: var(--image)"></div>
 <div style="background: var(--image) 0 0 / cover"></div>
 <div style="background: var(--image)"></div>
+<div style="border: 9px solid; border-image: var(--image) 1"></div>
+<div style="border: 9px solid; border-image: var(--image) 50% fill round"></div>
+<div style="border: 9px solid; border-image: var(--tall) 1 space"></div>
