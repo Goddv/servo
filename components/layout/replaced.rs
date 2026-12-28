@@ -115,14 +115,19 @@ impl NaturalSizes {
     pub(crate) fn from_css_image(image: &Image, size: DeviceSize) -> Self {
         match image {
             Image::Raster(..) => Self::from_width_and_height(size.width, size.height),
-            Image::Vector(vector_image) => {
-                let natural_sizes = vector_image.natural_sizes;
-                Self {
-                    width: natural_sizes.width.map(Au::from_f32_px),
-                    height: natural_sizes.height.map(Au::from_f32_px),
-                    ratio: Some(natural_sizes.ratio).filter(|ratio| ratio.is_normal()),
-                }
-            },
+            Image::Vector(vector_image) => Self::from_vector_image(vector_image, 1.),
+        }
+    }
+
+    /// The natural sizes of a vector image that is shown at `density` image pixels per `px`.
+    /// The density does not affect the aspect ratio.
+    pub(crate) fn from_vector_image(vector_image: &VectorImage, density: f32) -> Self {
+        let natural_sizes = vector_image.natural_sizes;
+        let to_au = |length: f32| Au::from_f32_px(length / density);
+        Self {
+            width: natural_sizes.width.map(to_au),
+            height: natural_sizes.height.map(to_au),
+            ratio: Some(natural_sizes.ratio).filter(|ratio| ratio.is_normal()),
         }
     }
 
@@ -207,14 +212,11 @@ impl ReplacedContents {
         }
 
         let (kind, natural_size) = {
-            if let Some((image_info, natural_size_in_dots)) = node.as_image() {
+            if let Some((image_info, natural_size)) = node.as_image() {
                 if let Some(content_image) = Self::from_content_property(node, context) {
                     return Some(content_image);
                 }
-                (
-                    ReplacedContentKind::Image(image_info),
-                    NaturalSizes::from_natural_size_in_dots(natural_size_in_dots),
-                )
+                (ReplacedContentKind::Image(image_info), natural_size)
             } else if let Some((canvas_info, natural_size_in_dots)) = node.as_canvas() {
                 (
                     ReplacedContentKind::Canvas(canvas_info),
@@ -501,11 +503,6 @@ impl ReplacedContents {
             return (PhysicalSize::zero(), size.into());
         }
 
-        let natural_size = PhysicalSize::new(
-            self.natural_size.width.unwrap_or(size.width),
-            self.natural_size.height.unwrap_or(size.height),
-        );
-
         let object_fit_size = self.natural_size.ratio.map_or(size, |width_over_height| {
             let preserve_aspect_ratio_with_comparison =
                 |size: PhysicalSize<Au>, comparison: fn(&Au, &Au) -> bool| {
@@ -519,13 +516,27 @@ impl ReplacedContents {
                     PhysicalSize::new(size.width, candidate_height)
                 };
 
+            // The size with no constraints from `object-fit`, where a missing natural dimension
+            // comes from the other one and the ratio.
+            // <https://drafts.csswg.org/css-images-3/#default-sizing>
+            let natural_size = || match (self.natural_size.width, self.natural_size.height) {
+                (Some(width), Some(height)) => PhysicalSize::new(width, height),
+                (Some(width), None) => {
+                    PhysicalSize::new(width, width.scale_by(1. / width_over_height))
+                },
+                (None, Some(height)) => {
+                    PhysicalSize::new(height.scale_by(width_over_height), height)
+                },
+                (None, None) => preserve_aspect_ratio_with_comparison(size, PartialOrd::le),
+            };
+
             match style.get_object_fit() {
                 ObjectFit::Fill => size,
                 ObjectFit::Contain => preserve_aspect_ratio_with_comparison(size, PartialOrd::le),
                 ObjectFit::Cover => preserve_aspect_ratio_with_comparison(size, PartialOrd::ge),
-                ObjectFit::None => natural_size,
+                ObjectFit::None => natural_size(),
                 ObjectFit::ScaleDown => {
-                    preserve_aspect_ratio_with_comparison(size.min(natural_size), PartialOrd::le)
+                    preserve_aspect_ratio_with_comparison(size.min(natural_size()), PartialOrd::le)
                 },
             }
         });

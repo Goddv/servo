@@ -202,8 +202,29 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
 
                 // Compute inline size
                 let inline_size = content_box_known_dimensions.width.unwrap_or_else(|| {
+                    let adjusted_available_space = inputs
+                        .available_space
+                        .width
+                        .map_definite_value(|width| (width - pb_sum.inline).max(0.0));
+                    let stretch_size = adjusted_available_space.into_option().map(Au::from_f32_px);
+
+                    // The inline size of an SVG with only a `viewBox`, for example, comes from its
+                    // block size and aspect ratio.
+                    let mut block_size = tentative_block_size;
+                    if !block_size.is_definite() &&
+                        independent_context
+                            .is_replaced_without_natural_inline_size(containing_block_writing_mode) &&
+                        let Some(sizes) = independent_context.tentative_block_content_size(
+                            preferred_aspect_ratio,
+                            stretch_size,
+                            containing_block_writing_mode,
+                        )
+                    {
+                        block_size = SizeConstraint::Definite(sizes.max_content);
+                    }
+
                     let constraint_space = ConstraintSpace::new(
-                        tentative_block_size,
+                        block_size,
                         style,
                         preferred_aspect_ratio,
                         containing_block_writing_mode,
@@ -212,12 +233,6 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                     // TODO: pass min- and max- size
                     let result = independent_context
                         .inline_content_sizes(self.layout_context, &constraint_space);
-                    let adjusted_available_space = inputs
-                        .available_space
-                        .width
-                        .map_definite_value(|width| (width - pb_sum.inline).max(0.0));
-
-                    let stretch_size = adjusted_available_space.into_option().map(Au::from_f32_px);
                     let (_, min_size, max_size) = content_box_sizes.inline.resolve_each(
                         Size::FitContent,
                         Au::zero,
