@@ -272,7 +272,6 @@ pub struct IndexedDBObjectStore {
     pub name: String,
     pub key_path: Option<KeyPath>,
     pub has_key_generator: bool,
-    pub key_generator_current_number: Option<i64>,
     pub indexes: Vec<IndexedDBIndex>,
 }
 
@@ -280,6 +279,15 @@ pub struct IndexedDBObjectStore {
 pub enum PutItemResult {
     Key(IndexedDBKeyType),
     CannotOverwrite,
+    KeyGeneratorExhausted,
+}
+
+/// A structured clone and, for inline auto-increment stores, the actual
+/// primary key allocated by storage when the request ran.
+#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct IndexedDBValue {
+    pub data: Vec<u8>,
+    pub inline_key: Option<IndexedDBKeyType>,
 }
 
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -290,7 +298,7 @@ pub enum AsyncReadOnlyOperation {
         key_range: IndexedDBKeyRange,
     },
     GetItem {
-        callback: GenericCallback<BackendResult<Option<Vec<u8>>>>,
+        callback: GenericCallback<BackendResult<Option<IndexedDBValue>>>,
         key_range: IndexedDBKeyRange,
     },
 
@@ -300,7 +308,7 @@ pub enum AsyncReadOnlyOperation {
         count: Option<u32>,
     },
     GetAllItems {
-        callback: GenericCallback<BackendResult<Vec<Vec<u8>>>>,
+        callback: GenericCallback<BackendResult<Vec<IndexedDBValue>>>,
         key_range: IndexedDBKeyRange,
         count: Option<u32>,
     },
@@ -336,8 +344,6 @@ pub enum AsyncReadWriteOperation {
         key: Option<IndexedDBKeyType>,
         value: Vec<u8>,
         should_overwrite: bool,
-        /// New object store key generator current number to persist if the put succeeds.
-        key_generator_current_number: Option<i64>,
     },
 
     /// Removes the key/value pair for the given key in the associated idb data

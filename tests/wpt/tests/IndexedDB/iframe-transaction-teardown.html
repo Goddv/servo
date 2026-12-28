@@ -62,13 +62,11 @@ indexeddb_test(
         const write = records.put('new');
         second.onabort = t.unreached_func('The parent transaction must not abort');
         second.oncomplete = t.step_func_done(() => {
-          // A rolled-back write can free its key, but a surviving row
-          // must never be overwritten by the next generated key.
-          if (before.result !== undefined)
-            assert_greater_than(write.result, 1);
+          assert_equals(before.result, undefined, 'The discarded write rolled back');
+          assert_equals(write.result, 1, 'The key generator also rolled back');
         });
       });
     });
   },
-  'Discarding an iframe does not reuse an auto-generated key of a surviving record');
+  'Discarding an iframe rolls back a successful request and its generated key');
 </script>

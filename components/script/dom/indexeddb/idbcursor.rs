@@ -679,7 +679,6 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
                     key: self.effective_key(),
                     value: serialized_value,
                     should_overwrite: true,
-                    key_generator_current_number: None,
                 })
             },
             None,
@@ -1036,6 +1035,11 @@ pub(crate) fn iterate_cursor(
             .and_then(|data| {
                 structuredclone::read(cx, global, data, new_cursor_value.handle_mut())
             })?;
+        cursor.effective_object_store().restore_inline_key(
+            cx,
+            new_cursor_value.handle(),
+            &found_record.primary_key,
+        )?;
         cursor.value.set(new_cursor_value.get());
     }
 
