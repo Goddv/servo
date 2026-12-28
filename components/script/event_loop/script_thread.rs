@@ -2876,9 +2876,9 @@ impl ScriptThread {
         let system_focus_changed =
             webview_state.has_system_focus.replace(new_has_system_focus) != new_has_system_focus;
 
-        let muted = new_state.muted.get();
-        let mute_changed = webview_state.muted.replace(muted) != muted;
-        if !theme_changed && !system_focus_changed && !mute_changed {
+        let volume = new_state.volume.get();
+        let volume_changed = webview_state.volume.replace(volume) != volume;
+        if !theme_changed && !system_focus_changed && !volume_changed {
             return;
         }
 
@@ -2896,11 +2896,11 @@ impl ScriptThread {
             if document.webview_id() != new_state.id {
                 continue;
             }
-            if mute_changed && let Some(media) = servo_media::ServoMedia::try_get() {
+            if volume_changed && let Some(media) = servo_media::ServoMedia::try_get() {
                 let id = document.window().pipeline_id();
                 let context =
                     servo_media::ClientContextId::build(id.namespace_id.0, id.index.0.get());
-                media.mute(&context, muted);
+                media.set_output_volume(&context, volume);
             }
             if theme_changed {
                 document.window().refresh_theme();

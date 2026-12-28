@@ -354,6 +354,13 @@ impl Backend for GStreamerBackend {
         );
     }
 
+    fn set_output_volume(&self, id: &ClientContextId, volume: f64) {
+        self.media_instance_action(
+            id,
+            &(move |instance: &dyn MediaInstance| instance.set_output_volume(volume)),
+        );
+    }
+
     fn suspend(&self, id: &ClientContextId) {
         self.media_instance_action(id, &|instance: &dyn MediaInstance| instance.suspend());
     }

@@ -596,6 +596,19 @@ impl WebView {
             ))
     }
 
+    /// Set how loud this WebView is, including child frames, from 0 (silent) to 1.
+    /// This scales what each page plays at the volume it chose, without the page
+    /// noticing. It is kept while the WebView is muted with [`Self::set_muted`].
+    pub fn set_volume(&self, volume: f64) {
+        self.servo()
+            .constellation_proxy()
+            .send(EmbedderToConstellationMessage::SetWebViewVolume(
+                self.id(),
+                // The last step turns a value that is not a number into silence.
+                volume.clamp(0., 1.).max(0.),
+            ))
+    }
+
     /// Notify this [`WebView`] of a change to the system theme (e.g. light or dark mode).
     pub fn notify_theme_change(&self, theme: Theme) {
         self.servo()

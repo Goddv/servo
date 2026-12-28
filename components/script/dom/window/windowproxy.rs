@@ -403,7 +403,7 @@ impl WindowProxy {
             theme: Cell::new(window.webview_theme()),
             // WebViews start focused by default for now.
             has_system_focus: Cell::new(true),
-            muted: Cell::new(false),
+            volume: Cell::new(1.),
         };
 
         let details = InitialBrowsingContextDetails {

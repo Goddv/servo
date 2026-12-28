@@ -33,6 +33,11 @@ impl std::error::Error for MediaInstanceError {}
 pub trait MediaInstance: Send {
     fn get_id(&self) -> usize;
     fn mute(&self, val: bool) -> Result<(), MediaInstanceError>;
+    /// Set how loud the output of this instance is, from 0 to 1, on top of the volume and
+    /// mute state that a page gives a player. Instances without support for it only fall silent.
+    fn set_output_volume(&self, volume: f64) -> Result<(), MediaInstanceError> {
+        self.mute(volume == 0.)
+    }
     fn suspend(&self) -> Result<(), MediaInstanceError>;
     fn resume(&self) -> Result<(), MediaInstanceError>;
 }

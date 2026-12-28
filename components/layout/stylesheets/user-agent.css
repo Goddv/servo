@@ -316,6 +316,7 @@ dir, dl, menu, ol, ul { margin-block: 1em; }
 dd { margin-inline-start: 40px; }
 dir, menu, ol, ul { padding-inline-start: 40px; }
 
+ol, ul, menu { counter-reset: list-item; }
 ol { list-style-type: decimal; }
 
 dir, menu, ul { list-style-type: disc; }

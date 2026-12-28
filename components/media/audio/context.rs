@@ -358,6 +358,12 @@ impl MediaInstance for AudioContext {
         Ok(())
     }
 
+    fn set_output_volume(&self, volume: f64) -> Result<(), MediaInstanceError> {
+        self.sender
+            .send(AudioRenderThreadMsg::SetOutputVolume(volume as f32))
+            .map_err(|_| MediaInstanceError)
+    }
+
     fn suspend(&self) -> Result<(), MediaInstanceError> {
         let (tx, _) = mpsc::channel();
         self.sender

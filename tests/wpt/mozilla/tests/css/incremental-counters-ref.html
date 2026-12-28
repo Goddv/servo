@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Counters are counted again when the document changes</title>
+<style>
+body { margin: 8px; font: 16px/18px monospace; }
+section { float: left; width: 190px; height: 90px; }
+p { margin: 0; }
+</style>
+<section><p>1. new<p>2. a<p>3. b</section>
+<section><p>1. b<p>2. c</section>
+<section><p>1. c<p>2. a<p>3. b</section>
+<section><p>1. c<p>2. b</section>
+<section><p>5. a<p>6. b</section>
+<section><p>3. a<p>2. b<p>1. c</section>
+<section><p>1. a<p>9. b<p>10. c</section>
+<section><p>1. a<p>2. b<p>3. c</section>
+<section><p>1. b<p>2. c</section>
+<section><p>1. a<p>2. b</section>
+<section><p>2. a<p>3. b</section>
+<section><p>11. a<p>12. b</section>
+<section><p>1. a<p>7. b<p>8. c</section>
+<section><p>4. a<p>3. b<p>2. c<p>1. new</section>
+<section><p>1. a<p>2. b</section>
+<section><p>1 new<p>2 a<p>2.1 x<p>3 b</section>
+<section><p>a<p>b 3</section>
+<section><p>Figure 1: a<p>Figure 2: b</section>
+<section><p>Figure 3: c</section>

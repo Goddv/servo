@@ -82,6 +82,12 @@ pub trait Backend: Send + Sync {
     /// and the media instances created for these contexts.
     /// The client context identifier is currently an abstraction of Servo's PipelineId.
     fn mute(&self, _id: &ClientContextId, _val: bool) {}
+    /// Set how loud the media instances associated with the given client context identifier
+    /// are, from 0 to 1, on top of the volume that each of them has.
+    /// Backend implementations without support for it only fall silent.
+    fn set_output_volume(&self, id: &ClientContextId, volume: f64) {
+        self.mute(id, volume == 0.)
+    }
     /// Allow suspending the activity of all media instances associated with the given client
     /// context identifier.
     /// Note that suspending does not involve releasing any resources, so media playback can

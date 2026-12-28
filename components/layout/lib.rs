@@ -11,6 +11,8 @@ mod accessibility;
 mod cell;
 mod containing_block;
 mod context;
+mod counter_styles;
+mod counters;
 mod display_list;
 mod dom;
 mod dom_traversal;

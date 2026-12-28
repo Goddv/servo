@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use accesskit::{ActionRequest, Node};
 use app_units::Au;
@@ -96,6 +96,7 @@ use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
 
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
 use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
+use crate::counters::CounterValues;
 use crate::display_list::{
     DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, TopLayerContents,
 };
@@ -212,6 +213,9 @@ pub struct LayoutThread {
 
     /// The box tree.
     box_tree: RefCell<Option<Arc<BoxTree>>>,
+
+    /// The values of the document's counters, if the box tree shows any.
+    counter_values: RefCell<Option<Arc<CounterValues>>>,
 
     /// The fragment tree.
     fragment_tree: RefCell<Option<Rc<FragmentTree>>>,
@@ -1059,6 +1063,7 @@ impl LayoutThread {
             need_new_display_list: Cell::new(false),
             need_new_stacking_context_tree: Cell::new(false),
             box_tree: Default::default(),
+            counter_values: Default::default(),
             fragment_tree: Default::default(),
             has_container_size_queries: Cell::new(false),
             stacking_context_tree: Default::default(),
@@ -1520,7 +1525,8 @@ impl LayoutThread {
                 .clone_from(&reflow_request.new_top_layer);
         }
 
-        let layout_context = LayoutContext {
+        let root_node = root_element.as_node();
+        let mut layout_context = LayoutContext {
             style_context: self.build_shared_style_context(
                 guards,
                 &snapshot_map,
@@ -1539,6 +1545,8 @@ impl LayoutThread {
             parallelism_job_count_minimum: pref!(layout_parallelism_job_count_minimum) as usize,
             parallelism_job_size_minimum: pref!(layout_parallelism_job_size_minimum) as usize,
             device_size: reflow_request.viewport_details.device_size.cast_unit(),
+            root_node,
+            counter_values: OnceLock::new(),
         };
 
         let restyle = reflow_request
@@ -1546,7 +1554,6 @@ impl LayoutThread {
             .as_ref()
             .expect("Should not get here if there is not restyle.");
 
-        let root_node = root_element.as_node();
         let mut style_root = unsafe {
             ServoLayoutNode::new(&restyle.dirty_root.unwrap())
                 .as_element()
@@ -1603,6 +1610,12 @@ impl LayoutThread {
                 self.has_container_size_queries.set(true);
             }
 
+            let mut dirty_root = dirty_root.layout_node();
+            layout_context.counter_values = match self.counter_values.take() {
+                Some(counter_values) => counter_values.update(root_node, &mut dirty_root).into(),
+                None => OnceLock::new(),
+            };
+
             let mut box_tree = self.box_tree.borrow_mut();
             let mut layout_roots = Vec::new();
             let damage = {
@@ -1611,7 +1624,7 @@ impl LayoutThread {
                     compute_damage_and_rebuild_box_tree(
                         box_tree,
                         &layout_context,
-                        dirty_root.layout_node(),
+                        dirty_root,
                         root_node,
                         damage_from_environment,
                         &mut layout_roots,
@@ -1624,6 +1637,11 @@ impl LayoutThread {
                     compute_damage_and_build_box_tree()
                 }
             };
+
+            *self.counter_values.borrow_mut() = layout_context
+                .counter_values
+                .take()
+                .filter(|counter_values| counter_values.are_shown());
 
             if damage.contains(LayoutDamage::RebuildStackingContextTree) {
                 self.need_new_stacking_context_tree.set(true);

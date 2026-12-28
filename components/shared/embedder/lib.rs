@@ -650,7 +650,7 @@ impl MediaMetadata {
 
 /// <https://w3c.github.io/mediasession/#enumdef-mediasessionplaybackstate>
 #[repr(i32)]
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub enum MediaSessionPlaybackState {
     /// The browsing context does not specify whether it’s playing or paused.
     None_ = 1,
@@ -658,6 +658,21 @@ pub enum MediaSessionPlaybackState {
     Playing,
     /// The browsing context has paused media and it can be resumed.
     Paused,
+    /// The browsing context is currently playing media, but none of it can be heard.
+    PlayingSilently,
+}
+
+impl MediaSessionPlaybackState {
+    /// The state of a context that plays several things at once, given whether each of them can
+    /// be heard. `None` if it plays nothing.
+    pub fn of_playing(mut audible: impl Iterator<Item = bool>) -> Option<Self> {
+        let first = audible.next()?;
+        Some(if first || audible.any(|is_audible| is_audible) {
+            Self::Playing
+        } else {
+            Self::PlayingSilently
+        })
+    }
 }
 
 /// <https://w3c.github.io/mediasession/#dictdef-mediapositionstate>

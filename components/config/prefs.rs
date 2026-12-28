@@ -104,6 +104,7 @@ pub fn set(preferences: Preferences) {
     );
     stylo_static_prefs::set_pref!("layout.css.display-webkit-box.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.text-overflow.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.counters.enabled", true);
     // The `display: math` CSS value is part of the same experimental MathML feature
     // as the `MathMLElement` interface, so a single pref enables both.
     stylo_static_prefs::set_pref!(

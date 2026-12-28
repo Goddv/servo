@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html class="reftest-wait">
+<meta charset="utf-8">
+<title>Counters are counted again when the document changes</title>
+<link rel="help" href="https://drafts.csswg.org/css-lists/#auto-numbering">
+<link rel="match" href="incremental-counters-ref.html">
+<style>
+body { margin: 8px; font: 16px/18px monospace; counter-reset: figure; }
+section { float: left; width: 190px; height: 90px; }
+ol, ul, p { margin: 0; padding: 0; }
+li { list-style-position: inside; }
+.isolated { display: flow-root; }
+.nested { counter-reset: nested; }
+.nested p::before { counter-increment: nested; content: counters(nested, ".") " "; }
+.after::after { content: " " counter(after); }
+figure { margin: 0; counter-increment: figure; }
+figure::before { content: "Figure " counter(figure) ": "; }
+</style>
+<section id="insert"><ol><li>a<li>b</ol></section>
+<section id="remove"><ol><li>a<li>b<li>c</ol></section>
+<section id="move"><ol><li>a<li>b<li>c</ol></section>
+<section id="text"><ol><li>a<li>b</ol></section>
+<section id="start"><ol><li>a<li>b</ol></section>
+<section id="reversed"><ol><li>a<li>b<li>c</ol></section>
+<section id="value"><ol><li>a<li>b<li>c</ol></section>
+<section id="no-value"><ol><li>a<li value="9">b<li>c</ol></section>
+<section id="hide"><ol><li>a<li>b<li>c</ol></section>
+<section id="show"><ol><li style="display: none">a<li>b</ol></section>
+<section id="increment"><ol><li>a<li>b</ol></section>
+<section id="reset"><ol><li>a<li>b</ol></section>
+<section id="set"><ol><li>a<li>b<li>c</ol></section>
+<!-- What changes comes after the numbers that depend on it. -->
+<section id="append-reversed"><ol reversed><li>a<li>b<li>c</ol></section>
+<!-- There are no numbers yet when the page is first drawn. -->
+<section id="style"><ul><li>a<li>b</ul></section>
+<section id="nested"><div class="nested"><p>a<div><div class="nested isolated"><p>x</div></div><p>b</div></section>
+<section id="after"><p>a<p class="after">b</section>
+<!-- These are far from each other, and changed first. -->
+<section id="figures"><figure>b</figure></section>
+<section><div class="isolated"><div class="isolated"><figure>c</figure></div></div></section>
+<script>
+const changes = {
+  figures: section => section.insertAdjacentHTML("afterbegin", "<figure>a</figure>"),
+  insert: section => section.firstChild.insertAdjacentHTML("afterbegin", "<li>new"),
+  remove: section => section.querySelector("li").remove(),
+  move: section => section.firstChild.prepend(section.querySelector("li:last-child")),
+  text: section => section.querySelector("li").firstChild.data = "c",
+  start: section => section.firstChild.start = 5,
+  reversed: section => section.firstChild.reversed = true,
+  value: section => section.querySelectorAll("li")[1].value = 9,
+  "no-value": section => section.querySelectorAll("li")[1].removeAttribute("value"),
+  hide: section => section.querySelector("li").style.display = "none",
+  show: section => section.querySelector("li").style.display = "",
+  increment: section => section.querySelector("li").style.counterIncrement = "list-item 2",
+  reset: section => section.firstChild.style.counterReset = "list-item 10",
+  set: section => section.querySelectorAll("li")[1].style.counterSet = "list-item 7",
+  "append-reversed": section => section.firstChild.insertAdjacentHTML("beforeend", "<li>new"),
+  style: section => section.firstChild.style.listStyleType = "decimal",
+  nested: section => section.firstChild.insertAdjacentHTML("afterbegin", "<p>new"),
+  after: section => section.style.counterReset = "after 3",
+};
+onload = () => requestAnimationFrame(() => requestAnimationFrame(() => {
+  for (const [id, change] of Object.entries(changes)) {
+    change(document.getElementById(id));
+    // Lay out each change on its own, so that none can hide what another one misses.
+    document.body.offsetHeight;
+  }
+  document.documentElement.className = "";
+}));
+</script>

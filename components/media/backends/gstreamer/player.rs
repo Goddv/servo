@@ -40,6 +40,7 @@ use crate::media_stream_source::{ServoMediaStreamSrc, register_servo_media_strea
 use crate::render::GStreamerRender;
 use crate::source::{ServoSrc, register_servo_src};
 
+const DEFAULT_MUTED: bool = false;
 const DEFAULT_PAUSED: bool = true;
 const DEFAULT_CAN_RESUME: bool = false;
 const DEFAULT_PLAYBACK_RATE: f64 = 1.0;
@@ -153,6 +154,7 @@ struct PlayerInner {
     at_end: bool,
     can_resume: Cell<bool>,
     playback_rate: Cell<f64>,
+    muted: Cell<bool>,
     volume: Cell<f64>,
     stream_type: StreamType,
     last_metadata: Option<Metadata>,
@@ -296,6 +298,20 @@ impl PlayerInner {
         self.player
             .seek(gstreamer::ClockTime::from_nseconds(time as u64));
         Ok(())
+    }
+
+    pub fn set_mute(&mut self, muted: bool) -> Result<(), PlayerError> {
+        if self.muted.get() == muted {
+            return Ok(());
+        }
+
+        self.muted.set(muted);
+        self.player.set_mute(muted);
+        Ok(())
+    }
+
+    pub fn muted(&self) -> bool {
+        self.muted.get()
     }
 
     pub fn set_volume(&mut self, volume: f64) -> Result<(), PlayerError> {
@@ -481,29 +497,6 @@ impl SeekChannel {
     }
 }
 
-/// A tab can be muted before the pipeline exists. Keep the page's own
-/// setting independent so unmuting the tab restores the latest page choice.
-#[derive(Default, MallocSizeOf)]
-struct MuteState {
-    page: Cell<bool>,
-    tab: Cell<bool>,
-}
-
-impl MuteState {
-    fn effective(&self) -> bool {
-        self.page.get() || self.tab.get()
-    }
-
-    /// Return the new output state only when the pipeline needs updating.
-    fn set_page(&self, muted: bool) -> Option<bool> {
-        (self.page.replace(muted) != muted && !self.tab.get()).then_some(muted)
-    }
-
-    fn set_tab(&self, muted: bool) -> Option<bool> {
-        (self.tab.replace(muted) != muted && !self.page.get()).then_some(muted)
-    }
-}
-
 #[derive(MallocSizeOf)]
 pub struct GStreamerPlayer {
     /// The player unique ID.
@@ -515,7 +508,11 @@ pub struct GStreamerPlayer {
     backend_chan: Arc<Mutex<Sender<BackendMsg>>>,
     #[conditional_malloc_size_of]
     inner: RefCell<Option<Arc<Mutex<PlayerInner>>>>,
-    mute_state: MuteState,
+    /// How loud the client context makes this player, apart from the page's own volume and mute
+    /// state. It has an element of its own, since the volume of an audio sink can be shared with
+    /// the whole application or be remembered by the system.
+    #[ignore_malloc_size_of = "External Type"]
+    output_volume: Option<gstreamer::Element>,
     #[conditional_malloc_size_of]
     observer: Arc<Mutex<GenericCallback<PlayerEvent>>>,
     #[ignore_malloc_size_of = "External Type"]
@@ -575,12 +572,23 @@ impl GStreamerPlayer {
             Some("Servo player"),
         );
 
+        // A MediaElementAudioSourceNode feeds a Web Audio graph. Its destination
+        // applies the output volume, leaving analysers upstream live.
+        let output_volume = if audio_renderer.is_some() {
+            None
+        } else {
+            gstreamer::ElementFactory::make("volume")
+                .build()
+                .inspect_err(|error| log::warn!("No output volume for a player: {error:?}"))
+                .ok()
+        };
+
         Self {
             id,
             context_id: *context_id,
             backend_chan,
             inner: RefCell::new(None),
-            mute_state: MuteState::default(),
+            output_volume,
             observer: Arc::new(Mutex::new(observer)),
             audio_renderer,
             video_renderer,
@@ -590,12 +598,6 @@ impl GStreamerPlayer {
             download_buffering_enabled: AtomicBool::new(false),
             #[cfg(feature = "media-source")]
             media_source: RefCell::new(None),
-        }
-    }
-
-    fn apply_mute(&self, muted: bool) {
-        if let Some(inner) = &*self.inner.borrow() {
-            inner.lock().unwrap().player.set_mute(muted);
         }
     }
 
@@ -717,6 +719,10 @@ impl GStreamerPlayer {
             );
         }
 
+        if let Some(output_volume) = &self.output_volume {
+            pipeline.set_property("audio-filter", output_volume);
+        }
+
         let video_sink = self.render.lock().unwrap().setup_video_sink(&pipeline)?;
 
         // There's a known bug in gstreamer that may cause a wrong transition
@@ -747,9 +753,6 @@ impl GStreamerPlayer {
             StreamType::MediaSource => return Err(PlayerError::SetStreamFailed),
         };
         player.set_property("uri", &uri);
-        if self.mute_state.effective() {
-            player.set_mute(true);
-        }
 
         // No video_renderers no video
         if self.video_renderer.is_none() {
@@ -768,6 +771,7 @@ impl GStreamerPlayer {
             at_end: false,
             can_resume: Cell::new(DEFAULT_CAN_RESUME),
             playback_rate: Cell::new(DEFAULT_PLAYBACK_RATE),
+            muted: Cell::new(DEFAULT_MUTED),
             volume: Cell::new(DEFAULT_VOLUME),
             stream_type: self.stream_type,
             last_metadata: None,
@@ -1198,6 +1202,8 @@ impl Player for GStreamerPlayer {
     inner_player_proxy_getter!(playback_rate, f64, DEFAULT_PLAYBACK_RATE);
     inner_player_proxy!(push_data, data, Vec<u8>);
     inner_player_proxy!(seek, time, f64);
+    inner_player_proxy!(set_mute, muted, bool);
+    inner_player_proxy_getter!(muted, bool, DEFAULT_MUTED);
     inner_player_proxy!(set_volume, volume, f64);
     inner_player_proxy_getter!(volume, f64, DEFAULT_VOLUME);
     inner_player_proxy_getter!(buffered, Vec<Range<f64>>, DEFAULT_TIME_RANGES);
@@ -1205,17 +1211,6 @@ impl Player for GStreamerPlayer {
     inner_player_proxy!(set_stream, stream, &MediaStreamId, only_stream, bool);
     inner_player_proxy!(set_audio_track, stream_index, i32, enabled, bool);
     inner_player_proxy!(set_video_track, stream_index, i32, enabled, bool);
-
-    fn set_mute(&self, muted: bool) -> Result<(), PlayerError> {
-        if let Some(output) = self.mute_state.set_page(muted) {
-            self.apply_mute(output);
-        }
-        Ok(())
-    }
-
-    fn muted(&self) -> bool {
-        self.mute_state.page.get()
-    }
 
     fn set_download_buffering_enabled(&self, enable: bool) -> Result<(), PlayerError> {
         // We can't use the default implementation because we need to set the
@@ -1239,13 +1234,12 @@ impl MediaInstance for GStreamerPlayer {
     }
 
     fn mute(&self, val: bool) -> Result<(), MediaInstanceError> {
-        // A MediaElementAudioSourceNode feeds a Web Audio graph. Its
-        // destination applies the tab mute, leaving analysers upstream live.
-        if self.audio_renderer.is_some() {
-            return Ok(());
-        }
-        if let Some(output) = self.mute_state.set_tab(val) {
-            self.apply_mute(output);
+        self.set_mute(val).map_err(|_| MediaInstanceError)
+    }
+
+    fn set_output_volume(&self, volume: f64) -> Result<(), MediaInstanceError> {
+        if let Some(output_volume) = &self.output_volume {
+            output_volume.set_property("volume", volume);
         }
         Ok(())
     }
@@ -1319,30 +1313,5 @@ impl Drop for GStreamerPlayer {
                 );
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::MuteState;
-
-    #[test]
-    fn tab_mute_preserves_the_latest_page_choice() {
-        let state = MuteState::default();
-        assert_eq!(state.set_tab(true), Some(true));
-        assert_eq!(state.set_page(false), None);
-        assert!(state.effective());
-        assert!(!state.page.get());
-
-        assert_eq!(state.set_page(true), None);
-        assert_eq!(state.set_tab(false), None);
-        assert!(state.effective());
-        assert!(state.page.get());
-
-        assert_eq!(state.set_tab(true), None);
-        assert_eq!(state.set_page(false), None);
-        assert!(state.effective());
-        assert_eq!(state.set_tab(false), Some(false));
-        assert!(!state.effective());
     }
 }

@@ -93,6 +93,10 @@ pub(crate) struct ConstellationWebView {
     /// Whether the embedder has silenced this WebView and its frames.
     muted: bool,
 
+    /// How loud the embedder has made this WebView and its frames, from 0 to 1.
+    /// Kept while it is muted.
+    volume: f64,
+
     /// Whether or not this [`ConstellationWebView`] has system focus. This is
     /// a distinct piece of state from [`Self::focused_browsing_context_id`] which
     /// tracks the frame with focus regardless of system focus state.
@@ -136,6 +140,7 @@ impl ConstellationWebView {
             theme: Theme::Light,
             hidden: false,
             muted: false,
+            volume: 1.,
             has_system_focus: true,
             accessibility_active: false,
             screenshot_readiness_requests: Default::default(),
@@ -169,7 +174,7 @@ impl ConstellationWebView {
             id: self.webview_id,
             theme: Cell::new(self.theme),
             has_system_focus: Cell::new(self.has_system_focus),
-            muted: Cell::new(self.muted),
+            volume: Cell::new(if self.muted { 0. } else { self.volume }),
         }
     }
 
@@ -191,6 +196,11 @@ impl ConstellationWebView {
     /// Returns whether the output state changed.
     pub(crate) fn set_muted(&mut self, muted: bool) -> bool {
         std::mem::replace(&mut self.muted, muted) != muted
+    }
+
+    /// Returns whether the output state changed.
+    pub(crate) fn set_volume(&mut self, volume: f64) -> bool {
+        std::mem::replace(&mut self.volume, volume) != volume && !self.muted
     }
 
     /// Set whether or not this [`ConstellationWebView`] has system focus, returning true

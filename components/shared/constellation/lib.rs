@@ -100,6 +100,8 @@ pub enum EmbedderToConstellationMessage {
     SetWebViewHidden(WebViewId, bool),
     /// Silence media output from this WebView, including child frames.
     SetWebViewMuted(WebViewId, bool),
+    /// Set how loud media output from this WebView is, from 0 to 1, including child frames.
+    SetWebViewVolume(WebViewId, f64),
     /// The Servo renderer scrolled and is updating the scroll states of the nodes in the
     /// given pipeline via the constellation.
     SetScrollStates(PipelineId, ScrollStateUpdate),
