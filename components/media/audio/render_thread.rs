@@ -55,6 +55,7 @@ pub enum AudioRenderThreadMsg {
     SetSinkEosCallback(#[ignore_malloc_size_of = "Fn"] SinkEosCallback),
 
     SetMute(bool),
+    SetOutputVolume(f32),
 }
 
 pub enum Sink {
@@ -142,6 +143,10 @@ pub struct AudioRenderThread {
     pub current_time: f64,
     pub current_frame: Tick,
     pub muted: bool,
+    /// How loud the output is, on top of the gain of any node.
+    pub output_volume: f32,
+    /// What the last block was scaled with, to fade to a new volume from there.
+    output_gain: f32,
 }
 
 impl AudioRenderThread {
@@ -175,6 +180,8 @@ impl AudioRenderThread {
             current_time: 0.,
             current_frame: Tick(0),
             muted: false,
+            output_volume: 1.,
+            output_gain: 1.,
         })
     }
 
@@ -278,14 +285,21 @@ impl AudioRenderThread {
             frame: self.current_frame,
             time: self.current_time,
         };
-        // Muting must keep scheduled sources and analysers running, and must
-        // never change the result of an offline render.
+        // Changing the volume must keep scheduled sources and analysers running,
+        // and must never change the result of an offline render.
         let mut output = self.graph.process(&info);
-        if self.muted && matches!(self.sink, Sink::RealTime(_)) {
-            // Keep the channel layout stable across mute transitions.
+        if matches!(self.sink, Sink::RealTime(_)) {
+            let gain = if self.muted { 0. } else { self.output_volume };
+            // There is nothing to fade from before the first block.
+            let previous = if self.current_frame == Tick(0) {
+                gain
+            } else {
+                self.output_gain
+            };
             for block in &mut output.blocks {
-                block.data_mut().fill(0.0);
+                block.fade(previous, gain);
             }
+            self.output_gain = gain;
         }
         output
     }
@@ -346,6 +360,9 @@ impl AudioRenderThread {
                 },
                 AudioRenderThreadMsg::SetMute(val) => {
                     context.set_mute(val);
+                },
+                AudioRenderThreadMsg::SetOutputVolume(volume) => {
+                    context.output_volume = volume;
                 },
             };
 

@@ -2352,10 +2352,11 @@ impl HTMLMediaElement {
 
         let player_id = {
             let player_guard = player.lock().unwrap();
-            if window.webview_state().muted.get()
-                && let Err(error) = player_guard.mute(true)
+            let volume = window.webview_state().volume.get();
+            if volume != 1.
+                && let Err(error) = player_guard.set_output_volume(volume)
             {
-                warn!("Could not mute new media player: {error:?}");
+                warn!("Could not set the output volume of a new media player: {error:?}");
             }
 
             // We flag the media to enable download buffering when it's supposed to be big and

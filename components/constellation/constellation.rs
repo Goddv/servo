@@ -1567,6 +1567,14 @@ where
                     self.broadcast_webview_state(state);
                 }
             },
+            EmbedderToConstellationMessage::SetWebViewVolume(webview_id, volume) => {
+                if let Some(webview) = self.webviews.get_mut(&webview_id)
+                    && webview.set_volume(volume)
+                {
+                    let state = webview.state();
+                    self.broadcast_webview_state(state);
+                }
+            },
             EmbedderToConstellationMessage::SetScrollStates(pipeline_id, scroll_states) => {
                 self.handle_set_scroll_states(pipeline_id, scroll_states)
             },

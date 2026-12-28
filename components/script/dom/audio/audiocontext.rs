@@ -104,9 +104,10 @@ impl AudioContext {
         let pipeline_id = window.pipeline_id();
         let context = AudioContext::new_inherited(options, pipeline_id)?;
         let context = reflect_dom_object_with_proto(cx, Box::new(context), window, proto);
-        if window.webview_state().muted.get() {
+        let volume = window.webview_state().volume.get();
+        if volume != 1. {
             let audio = context.context.audio_context_impl();
-            let _ = audio.lock().unwrap().mute(true);
+            let _ = audio.lock().unwrap().set_output_volume(volume);
         }
         context.resume(cx.no_gc());
         window.Document().register_audio_context(context.upcast());

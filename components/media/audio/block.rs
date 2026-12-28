@@ -165,6 +165,20 @@ impl Block {
         &mut self.buffer
     }
 
+    /// Scale the samples, going from one gain to the other over the length of the block.
+    /// A sudden change would be heard as a click.
+    pub fn fade(&mut self, from: f32, to: f32) {
+        if from == 1. && to == 1. {
+            return;
+        }
+        for channel in self.buffer.chunks_mut(FRAMES_PER_BLOCK_USIZE) {
+            for (frame, sample) in channel.iter_mut().enumerate() {
+                let progress = (frame + 1) as f32 / FRAMES_PER_BLOCK_USIZE as f32;
+                *sample *= from + (to - from) * progress;
+            }
+        }
+    }
+
     pub fn explicit_repeat(&mut self) {
         if self.repeat {
             debug_assert!(self.buffer.len() == FRAMES_PER_BLOCK_USIZE);
@@ -684,5 +698,38 @@ impl Tick {
 
     pub fn advance(&mut self) {
         self.0 += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Block, FRAMES_PER_BLOCK_USIZE};
+
+    #[test]
+    fn fade_scales_every_channel_and_ends_at_the_new_gain() {
+        let last = FRAMES_PER_BLOCK_USIZE - 1;
+        let mut block = Block::for_vec(vec![0.5; 2 * FRAMES_PER_BLOCK_USIZE]);
+        block.fade(1., 0.5);
+        for channel in 0..2 {
+            let samples = block.data_chan(channel);
+            assert!(samples[0] > 0.49 && samples[0] < 0.5);
+            assert_eq!(samples[last], 0.25);
+            assert!(samples.is_sorted_by(|a, b| a > b));
+        }
+
+        block.fade(0.5, 0.);
+        assert_eq!(block.data_chan(1)[last], 0.);
+        assert_eq!(block.chan_count(), 2);
+    }
+
+    #[test]
+    fn fade_leaves_full_volume_and_silence_alone() {
+        let mut block = Block::for_vec(vec![0.3; FRAMES_PER_BLOCK_USIZE]);
+        block.fade(1., 1.);
+        assert!(block.data_chan(0).iter().all(|sample| *sample == 0.3));
+
+        let mut silence = Block::default();
+        silence.fade(0.2, 0.7);
+        assert!(silence.is_silence());
     }
 }

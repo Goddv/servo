@@ -69,6 +69,7 @@ mod from_embedder {
                 Self::MediaSessionAction(_) => target!("MediaSessionAction"),
                 Self::SetWebViewHidden(_, _) => target!("SetWebViewHidden"),
                 Self::SetWebViewMuted(_, _) => target!("SetWebViewMuted"),
+                Self::SetWebViewVolume(_, _) => target!("SetWebViewVolume"),
                 Self::SetScrollStates(..) => target!("SetScrollStates"),
                 Self::PaintMetric(..) => target!("PaintMetric"),
                 Self::EvaluateJavaScript(..) => target!("EvaluateJavaScript"),
