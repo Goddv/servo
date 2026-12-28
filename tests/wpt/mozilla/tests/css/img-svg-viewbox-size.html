@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>The size of an SVG image with an aspect ratio but no width or no height</title>
+<link rel="help" href="https://drafts.csswg.org/css-images/#natural-dimensions">
+<link rel="help" href="https://drafts.csswg.org/css2/#inline-replaced-width">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/resources/check-layout-th.js"></script>
+<style>
+  body { width: 300px; }
+  img { vertical-align: top; }
+</style>
+<body onload="checkLayout('img')">
+<!-- Only a viewBox: the image fills its container, and is empty if that shrinks to fit. -->
+<div><img data-expected-width="300" data-expected-height="200" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 20'/>"></div>
+<div style="display: flex"><img data-expected-width="300" data-expected-height="200" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 20'/>"></div>
+<div style="display: grid"><img data-expected-width="300" data-expected-height="200" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 20'/>"></div>
+<div style="display: grid; grid-template-columns: 60px"><img data-expected-width="60" data-expected-height="40" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 20'/>"></div>
+<div style="display: grid; grid-template-columns: auto 1fr"><img data-expected-width="0" data-expected-height="0" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 20'/>"></div>
+<div style="display: inline-block"><img data-expected-width="0" data-expected-height="0" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 20'/>"></div>
+<div><img style="max-height: 40px" data-expected-width="60" data-expected-height="40" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 20'/>"></div>
+<!-- One dimension and a viewBox: the other dimension comes from the aspect ratio. -->
+<div><img data-expected-width="60" data-expected-height="40" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' height='40' viewBox='0 0 30 20'/>"></div>
+<div style="display: inline-block"><img data-expected-width="60" data-expected-height="40" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' height='40' viewBox='0 0 30 20'/>"></div>
+<div style="display: grid"><img data-expected-width="60" data-expected-height="40" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' height='40' viewBox='0 0 30 20'/>"></div>
+<div style="display: grid; grid-template-columns: auto 1fr"><img data-expected-width="60" data-expected-height="40" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='60' viewBox='0 0 30 20'/>"></div>
+</body>

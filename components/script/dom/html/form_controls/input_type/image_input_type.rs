@@ -102,10 +102,10 @@ impl ImageInputType {
             .borrow_for_shadow_tree()
             .as_ref()
             .and_then(|shadow_tree| {
-                shadow_tree.image_element.image_data().map(|image_data| {
-                    let metadata = image_data.metadata();
-                    (metadata.width, metadata.height)
-                })
+                let image_element = &shadow_tree.image_element;
+                image_element
+                    .image_data()
+                    .map(|_| image_element.density_corrected_natural_width_and_height())
             });
         // Step 4. Return the result of determining the dimensions of input given naturalDimensions.
         HTMLImageElement::determine_dimensions(cx, input.upcast(), natural_dimensions)

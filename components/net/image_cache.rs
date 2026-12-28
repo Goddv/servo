@@ -104,7 +104,7 @@ fn parse_svg_document_in_memory(
     bytes: &[u8],
     usvg_options: Arc<usvg::Options>,
     font_resolver: Arc<dyn FontResolver>,
-) -> Result<(usvg::Tree, VectorImageNaturalSizes), &'static str> {
+) -> Result<(usvg::Tree, VectorImageNaturalSizes, Option<SvgViewBox>), &'static str> {
     let image_string_href_resolver =
         Box::new(move |_: &str, _: &usvg::Options, _: &usvg::Resolvers| {
             // Do not try to load `href` in <image> as local file path.
@@ -136,8 +136,10 @@ fn parse_svg_document_in_memory(
         let document = roxmltree::Document::parse_with_options(text, xml_options)
             .map_err(usvg::Error::ParsingFailed)?;
         let tree = usvg::Tree::from_xmltree(&document, &usvg_options, &resolvers)?;
-        let natural_sizes = svg_natural_sizes(document.root_element(), tree.size());
-        Ok((tree, natural_sizes))
+        let root = document.root_element();
+        let view_box = SvgViewBox::from_root_element(root);
+        let natural_sizes = svg_natural_sizes(root, view_box, tree.size());
+        Ok((tree, natural_sizes, view_box))
     };
 
     parse()
@@ -155,38 +157,211 @@ fn parse_svg_document_in_memory(
 /// an aspect ratio.
 ///
 /// <https://svgwg.org/svg2-draft/coords.html#SizingSVGInCSS>
-fn svg_natural_sizes(root: roxmltree::Node, size: usvg::Size) -> VectorImageNaturalSizes {
-    let ratio = size.width() / size.height();
-    // The image is rasterized by stretching what `usvg` has laid out. That only gives the
-    // right result at another size if the layout has the shape of the `viewBox`, so a
-    // document without a `viewBox`, or with percentages that change its shape, keeps the
-    // size from `usvg`.
-    let can_be_resized = root
-        .attribute("viewBox")
-        .and_then(svg_view_box_ratio)
-        .is_some_and(|view_box_ratio| (view_box_ratio / ratio - 1.0).abs() < 0.001);
+fn svg_natural_sizes(
+    root: roxmltree::Node,
+    view_box: Option<SvgViewBox>,
+    size: usvg::Size,
+) -> VectorImageNaturalSizes {
+    let Some(view_box) = view_box else {
+        // Without a `viewBox`, what `usvg` has laid out can only be stretched to another size,
+        // so keep the one it has.
+        return VectorImageNaturalSizes {
+            width: Some(size.width()),
+            height: Some(size.height()),
+            ratio: size.width() / size.height(),
+        };
+    };
+
     let has_length = |name| {
         let value = root.attribute(name);
         value.is_some_and(is_non_percentage_svg_length)
     };
-
+    let width = has_length("width").then_some(size.width());
+    let height = has_length("height").then_some(size.height());
     VectorImageNaturalSizes {
-        width: (!can_be_resized || has_length("width")).then_some(size.width()),
-        height: (!can_be_resized || has_length("height")).then_some(size.height()),
-        ratio,
+        width,
+        height,
+        ratio: match (width, height) {
+            (Some(width), Some(height)) => width / height,
+            _ => view_box.width / view_box.height,
+        },
     }
 }
 
-/// The width of a `viewBox` divided by its height, if it is valid.
-fn svg_view_box_ratio(view_box: &str) -> Option<f32> {
-    let mut numbers = view_box
-        .split(|character: char| character == ',' || character.is_ascii_whitespace())
-        .filter(|number| !number.is_empty())
-        .map(|number| number.parse::<f32>().ok());
-    let mut next_number = || numbers.next().flatten();
-    let (_x, _y) = (next_number()?, next_number()?);
-    let (width, height) = (next_number()?, next_number()?);
-    (width > 0.0 && height > 0.0 && numbers.next().is_none()).then_some(width / height)
+/// How the contents of an SVG document with a `viewBox` fit the area it is drawn in, which
+/// `preserveAspectRatio` controls.
+#[derive(Clone, Copy, MallocSizeOf)]
+struct SvgViewBox {
+    width: f32,
+    height: f32,
+    /// How much of the free space is on the left and at the top, from 0 to 1. This is `None`
+    /// if the contents are stretched instead.
+    alignment: Option<(f32, f32)>,
+    /// Whether the contents cover the whole area rather than all being visible.
+    slice: bool,
+    /// Whether the root element itself sets `background-color`.
+    has_background_color: bool,
+}
+
+impl SvgViewBox {
+    /// This is `None` if the root element has no valid `viewBox`.
+    fn from_root_element(root: roxmltree::Node) -> Option<Self> {
+        let mut numbers = root
+            .attribute("viewBox")?
+            .split(|character: char| character == ',' || character.is_ascii_whitespace())
+            .filter(|number| !number.is_empty())
+            .map(|number| number.parse::<f32>().ok());
+        let mut next_number = || numbers.next().flatten();
+        let (_x, _y) = (next_number()?, next_number()?);
+        let (width, height) = (next_number()?, next_number()?);
+        if !(width > 0.0 && height > 0.0 && numbers.next().is_none()) {
+            return None;
+        }
+
+        let (alignment, slice) = root
+            .attribute("preserveAspectRatio")
+            .and_then(parse_preserve_aspect_ratio)
+            .unwrap_or((Some((0.5, 0.5)), false));
+        let style = root.attribute("style").unwrap_or_default();
+        let has_background_color = root.has_attribute("background-color") ||
+            style.split(';').any(|declaration| {
+                declaration
+                    .split_once(':')
+                    .is_some_and(|(name, _)| name.trim() == "background-color")
+            });
+        Some(Self {
+            width,
+            height,
+            alignment,
+            slice,
+            has_background_color,
+        })
+    }
+
+    /// The transform from the `viewBox`, without its origin, to an area of the given size.
+    ///
+    /// <https://svgwg.org/svg2-draft/coords.html#ComputingAViewportsTransform>
+    fn transform_to(&self, width: f32, height: f32) -> tiny_skia::Transform {
+        let (scale_x, scale_y) = (width / self.width, height / self.height);
+        let Some((align_x, align_y)) = self.alignment else {
+            return tiny_skia::Transform::from_scale(scale_x, scale_y);
+        };
+        let scale = if self.slice {
+            scale_x.max(scale_y)
+        } else {
+            scale_x.min(scale_y)
+        };
+        tiny_skia::Transform::from_row(
+            scale,
+            0.0,
+            0.0,
+            scale,
+            (width - self.width * scale) * align_x,
+            (height - self.height * scale) * align_y,
+        )
+    }
+
+    /// Whether an area of the given size has the aspect ratio of the `viewBox`, except that its
+    /// width or height was rounded to whole pixels.
+    fn has_ratio_of(&self, width: f32, height: f32) -> bool {
+        let ratio = self.width / self.height;
+        (width - ratio * height).abs() < ratio.max(1.0)
+    }
+}
+
+/// The transform that draws an SVG document, which `usvg` has laid out at `size`, into an area
+/// of the given size.
+fn svg_transform(
+    view_box: Option<SvgViewBox>,
+    size: usvg::Size,
+    width: f32,
+    height: f32,
+) -> tiny_skia::Transform {
+    let stretched = tiny_skia::Transform::from_scale(width / size.width(), height / size.height());
+    let Some(view_box) = view_box else {
+        return stretched;
+    };
+
+    // Fill the area to its edges if only rounding keeps the contents from doing so.
+    let from_view_box = if view_box.has_ratio_of(width, height) {
+        tiny_skia::Transform::from_scale(width / view_box.width, height / view_box.height)
+    } else {
+        view_box.transform_to(width, height)
+    };
+    // `usvg` has already applied the `viewBox` for `size`, so revert that first.
+    view_box
+        .transform_to(size.width(), size.height())
+        .invert()
+        .map_or(stretched, |to_view_box| {
+            from_view_box.pre_concat(to_view_box)
+        })
+}
+
+/// Paint the `background-color` of the root element on all of `pixmap`, before the document
+/// itself is rendered with `transform`. `usvg` makes the background a path at the start of the
+/// document, but one that only covers the `viewBox`.
+fn paint_svg_background(
+    tree: &usvg::Tree,
+    transform: tiny_skia::Transform,
+    pixmap: &mut tiny_skia::Pixmap,
+) {
+    let Some(usvg::Node::Group(root)) = tree.root().children().first() else {
+        return;
+    };
+    let Some(usvg::Node::Path(path)) = root.children().first() else {
+        return;
+    };
+    let Some((fill, usvg::Paint::Color(color))) = path.fill().map(|fill| (fill, fill.paint()))
+    else {
+        return;
+    };
+
+    let color =
+        tiny_skia::Color::from_rgba8(color.red, color.green, color.blue, fill.opacity().to_u8());
+    pixmap.fill(color);
+    if !color.is_opaque() {
+        // The path is still going to be painted, and would show through twice.
+        let paint = tiny_skia::Paint {
+            blend_mode: tiny_skia::BlendMode::Clear,
+            anti_alias: false,
+            ..Default::default()
+        };
+        pixmap.fill_path(
+            path.data(),
+            &paint,
+            tiny_skia::FillRule::Winding,
+            transform.pre_concat(root.transform()),
+            None,
+        );
+    }
+}
+
+/// Parse the value of `preserveAspectRatio` into the alignment and whether it is `slice`, as
+/// described for [`SvgViewBox`]. This accepts what `usvg` does, which ignores `defer` and
+/// anything after the second keyword, because [`svg_transform`] reverts what `usvg` applied.
+fn parse_preserve_aspect_ratio(value: &str) -> Option<(Option<(f32, f32)>, bool)> {
+    let mut keywords = value
+        .split_ascii_whitespace()
+        .skip_while(|keyword| *keyword == "defer");
+    let alignment = match keywords.next()? {
+        "none" => None,
+        "xMinYMin" => Some((0.0, 0.0)),
+        "xMidYMin" => Some((0.5, 0.0)),
+        "xMaxYMin" => Some((1.0, 0.0)),
+        "xMinYMid" => Some((0.0, 0.5)),
+        "xMidYMid" => Some((0.5, 0.5)),
+        "xMaxYMid" => Some((1.0, 0.5)),
+        "xMinYMax" => Some((0.0, 1.0)),
+        "xMidYMax" => Some((0.5, 1.0)),
+        "xMaxYMax" => Some((1.0, 1.0)),
+        _ => return None,
+    };
+    let slice = match keywords.next() {
+        None | Some("meet") => false,
+        Some("slice") => true,
+        Some(_) => return None,
+    };
+    Some((alignment, slice))
 }
 
 /// Whether `value` is a length that `usvg` accepts, other than a percentage. `usvg` treats an
@@ -221,10 +396,11 @@ fn decode_bytes_sync(
     let image = if is_svg_document {
         parse_svg_document_in_memory(bytes, usvg_options, font_resolver)
             .ok()
-            .map(|(svg_tree, natural_sizes)| {
+            .map(|(svg_tree, natural_sizes, view_box)| {
                 RasterOrVectorImage::Vector(VectorImageData {
                     svg_tree: Arc::new(svg_tree),
                     natural_sizes,
+                    view_box,
                     cors_status: cors,
                 })
             })
@@ -361,6 +537,7 @@ struct VectorImageData {
     #[conditional_malloc_size_of]
     svg_tree: Arc<usvg::Tree>,
     natural_sizes: VectorImageNaturalSizes,
+    view_box: Option<SvgViewBox>,
     cors_status: CorsStatus,
 }
 
@@ -1311,10 +1488,17 @@ impl ImageCache for ImageCacheImpl {
 
         let store = self.store.clone();
         self.thread_pool.spawn(move || {
-            let transform = tiny_skia::Transform::from_scale(
-                tinyskia_requested_size.width() as f32 / natural_size.width(),
-                tinyskia_requested_size.height() as f32 / natural_size.height(),
-            );
+            // The pixmap can be smaller than the area that the SVG is drawn into, which decides
+            // how its contents fit.
+            let pixmap_width = tinyskia_requested_size.width() as f32;
+            let pixmap_height = tinyskia_requested_size.height() as f32;
+            let (width, height) = if requested_size.is_empty() {
+                (pixmap_width, pixmap_height)
+            } else {
+                (requested_size.width as f32, requested_size.height as f32)
+            };
+            let transform = svg_transform(vector_image.view_box, natural_size, width, height)
+                .post_scale(pixmap_width / width, pixmap_height / height);
             let mut pixmap = tiny_skia::Pixmap::new(
                 tinyskia_requested_size.width(),
                 tinyskia_requested_size.height(),
@@ -1335,6 +1519,12 @@ impl ImageCache for ImageCacheImpl {
             // doesn't use internal global state that could become invalid after the panic.
             SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
             let resvg_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                if vector_image
+                    .view_box
+                    .is_some_and(|view_box| view_box.has_background_color)
+                {
+                    paint_svg_background(&vector_image.svg_tree, transform, &mut pixmap);
+                }
                 resvg::render(&vector_image.svg_tree, transform, &mut pixmap.as_mut());
 
                 let bytes = pixmap.take();

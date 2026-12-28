@@ -680,12 +680,16 @@ fn test_svg_natural_sizes() {
             r#"width="60" height="30" viewBox="0 0 30 20""#,
             sizes(Some(60.), Some(30.), 2.),
         ),
-        // The image cache cannot resize these without distorting them.
-        (r#""#, sizes(Some(30.), Some(20.), 1.5)),
         (
             r#"width="60" height="100%" viewBox="0 0 30 20""#,
-            sizes(Some(60.), Some(20.), 3.),
+            sizes(Some(60.), None, 1.5),
         ),
+        (
+            r#"width="400%" height="10%" viewBox="0 0 30 20""#,
+            sizes(None, None, 1.5),
+        ),
+        // Without a `viewBox`, the image cache cannot resize an image without distorting it.
+        (r#""#, sizes(Some(30.), Some(20.), 1.5)),
     ] {
         assert_eq!(
             svg_natural_sizes(root_attributes),
@@ -898,6 +902,7 @@ fn load_svg(
     cache: &Arc<dyn ImageCache>,
     key_receiver: &Receiver<PipelineId>,
     url: &str,
+    source: Vec<u8>,
 ) -> PendingImageId {
     let url = ServoUrl::parse(url).unwrap();
     let origin = mock_origin();
@@ -915,7 +920,7 @@ fn load_svg(
     );
     cache.notify_pending_response(
         id,
-        FetchResponseMsg::ProcessResponseChunk(create_request_id(), svg_image_bytes().into()),
+        FetchResponseMsg::ProcessResponseChunk(create_request_id(), source.into()),
     );
     cache.notify_pending_response(
         id,
@@ -929,6 +934,86 @@ fn load_svg(
             return id;
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+/// The contents of an SVG fit the size that it is rasterized at as `preserveAspectRatio` says.
+fn test_svg_preserve_aspect_ratio() {
+    let (cache, key_receiver) = create_test_image_cache();
+    // The left, top, right and bottom edges of the pixels that are fully painted when an SVG
+    // that paints all of its `viewBox` is rasterized.
+    let painted_edges = |root_attributes: &str, width: i32, height: i32| {
+        let source = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" {root_attributes}>
+                <rect x="5" y="5" width="30" height="20"/>
+            </svg>"#
+        );
+        let url = format!("http://example.com/{}.svg", Uuid::new_v4());
+        let id = load_svg(&cache, &key_receiver, &url, source.into_bytes());
+        let size = webrender_api::units::DeviceIntSize::new(width, height);
+        let image = loop {
+            if let RasterizationResult::Image(image) = cache.rasterize_vector_image(id, size, None)
+            {
+                break image;
+            }
+            handle_pending_key_requests(&cache, &key_receiver);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let painted: Vec<_> = image
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, pixel)| pixel[3] == 255)
+            .map(|(index, _)| (index as i32 % width, index as i32 / width))
+            .collect();
+        (
+            painted.iter().map(|(x, _)| *x).min().unwrap(),
+            painted.iter().map(|(_, y)| *y).min().unwrap(),
+            painted.iter().map(|(x, _)| *x).max().unwrap() + 1,
+            painted.iter().map(|(_, y)| *y).max().unwrap() + 1,
+        )
+    };
+
+    let view_box = r#"viewBox="5 5 30 20""#;
+    let aligned = |value| format!(r#"{view_box} preserveAspectRatio="{value}""#);
+    for (root_attributes, size, expected) in [
+        (view_box.to_owned(), (60, 60), (0, 10, 60, 50)),
+        (view_box.to_owned(), (120, 40), (30, 0, 90, 40)),
+        (aligned("xMinYMin"), (60, 60), (0, 0, 60, 40)),
+        (aligned("xMaxYMax meet"), (60, 60), (0, 20, 60, 60)),
+        (aligned("xMidYMid slice"), (60, 60), (0, 0, 60, 60)),
+        (aligned("none"), (60, 60), (0, 0, 60, 60)),
+        // An invalid value has no effect.
+        (aligned("none none"), (60, 60), (0, 10, 60, 50)),
+        // The background of the root element is not a part of its contents.
+        (
+            format!(r#"{view_box} style="fill: red; background-color: green""#),
+            (60, 60),
+            (0, 0, 60, 60),
+        ),
+        // The size that the document has itself does not matter.
+        (
+            format!(r#"width="60" height="60" {view_box}"#),
+            (120, 40),
+            (30, 0, 90, 40),
+        ),
+        (
+            format!(r#"width="60" height="60" {}"#, aligned("xMidYMid slice")),
+            (60, 40),
+            (0, 0, 60, 40),
+        ),
+        // 31.4 by 20.93 rounded down and 31.9 by 21.27 rounded up leave no gap.
+        (view_box.to_owned(), (31, 20), (0, 0, 31, 20)),
+        (view_box.to_owned(), (32, 22), (0, 0, 32, 22)),
+    ] {
+        assert_eq!(
+            painted_edges(&root_attributes, size.0, size.1),
+            expected,
+            "{root_attributes} at {size:?}"
+        );
     }
 }
 
@@ -954,7 +1039,12 @@ fn test_changed_svg_keeps_last_rasterization() {
         }
     };
 
-    let first = load_svg(&cache, &key_receiver, "http://example.com/1.svg");
+    let first = load_svg(
+        &cache,
+        &key_receiver,
+        "http://example.com/1.svg",
+        svg_image_bytes(),
+    );
     assert!(cache.awaits_first_rasterization(first));
     assert_eq!(last_width(), None);
     finish_rasterization(first, 10);
@@ -962,7 +1052,12 @@ fn test_changed_svg_keeps_last_rasterization() {
     assert_eq!(last_width(), Some(10));
 
     // The new version is loaded, but it is not rasterized yet.
-    let second = load_svg(&cache, &key_receiver, "http://example.com/2.svg");
+    let second = load_svg(
+        &cache,
+        &key_receiver,
+        "http://example.com/2.svg",
+        svg_image_bytes(),
+    );
     assert!(cache.awaits_first_rasterization(second));
     assert_eq!(last_width(), Some(10));
     finish_rasterization(second, 20);
@@ -973,7 +1068,12 @@ fn test_changed_svg_keeps_last_rasterization() {
         cache.rasterize_vector_image(first, size(10), None),
         RasterizationResult::Image(_)
     ));
-    let third = load_svg(&cache, &key_receiver, "http://example.com/3.svg");
+    let third = load_svg(
+        &cache,
+        &key_receiver,
+        "http://example.com/3.svg",
+        svg_image_bytes(),
+    );
     finish_rasterization(third, 30);
     assert!(matches!(
         cache.rasterize_vector_image(first, size(10), None),

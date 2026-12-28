@@ -1582,7 +1582,7 @@ impl HTMLImageElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#density-corrected-intrinsic-width-and-height>
-    fn density_corrected_natural_width_and_height(&self) -> (u32, u32) {
+    pub(crate) fn density_corrected_natural_width_and_height(&self) -> (u32, u32) {
         // Step 1. Let density be img's current request's current pixel density.
         let current_request = self.current_request.borrow();
         let density = current_request.current_pixel_density.unwrap_or(1f64);
@@ -1602,6 +1602,22 @@ impl HTMLImageElement {
         // Step 6. If intrinsicHeight is not absent, then set intrinsicHeight to intrinsicHeight divided by density.
         // Step 7. Return the result of applying the default sizing algorithm with intrinsicWidth,
         // intrinsicHeight, and intrinsicRatio, using a default object size of 300 by 150.
+        if let Some(Image::Vector(image)) = &current_request.image {
+            let ratio = f64::from(image.natural_sizes.ratio);
+            let correct_density = |length| f64::from(length) / density;
+            let width = image.natural_sizes.width.map(correct_density);
+            let height = image.natural_sizes.height.map(correct_density);
+            let dimensions = match (width, height) {
+                (Some(_), Some(_)) => None,
+                (Some(width), None) => Some((width, width / ratio)),
+                (None, Some(height)) => Some((height * ratio, height)),
+                // The largest size with this ratio that fits. The density does not affect it.
+                (None, None) => Some(((150. * ratio).min(300.), (300. / ratio).min(150.))),
+            };
+            if let Some((width, height)) = dimensions {
+                return (width.round() as u32, height.round() as u32);
+            }
+        }
         let intrinsic_width = current_request
             .metadata
             .map(|metadata| (metadata.width as f64 / density) as u32)

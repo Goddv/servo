@@ -314,6 +314,19 @@ impl IndependentFormattingContext {
             .inline_content_sizes(layout_context, constraint_space, &self.contents)
     }
 
+    /// Whether this is a replaced element that has no inline size of its own, such as an SVG
+    /// with only a `viewBox`.
+    pub(crate) fn is_replaced_without_natural_inline_size(
+        &self,
+        target_writing_mode: WritingMode,
+    ) -> bool {
+        matches!(
+            &self.contents,
+            IndependentFormattingContextContents::Replaced(contents, _)
+                if contents.logical_natural_sizes(target_writing_mode).inline.is_none()
+        )
+    }
+
     /// Computes the tentative intrinsic block sizes that may be needed while computing
     /// the intrinsic inline sizes. Therefore, this ignores the values of the sizing
     /// properties in both axes.
