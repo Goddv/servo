@@ -1603,17 +1603,21 @@ impl HTMLImageElement {
         // Step 7. Return the result of applying the default sizing algorithm with intrinsicWidth,
         // intrinsicHeight, and intrinsicRatio, using a default object size of 300 by 150.
         if let Some(Image::Vector(image)) = &current_request.image {
-            let natural_sizes = image.natural_sizes;
-            if natural_sizes.width.is_none() && natural_sizes.height.is_none() {
+            let ratio = f64::from(image.natural_sizes.ratio);
+            let correct_density = |length| f64::from(length) / density;
+            let width = image.natural_sizes.width.map(correct_density);
+            let height = image.natural_sizes.height.map(correct_density);
+            let dimensions = match (width, height) {
+                (Some(_), Some(_)) => None,
+                (Some(width), None) => Some((width, width / ratio)),
+                (None, Some(height)) => Some((height * ratio, height)),
                 // The largest size with this ratio that fits. The density does not affect it.
-                let ratio = f64::from(natural_sizes.ratio);
-                return (
-                    (150. * ratio).min(300.).round() as u32,
-                    (300. / ratio).min(150.).round() as u32,
-                );
+                (None, None) => Some(((150. * ratio).min(300.), (300. / ratio).min(150.))),
+            };
+            if let Some((width, height)) = dimensions {
+                return (width.round() as u32, height.round() as u32);
             }
         }
-        // The metadata of an image with one natural dimension has the other one from the ratio.
         let intrinsic_width = current_request
             .metadata
             .map(|metadata| (metadata.width as f64 / density) as u32)
