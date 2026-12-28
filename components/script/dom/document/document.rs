@@ -906,6 +906,17 @@ impl Document {
             self.salvageable.set(false);
         }
 
+        // A document parked in session history cannot run the callbacks
+        // needed to release a transaction's object stores.
+        if self
+            .window
+            .as_global_scope()
+            .indexeddb_factory()
+            .is_some_and(|factory| factory.has_unfinished_transactions())
+        {
+            self.salvageable.set(false);
+        }
+
         // Step 3. For each WebTransport object transport whose relevant global object is window, run the context cleanup steps given transport.
         // TODO
 
