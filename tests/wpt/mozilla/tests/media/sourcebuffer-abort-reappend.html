@@ -36,9 +36,11 @@ promise_test(async t => {
   }
   const finished = new Promise(resolve => {
     let count = 0;
-    buffer.onupdateend = () => {
+    // Register after the recorder above. Reassigning the initialization
+    // handler would keep its earlier place in the listener list.
+    buffer.addEventListener("updateend", () => {
       if (++count === 2) resolve();
-    };
+    });
   });
   buffer.appendBuffer(bytes.subarray(461, 803));
   assert_true(buffer.updating);
