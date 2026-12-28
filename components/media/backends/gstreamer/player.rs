@@ -407,32 +407,44 @@ impl PlayerInner {
     }
 
     fn set_audio_track(&mut self, stream_index: i32, enabled: bool) -> Result<(), PlayerError> {
-        // GstPlay can select the default tracks before we receive metadata.
-        // Selecting an already active stream returns FALSE just like a failure.
-        if self
-            .player
-            .current_audio_track()
-            .is_none_or(|track| track.index() != stream_index)
-        {
+        // GstPlay hides disabled tracks and reports unchanged selections as
+        // failures. Enable first so an existing selection can resume.
+        let current = self.player.current_audio_track();
+        if !enabled {
+            if current.is_some_and(|track| track.index() == stream_index) {
+                self.player.set_audio_track_enabled(false);
+            }
+            return Ok(());
+        }
+        let current = current.or_else(|| {
+            self.player.set_audio_track_enabled(true);
+            self.player.current_audio_track()
+        });
+        if current.is_none_or(|track| track.index() != stream_index) {
             self.player
                 .set_audio_track(stream_index)
                 .map_err(|_| PlayerError::SetTrackFailed)?;
         }
-        self.player.set_audio_track_enabled(enabled);
         Ok(())
     }
 
     fn set_video_track(&mut self, stream_index: i32, enabled: bool) -> Result<(), PlayerError> {
-        if self
-            .player
-            .current_video_track()
-            .is_none_or(|track| track.index() != stream_index)
-        {
+        let current = self.player.current_video_track();
+        if !enabled {
+            if current.is_some_and(|track| track.index() == stream_index) {
+                self.player.set_video_track_enabled(false);
+            }
+            return Ok(());
+        }
+        let current = current.or_else(|| {
+            self.player.set_video_track_enabled(true);
+            self.player.current_video_track()
+        });
+        if current.is_none_or(|track| track.index() != stream_index) {
             self.player
                 .set_video_track(stream_index)
                 .map_err(|_| PlayerError::SetTrackFailed)?;
         }
-        self.player.set_video_track_enabled(enabled);
         Ok(())
     }
 }
