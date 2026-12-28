@@ -2352,6 +2352,11 @@ impl HTMLMediaElement {
 
         let player_id = {
             let player_guard = player.lock().unwrap();
+            if window.webview_state().muted.get()
+                && let Err(error) = player_guard.mute(true)
+            {
+                warn!("Could not mute new media player: {error:?}");
+            }
 
             // We flag the media to enable download buffering when it's supposed to be big and
             // that happens heuristically for videos with preload="auto" and audio that loops.

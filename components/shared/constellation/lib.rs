@@ -98,6 +98,8 @@ pub enum EmbedderToConstellationMessage {
     /// which means they use less resources, by stopping animations and running timers at a
     /// heavily limited rate.
     SetWebViewHidden(WebViewId, bool),
+    /// Silence media output from this WebView, including child frames.
+    SetWebViewMuted(WebViewId, bool),
     /// The Servo renderer scrolled and is updating the scroll states of the nodes in the
     /// given pipeline via the constellation.
     SetScrollStates(PipelineId, ScrollStateUpdate),
