@@ -158,6 +158,18 @@ impl SVGSVGElement {
         self.copy_paint_overrides(cx, &cloned_node, paint);
         self.process_use_elements(cx, &cloned_node);
 
+        // xml5ever declares namespaces from element names. Keeping an explicit
+        // default declaration too can make the image invalid XML. Only touch
+        // the paint copy, including subtrees imported by <use>. Parsed xmlns
+        // and setAttribute("xmlns", ...) have different attribute namespaces.
+        for node in cloned_node.traverse_preorder(ShadowIncluding::No) {
+            if let Some(element) = node.downcast::<Element>() {
+                for namespace in [ns!(xmlns), ns!()] {
+                    element.remove_attribute(cx, &namespace, &local_name!("xmlns"));
+                }
+            }
+        }
+
         let xml_source: String = cloned_node
             .xml_serialize(TraversalScope::IncludeNode)
             .map_err(|_| ())?
