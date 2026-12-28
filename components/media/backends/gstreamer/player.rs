@@ -1239,6 +1239,11 @@ impl MediaInstance for GStreamerPlayer {
     }
 
     fn mute(&self, val: bool) -> Result<(), MediaInstanceError> {
+        // A MediaElementAudioSourceNode feeds a Web Audio graph. Its
+        // destination applies the tab mute, leaving analysers upstream live.
+        if self.audio_renderer.is_some() {
+            return Ok(());
+        }
         if let Some(output) = self.mute_state.set_tab(val) {
             self.apply_mute(output);
         }
