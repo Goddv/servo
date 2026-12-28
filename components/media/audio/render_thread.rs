@@ -280,12 +280,14 @@ impl AudioRenderThread {
         };
         // Muting must keep scheduled sources and analysers running, and must
         // never change the result of an offline render.
-        let output = self.graph.process(&info);
+        let mut output = self.graph.process(&info);
         if self.muted && matches!(self.sink, Sink::RealTime(_)) {
-            Chunk::explicit_silence()
-        } else {
-            output
+            // Keep the channel layout stable across mute transitions.
+            for block in &mut output.blocks {
+                block.data_mut().fill(0.0);
+            }
         }
+        output
     }
 
     fn set_mute(&mut self, val: bool) {
