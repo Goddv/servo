@@ -227,6 +227,18 @@ where
                     let result = self.engine.create_database(bottle_id, name);
                     let _ = sender.send(result.map_err(|e| format!("{:?}", e)));
                 },
+                ClientStorageThreadMessage::DatabasePaths { bottle_id, sender } => {
+                    let result = self.engine.database_paths(bottle_id);
+                    let _ = sender.send(result.map_err(|e| format!("{e:?}")));
+                },
+                ClientStorageThreadMessage::GetDatabasePath {
+                    bottle_id,
+                    name,
+                    sender,
+                } => {
+                    let result = self.engine.get_database_path(bottle_id, name);
+                    let _ = sender.send(result.map_err(|e| format!("{e:?}")));
+                },
                 ClientStorageThreadMessage::DeleteDatabase {
                     bottle_id,
                     name,

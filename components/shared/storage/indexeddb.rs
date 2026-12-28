@@ -518,6 +518,7 @@ pub enum SyncOperation {
     GetDatabases(
         GenericCallback<BackendResult<Vec<DatabaseInfo>>>,
         ImmutableOrigin,
+        StorageProxyMap,
     ),
     /// Upgrades the version of the database
     UpgradeVersion(

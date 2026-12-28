@@ -86,6 +86,31 @@ impl ClientStorageThreadHandle {
         receiver
     }
 
+    pub fn database_paths(
+        &self,
+        bottle_id: i64,
+    ) -> GenericReceiver<Result<Vec<(String, PathBuf)>, String>> {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let message = ClientStorageThreadMessage::DatabasePaths { bottle_id, sender };
+        self.sender.send(message).unwrap();
+        receiver
+    }
+
+    pub fn get_database_path(
+        &self,
+        bottle_id: i64,
+        name: String,
+    ) -> GenericReceiver<Result<Option<PathBuf>, String>> {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let message = ClientStorageThreadMessage::GetDatabasePath {
+            bottle_id,
+            name,
+            sender,
+        };
+        self.sender.send(message).unwrap();
+        receiver
+    }
+
     pub fn delete_database(
         &self,
         bottle_id: i64,
@@ -219,6 +244,15 @@ pub enum ClientStorageThreadMessage {
         name: String,
         /// Boolean stands for "created".
         sender: GenericSender<Result<(PathBuf, bool), String>>,
+    },
+    DatabasePaths {
+        bottle_id: i64,
+        sender: GenericSender<Result<Vec<(String, PathBuf)>, String>>,
+    },
+    GetDatabasePath {
+        bottle_id: i64,
+        name: String,
+        sender: GenericSender<Result<Option<PathBuf>, String>>,
     },
     DeleteDatabase {
         bottle_id: i64,
