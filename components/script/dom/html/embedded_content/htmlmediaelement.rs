@@ -1385,7 +1385,7 @@ impl HTMLMediaElement {
         }
 
         // Reset the media player before loading the next source child.
-        self.reset_media_player(cx.no_gc());
+        self.reset_player_for_load(cx);
 
         self.current_source_child.set(Some(source));
 
@@ -1893,7 +1893,7 @@ impl HTMLMediaElement {
         }
 
         // Reset the media player for any previously playing media resource (see Step 11).
-        self.reset_media_player(cx.no_gc());
+        self.reset_player_for_load(cx);
 
         // Step 7. If the media element's networkState is not set to NETWORK_EMPTY, then:
         if network_state != NetworkState::Empty {
@@ -2396,6 +2396,18 @@ impl HTMLMediaElement {
             .setup(player_id, task_source, weak_video_renderer);
 
         Ok(())
+    }
+
+    fn reset_player_for_load(&self, cx: &mut JSContext) {
+        // Reset drops the handler and invalidates queued events from the old
+        // player, including the stop notification. Retire it synchronously.
+        if self.player.borrow().is_some() {
+            self.send_media_session_event(
+                cx,
+                MediaSessionEvent::PlaybackStateChange(MediaSessionPlaybackState::None_),
+            );
+        }
+        self.reset_media_player(cx.no_gc());
     }
 
     fn reset_media_player(&self, no_gc: &NoGC) {
@@ -3172,8 +3184,11 @@ impl HTMLMediaElement {
         let global = self.global();
         let media_session = global.as_window().Navigator(cx).MediaSession(cx);
 
-        media_session.register_media_instance(self);
-
+        if let MediaSessionEvent::PlaybackStateChange(state) = &event &&
+            !media_session.update_playback(self, state)
+        {
+            return;
+        }
         media_session.send_event(event);
     }
 
