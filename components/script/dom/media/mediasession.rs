@@ -5,7 +5,7 @@
 use dom_struct::dom_struct;
 use embedder_traits::{
     MediaMetadata as EmbedderMediaMetadata, MediaPositionState as EmbedderMediaPositionState,
-    MediaSessionActionType, MediaSessionEvent,
+    MediaSessionActionType, MediaSessionEvent, MediaSessionPlaybackState as PlayerState,
 };
 use js::context::JSContext;
 use rustc_hash::FxBuildHasher;
@@ -48,9 +48,11 @@ pub(crate) struct MediaSession {
             FxBuildHasher,
         >,
     >,
-    /// The media instance controlled by this media session.
-    /// For now only HTMLMediaElements are controlled by media sessions.
-    media_instance: DomRefCell<Option<MediaElementWeakRef>>,
+    /// A document has one session but can have several players. The most
+    /// recently started player still playing gets the default media actions.
+    playing: DomRefCell<Vec<MediaElementWeakRef>>,
+    /// When the last player pauses, keep it available for Play.
+    paused: DomRefCell<Option<MediaElementWeakRef>>,
 }
 
 impl MediaSession {
@@ -60,7 +62,8 @@ impl MediaSession {
             metadata: DomRefCell::new(None),
             playback_state: DomRefCell::new(MediaSessionPlaybackState::None),
             action_handlers: DomRefCell::new(HashMapTracedValues::new_fx()),
-            media_instance: DomRefCell::new(None),
+            playing: DomRefCell::new(Vec::new()),
+            paused: DomRefCell::new(None),
         }
     }
 
@@ -68,8 +71,41 @@ impl MediaSession {
         reflect_dom_object(cx, Box::new(MediaSession::new_inherited()), window)
     }
 
-    pub(crate) fn register_media_instance(&self, media_instance: &HTMLMediaElement) {
-        *self.media_instance.borrow_mut() = Some(MediaElementWeakRef::new(media_instance));
+    /// Return whether this player's change applies to the whole document.
+    /// A player may report Paused during preroll without ever having played.
+    pub(crate) fn update_playback(&self, element: &HTMLMediaElement, state: &PlayerState) -> bool {
+        let mut playing = self.playing.borrow_mut();
+        let mut was_playing = false;
+        playing.retain(|entry| {
+            let Some(other) = entry.root() else {
+                return false;
+            };
+            if &*other == element {
+                was_playing = true;
+                return false;
+            }
+            true
+        });
+        if matches!(state, PlayerState::Playing) {
+            playing.push(MediaElementWeakRef::new(element));
+            *self.paused.borrow_mut() = None;
+            return true;
+        }
+        if !playing.is_empty() {
+            return false;
+        }
+
+        let mut paused = self.paused.borrow_mut();
+        if was_playing && matches!(state, PlayerState::Paused) {
+            *paused = Some(MediaElementWeakRef::new(element));
+            return true;
+        }
+        let last = paused.as_ref().and_then(MediaElementWeakRef::root);
+        if matches!(state, PlayerState::None_) && last.as_deref() == Some(element) {
+            *paused = None;
+            return true;
+        }
+        was_playing
     }
 
     pub(crate) fn handle_action(
@@ -86,12 +122,19 @@ impl MediaSession {
             return;
         }
 
-        // Default action. The borrow of the media instance is released before the
-        // element is used, since calling into it can run script.
-        let media_instance = {
-            let media_instance = self.media_instance.borrow();
-            media_instance.as_ref().and_then(|media| media.root())
-        };
+        // Release both borrows before calling into the element, which can run script.
+        let media_instance = self
+            .playing
+            .borrow()
+            .iter()
+            .rev()
+            .find_map(MediaElementWeakRef::root)
+            .or_else(|| {
+                self.paused
+                    .borrow()
+                    .as_ref()
+                    .and_then(MediaElementWeakRef::root)
+            });
         if let Some(media) = media_instance {
             match action {
                 MediaSessionActionType::Play => {
