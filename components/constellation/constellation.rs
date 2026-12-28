@@ -525,8 +525,11 @@ pub struct Constellation<STF, SWF> {
     /// If True, exits on thread failure instead of displaying about:failure
     hard_fail: bool,
 
-    /// Pipeline ID of the active media session.
+    /// Target for media keys. Pausing the last player keeps it resumable.
     active_media_session: Option<PipelineId>,
+
+    /// Playing documents, in the order they started. Several can share a WebView.
+    playing_media_sessions: Vec<(WebViewId, PipelineId)>,
 
     /// Aggregate screen wake lock count across all webviews. The provider is notified
     /// only when this transitions 0→1 (acquire) or N→0 (release).
@@ -786,6 +789,7 @@ where
                     active_keyboard_modifiers: Modifiers::empty(),
                     hard_fail,
                     active_media_session: None,
+                    playing_media_sessions: Vec::new(),
                     screen_wake_lock_count: 0,
                     wake_lock_provider: state.wake_lock_provider,
                     #[cfg(feature = "multiprocess")]
@@ -2228,22 +2232,16 @@ where
                 );
             },
             ScriptToConstellationMessage::MediaSessionEvent(pipeline_id, event) => {
-                // Unlikely at this point, but we may receive events coming from
-                // different media sessions, so we set the active media session based
-                // on Playing events.
-                // The last media session claiming to be in playing state is set to
-                // the active media session.
-                // Events coming from inactive media sessions are discarded.
-                if self.active_media_session.is_some() &&
-                    let MediaSessionEvent::PlaybackStateChange(ref state) = event &&
-                    !matches!(
-                        state,
-                        MediaSessionPlaybackState::Playing | MediaSessionPlaybackState::Paused
-                    )
-                {
-                    return;
-                };
-                self.active_media_session = Some(pipeline_id);
+                // The target for media keys is global, but each WebView needs
+                // its own stop notification even when another tab is playing.
+                if let MediaSessionEvent::PlaybackStateChange(state) = &event {
+                    if !self.pipelines.contains_key(&pipeline_id) {
+                        return;
+                    }
+                    if !self.update_media_session(webview_id, pipeline_id, state) {
+                        return;
+                    }
+                }
                 self.constellation_to_embedder_proxy.send(
                     ConstellationToEmbedderMsg::MediaSessionEvent(webview_id, event),
                 );
@@ -3499,6 +3497,23 @@ where
         let Some(pipeline) = self.pipelines.remove(&pipeline_id) else {
             return;
         };
+
+        // A frame can disappear without its player sending a final stop.
+        if self
+            .playing_media_sessions
+            .contains(&(pipeline.webview_id, pipeline_id))
+            || self.active_media_session == Some(pipeline_id)
+        {
+            let stopped = MediaSessionPlaybackState::None_;
+            if self.update_media_session(pipeline.webview_id, pipeline_id, &stopped) {
+                self.constellation_to_embedder_proxy.send(
+                    ConstellationToEmbedderMsg::MediaSessionEvent(
+                        pipeline.webview_id,
+                        MediaSessionEvent::PlaybackStateChange(stopped),
+                    ),
+                );
+            }
+        }
 
         self.stop_waiting_for_pending_service_worker_state_update(&pipeline_id);
 
@@ -6914,6 +6929,37 @@ where
             ),
             "Set accessibility active after closure",
         );
+    }
+
+    /// Return whether this playback change applies to the whole WebView.
+    fn update_media_session(
+        &mut self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        state: &MediaSessionPlaybackState,
+    ) -> bool {
+        self.playing_media_sessions
+            .retain(|&(_, id)| id != pipeline_id);
+        if matches!(state, MediaSessionPlaybackState::Playing) {
+            self.playing_media_sessions.push((webview_id, pipeline_id));
+            self.active_media_session = Some(pipeline_id);
+            return true;
+        }
+
+        if self.active_media_session == Some(pipeline_id) {
+            self.active_media_session = self
+                .playing_media_sessions
+                .last()
+                .map(|&(_, id)| id)
+                .or_else(|| {
+                    matches!(state, MediaSessionPlaybackState::Paused).then_some(pipeline_id)
+                });
+        }
+        // A paused or stopped iframe must not silence another playing frame.
+        !self
+            .playing_media_sessions
+            .iter()
+            .any(|&(id, _)| id == webview_id)
     }
 
     #[servo_tracing::instrument(skip_all)]
