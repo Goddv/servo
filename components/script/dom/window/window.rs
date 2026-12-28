@@ -45,8 +45,8 @@ use js::rust::{
     CustomAutoRooterGuard, HandleObject, HandleValue, MutableHandleObject, MutableHandleValue,
 };
 use layout_api::{
-    AccessibilityActionRequest, AccessibilityDamage, AxesOverflow, BoxAreaType, CSSPixelRectVec,
-    ContainerTimingRecord, FragmentType, HitTestFlags, LCPCandidate, Layout,
+    AccessibilityActionRequest, AccessibilityDamage, AnimationBaseStyle, AxesOverflow, BoxAreaType,
+    CSSPixelRectVec, ContainerTimingRecord, FragmentType, HitTestFlags, LCPCandidate, Layout,
     LayoutImageDestination, PendingImage, PendingImageState, PendingRasterizationImage,
     PendingSvgSerialization, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowRequest,
     ReflowRequestAccessibility, ReflowRequestRestyle, ReflowStatistics, RestyleReason,
@@ -101,8 +101,8 @@ use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::WebStorageType;
 use style::dom::OpaqueNode;
 use style::error_reporting::{ContextualParseError, ParseErrorReporter};
-use style::properties::PropertyId;
 use style::properties::style_structs::Font;
+use style::properties::{ComputedValues, PropertyDeclarationBlock, PropertyId};
 use style::selector_parser::{PseudoElement, SelectorParser};
 use style::str::HTML_SPACE_CHARACTERS;
 use style::stylesheets::{Origin as StyleOrigin, UrlExtraData};
@@ -2123,24 +2123,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
             .filter(|pseudo| pseudo.starts_with(':'))
             .and_then(|pseudo| {
                 // Step 3.1: Parse pseudoElt as a <pseudo-element-selector>, and let type be the result.
-                let pseudo = pseudo.str();
-                let pseudo = pseudo
-                    .strip_prefix("::")
-                    .or_else(|| {
-                        pseudo
-                            .strip_prefix(":")
-                            .filter(|pseudo_name| is_css2_pseudo_element(pseudo_name))
-                    })
-                    .and_then(|pseudo_name| {
-                        SelectorParser {
-                            stylesheet_origin: StyleOrigin::Author,
-                            namespaces: &Default::default(),
-                            url_data: &UrlExtraData(self.Document().url().get_arc()),
-                            for_supports_rule: false,
-                        }
-                        .parse_pseudo_element(pseudo_name)
-                        .ok()
-                    });
+                let pseudo = self.parse_pseudo_element_selector(&pseudo.str());
                 // Step 3.2: If type is failure, or is a ::slotted() or ::part()
                 // pseudo-element, let obj be null.
                 is_null = pseudo.is_none();
@@ -2839,6 +2822,56 @@ impl Window {
         cx: &mut JSContext,
         reflow_goal: ReflowGoal,
     ) -> (ReflowPhasesRun, ReflowStatistics) {
+        let animation_phases_run = self.update_script_animations(cx, &reflow_goal);
+        let (phases_run, statistics) = self.reflow_once(cx, reflow_goal);
+        (animation_phases_run.union(phases_run), statistics)
+    }
+
+    /// Bring the values of animations made from script up to date, so that the reflow that
+    /// follows shows them. They depend on the style that their target has without them.
+    fn update_script_animations(
+        &self,
+        cx: &mut JSContext,
+        reflow_goal: &ReflowGoal,
+    ) -> ReflowPhasesRun {
+        // An animated element can inherit from another one, whose animation changes the style
+        // that the first one builds on. Bound the time that this can take.
+        const MAXIMUM_PASSES: usize = 5;
+
+        let mut phases_run = ReflowPhasesRun::empty();
+        let document = self.Document();
+        let animation_manager = document.animation_manager();
+        if !animation_manager.has_script_animation_targets() || !document.is_fully_active() {
+            return phases_run;
+        }
+        let is_query = *reflow_goal != ReflowGoal::UpdateTheRendering;
+        if is_query {
+            // This can change the size of the viewport.
+            self.flush_ancestor_layouts_if_necessary(cx);
+        } else if self.layout_blocked() {
+            return phases_run;
+        }
+
+        for _ in 0..MAXIMUM_PASSES {
+            let restyle_reason = document.restyle_reason(cx.no_gc());
+            if restyle_reason.needs_restyle() {
+                animation_manager.note_restyle(restyle_reason);
+                phases_run |= self
+                    .reflow_once(cx, ReflowGoal::LayoutQuery(QueryMsg::StyleQuery))
+                    .0;
+            }
+            if !animation_manager.update_script_animations(&document, cx, is_query) {
+                break;
+            }
+        }
+        phases_run
+    }
+
+    fn reflow_once(
+        &self,
+        cx: &mut JSContext,
+        reflow_goal: ReflowGoal,
+    ) -> (ReflowPhasesRun, ReflowStatistics) {
         let document = self.Document();
 
         // Never reflow inactive Documents.
@@ -3372,6 +3405,54 @@ impl Window {
         // > Perform a scroll of box to position, element as the associated element and behavior as
         // > the scroll behavior.
         self.perform_a_scroll(cx, x, y, scroll_id, behavior, Some(element));
+    }
+
+    /// See [`Layout::query_animation_base_styles`]. This does not force a reflow.
+    pub(crate) fn animation_base_styles_query(
+        &self,
+        elements: &[(TrustedNodeAddress, Option<AnimationBaseStyle>)],
+    ) -> Vec<Option<AnimationBaseStyle>> {
+        let document = self.Document();
+        self.layout.borrow().query_animation_base_styles(
+            elements,
+            document.animation_manager().sets(),
+            document.current_animation_timeline_value(),
+        )
+    }
+
+    /// See [`Layout::query_animation_keyframe_styles`]. This does not force a reflow.
+    pub(crate) fn animation_keyframe_styles_query(
+        &self,
+        node: &Node,
+        base_style: &AnimationBaseStyle,
+        keyframes: Vec<PropertyDeclarationBlock>,
+    ) -> Vec<ServoArc<ComputedValues>> {
+        let document = self.Document();
+        self.layout.borrow().query_animation_keyframe_styles(
+            node.to_trusted_node_address(),
+            base_style,
+            keyframes,
+            document.animation_manager().sets(),
+            document.current_animation_timeline_value(),
+        )
+    }
+
+    /// Parse a `<pseudo-element-selector>`, including those that CSS 2 allows to be written with
+    /// a single colon.
+    pub(crate) fn parse_pseudo_element_selector(&self, selector: &str) -> Option<PseudoElement> {
+        let pseudo_name = selector.strip_prefix("::").or_else(|| {
+            selector
+                .strip_prefix(':')
+                .filter(|pseudo_name| is_css2_pseudo_element(pseudo_name))
+        })?;
+        SelectorParser {
+            stylesheet_origin: StyleOrigin::Author,
+            namespaces: &Default::default(),
+            url_data: &UrlExtraData(self.Document().url().get_arc()),
+            for_supports_rule: false,
+        }
+        .parse_pseudo_element(pseudo_name)
+        .ok()
     }
 
     pub(crate) fn resolved_style_query(

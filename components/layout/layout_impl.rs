@@ -23,13 +23,13 @@ use fonts::{FontContext, FontContextWebFontMethods, TypographicMode};
 use fonts_traits::{StylesheetWebFontLoadFinishedCallback, WebFontSetDifference};
 use icu_locale_core::subtags::Language;
 use layout_api::{
-    AccessibilityActionRequest, AccessibilityDamage, AxesOverflow, BoxAreaType, CSSPixelRectVec,
-    ContainerTimingRecord, DangerousStyleElement, DangerousStyleNode, HitTestFlags, HitTestResult,
-    IFrameSizes, Layout, LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory, LayoutNode,
-    NodeRenderingType, OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun,
-    ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult,
-    ReflowStatistics, RelativeSelectorMutation, ScrollContainerQueryFlags, ScrollContainerResponse, SegmentGranularity,
-    TrustedNodeAddress, with_layout_state,
+    AccessibilityActionRequest, AccessibilityDamage, AnimationBaseStyle, AxesOverflow, BoxAreaType,
+    CSSPixelRectVec, ContainerTimingRecord, DangerousStyleElement, DangerousStyleNode,
+    HitTestFlags, HitTestResult, IFrameSizes, Layout, LayoutConfig, LayoutDamage, LayoutElement,
+    LayoutFactory, LayoutNode, NodeRenderingType, OffsetParentResponse, PhysicalSides, QueryMsg,
+    ReflowGoal, ReflowPhasesRun, ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle,
+    ReflowResult, ReflowStatistics, RelativeSelectorMutation, ScrollContainerQueryFlags,
+    ScrollContainerResponse, SegmentGranularity, TrustedNodeAddress, with_layout_state,
 };
 use log::{debug, warn};
 use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
@@ -69,7 +69,10 @@ use style::invalidation::element::restyle_hints::RestyleHint;
 use style::invalidation::stylesheets::StylesheetInvalidationSet;
 use style::media_queries::{MediaList, MediaType};
 use style::properties::style_structs::Font;
-use style::properties::{ComputedValues, LonghandId, NonCustomPropertyId, PropertyId, ShorthandId};
+use style::properties::{
+    ComputedValues, LonghandId, NonCustomPropertyId, PropertyDeclarationBlock, PropertyId,
+    ShorthandId,
+};
 use style::queries::values::{
     PrefersColorScheme, PrefersContrast, PrefersReducedMotion, PrefersReducedTransparency,
 };
@@ -99,6 +102,7 @@ use crate::display_list::{
 use crate::dom::{CONTAINER_SIZE_QUERY_COUNT, DOMLayoutData, NodeExt};
 use crate::query::{
     BoxAreaInclusion, find_character_offset_in_fragment_descendants, get_the_text_steps,
+    process_animation_base_style_query, process_animation_keyframe_styles_query,
     process_box_area_request, process_box_areas_request, process_client_rect_request,
     process_containing_block_descendant_query, process_containing_block_query,
     process_current_css_zoom_query, process_effective_overflow_query,
@@ -651,6 +655,85 @@ impl Layout for LayoutThread {
                 value,
                 self.url.clone(),
                 shared_author_lock,
+            )
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_animation_base_styles(
+        &self,
+        elements: &[(TrustedNodeAddress, Option<AnimationBaseStyle>)],
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+    ) -> Vec<Option<AnimationBaseStyle>> {
+        with_layout_state(|| {
+            let Some((first, _)) = elements.first() else {
+                return Vec::new();
+            };
+            let first = unsafe { ServoLayoutNode::new(first) };
+            let document = unsafe { first.dangerous_style_node() }.owner_doc();
+            let shared_locks = document.shared_style_locks();
+            let guards = StylesheetGuards {
+                author: &shared_locks.author.read(),
+                ua_or_user: &shared_locks.ua_or_user.read(),
+            };
+            let snapshot_map = SnapshotMap::new();
+            let shared_style_context = self.build_shared_style_context(
+                guards,
+                &snapshot_map,
+                animation_timeline_value,
+                &animations,
+                TraversalFlags::empty(),
+            );
+            elements
+                .iter()
+                .map(|(node, previous)| {
+                    process_animation_base_style_query(
+                        &shared_style_context,
+                        unsafe { ServoLayoutNode::new(node) },
+                        previous.as_ref(),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_animation_keyframe_styles(
+        &self,
+        node: TrustedNodeAddress,
+        base_style: &AnimationBaseStyle,
+        keyframes: Vec<PropertyDeclarationBlock>,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+    ) -> Vec<ServoArc<ComputedValues>> {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            let document = unsafe { node.dangerous_style_node() }.owner_doc();
+            let shared_locks = document.shared_style_locks();
+            // The keyframes are not visible to anything else, so they can be put behind the lock
+            // before it is read.
+            let keyframes: Vec<_> = keyframes
+                .into_iter()
+                .map(|block| ServoArc::new(shared_locks.author.wrap(block)))
+                .collect();
+            let guards = StylesheetGuards {
+                author: &shared_locks.author.read(),
+                ua_or_user: &shared_locks.ua_or_user.read(),
+            };
+            let snapshot_map = SnapshotMap::new();
+            let shared_style_context = self.build_shared_style_context(
+                guards,
+                &snapshot_map,
+                animation_timeline_value,
+                &animations,
+                TraversalFlags::empty(),
+            );
+            process_animation_keyframe_styles_query(
+                &shared_style_context,
+                node,
+                base_style,
+                &keyframes,
             )
         })
     }

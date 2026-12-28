@@ -9,11 +9,11 @@ interface KeyframeEffect : AnimationEffect {
               object?        keyframes,
               optional (unrestricted double or KeyframeEffectOptions) options = {});
 //   constructor(KeyframeEffect source);
-//   attribute Element?           target;
-//   attribute CSSOMString?       pseudoElement;
-//   attribute CompositeOperation composite;
+   attribute Element?           target;
+   [SetterThrows] attribute CSSOMString?       pseudoElement;
+   attribute CompositeOperation composite;
    [Throws] sequence<object> getKeyframes();
-   undefined        setKeyframes(object? keyframes);
+   [Throws] undefined        setKeyframes(object? keyframes);
 };
 
 // https://drafts.csswg.org/web-animations-1/#dictdef-keyframeeffectoptions

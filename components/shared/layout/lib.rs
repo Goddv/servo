@@ -83,7 +83,8 @@ use style::invalidation::element::invalidation_map::TSStateForInvalidation;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::logical_geometry::WritingMode;
 use style::properties::style_structs::Font;
-use style::properties::{ComputedValues, PropertyId};
+use style::properties::{ComputedValues, PropertyDeclarationBlock, PropertyId};
+use style::rule_tree::StrongRuleNode;
 use style::selector_parser::{PseudoElement, RestyleDamage, Snapshot};
 use style::stylesheets::{DocumentStyleSheet, Stylesheet};
 use style::stylist::Stylist;
@@ -627,6 +628,24 @@ pub trait Layout {
         animations: DocumentAnimationSet,
         animation_timeline_value: f64,
     ) -> Option<ServoArc<Font>>;
+    /// For each of the given elements, return the style that animations made from script build
+    /// on, or `None` if that is still the one given along with the element.
+    fn query_animation_base_styles(
+        &self,
+        elements: &[(TrustedNodeAddress, Option<AnimationBaseStyle>)],
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+    ) -> Vec<Option<AnimationBaseStyle>>;
+    /// Return the style that the given element would have with each of `keyframes` applied to it
+    /// as the only animation, so that the computed values of those keyframes can be read from it.
+    fn query_animation_keyframe_styles(
+        &self,
+        node: TrustedNodeAddress,
+        base_style: &AnimationBaseStyle,
+        keyframes: Vec<PropertyDeclarationBlock>,
+        animations: DocumentAnimationSet,
+        animation_timeline_value: f64,
+    ) -> Vec<ServoArc<ComputedValues>>;
     fn query_scrolling_area(&self, node: Option<TrustedNodeAddress>) -> Rect<i32, CSSPixel>;
     /// Find the closest character offset of the point within descendants of the given
     /// node, if it has text content. This works even if the point is outside of all of
@@ -884,6 +903,24 @@ impl RestyleReason {
     pub fn needs_restyle(&self) -> bool {
         !self.is_empty()
     }
+}
+
+/// The style of an element without the effect of animations made from script, which is what
+/// those animations start from.
+#[derive(Clone)]
+pub struct AnimationBaseStyle {
+    /// The element's style with its CSS animations and transitions, but without animations made
+    /// from script.
+    pub style: ServoArc<ComputedValues>,
+    /// The rules that match the element, without any kind of animation.
+    pub rules: StrongRuleNode,
+    /// The style that the element inherits from.
+    pub parent_style: Option<ServoArc<ComputedValues>>,
+    /// The style of the closest ancestor that has a box.
+    pub layout_parent_style: Option<ServoArc<ComputedValues>>,
+    /// Whether CSS animations or transitions are part of `style`. Their values change without
+    /// the rules or the parent changing.
+    pub has_css_animations: bool,
 }
 
 /// Information derived from a layout pass that needs to be returned to the script thread.

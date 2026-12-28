@@ -28,7 +28,7 @@ use style::bloom::each_relevant_element_hash;
 use style::context::SharedStyleContext;
 use style::data::{ElementDataMut, ElementDataRef};
 use style::dom::{LayoutIterator, TDocument, TElement, TNode, TShadowRoot};
-use style::properties::{ComputedValues, PropertyDeclarationBlock};
+use style::properties::{ComputedValues, Importance, PropertyDeclarationBlock};
 use style::selector_parser::{
     AttrValue as SelectorAttrValue, Lang, NonTSPseudoClass, PseudoElement, RestyleDamage,
     SelectorImpl, extended_filtering,
@@ -180,11 +180,28 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     ) -> Option<Arc<StyleLocked<PropertyDeclarationBlock>>> {
         let node = self.as_node();
         let document = node.owner_doc();
-        context.animations.get_animation_declarations(
+        let author_lock = &document.shared_style_locks().author;
+        let css_animations = context.animations.get_animation_declarations(
             &AnimationSetKey::new_for_non_pseudo(node.opaque()),
             context.current_time_for_animations,
-            &document.shared_style_locks().author,
-        )
+            author_lock,
+        );
+
+        // Animations made from script go on top of CSS animations.
+        let Some(script_animations) = self.element.script_animation_declarations() else {
+            return css_animations;
+        };
+        let Some(css_animations) = css_animations else {
+            return Some(script_animations.clone());
+        };
+        let mut declarations = css_animations.read_with(context.guards.author).clone();
+        for declaration in script_animations
+            .read_with(context.guards.author)
+            .declarations()
+        {
+            declarations.push(declaration.clone(), Importance::Normal);
+        }
+        Some(Arc::new(author_lock.wrap(declarations)))
     }
 
     fn transition_rule(
@@ -193,11 +210,26 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     ) -> Option<Arc<StyleLocked<PropertyDeclarationBlock>>> {
         let node = self.as_node();
         let document = node.owner_doc();
-        context.animations.get_transition_declarations(
+        let author_lock = &document.shared_style_locks().author;
+        let transitions = context.animations.get_transition_declarations(
             &AnimationSetKey::new_for_non_pseudo(node.opaque()),
             context.current_time_for_animations,
-            &document.shared_style_locks().author,
-        )
+            author_lock,
+        )?;
+
+        // The cascade puts transitions above any animation, but animations made from script have
+        // a higher composite order than transitions.
+        let Some(script_animations) = self.element.script_animation_declarations() else {
+            return Some(transitions);
+        };
+        let script_animations = script_animations.read_with(context.guards.author);
+        let mut declarations = PropertyDeclarationBlock::new();
+        for declaration in transitions.read_with(context.guards.author).declarations() {
+            if !script_animations.contains(declaration.id()) {
+                declarations.push(declaration.clone(), Importance::Normal);
+            }
+        }
+        (!declarations.is_empty()).then(|| Arc::new(author_lock.wrap(declarations)))
     }
 
     fn state(&self) -> ElementState {
@@ -367,9 +399,10 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         // This is not used for pseudo elements currently so we can use the non-pseudo key.
         let key = AnimationSetKey::new_for_non_pseudo(self.as_node().opaque());
         self.may_have_animations() &&
-            context
-                .animations
-                .has_active_animations_or_transitions(&key)
+            (self.element.script_animation_declarations().is_some() ||
+                context
+                    .animations
+                    .has_active_animations_or_transitions(&key))
     }
 
     fn has_css_animations(

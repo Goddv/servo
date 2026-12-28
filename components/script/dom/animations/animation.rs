@@ -5,15 +5,16 @@
 //! The playback model of <https://drafts.csswg.org/web-animations-1/#animations>.
 //!
 //! Animations keep time, change state, settle their promises and fire their events as the spec
-//! describes. Their effects are not composited into style yet: an element animated from script
-//! is drawn with its own style while the animation runs, and `commitStyles()` commits the
-//! keyframe nearest the animation's progress.
+//! describes. Whenever something changes that their effect depends on, they tell the element that
+//! the effect targets. See [`crate::dom::effectstack`] for how that ends up in its style.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dom_struct::dom_struct;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
+use layout_api::QueryMsg;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::inheritance::Castable;
@@ -23,7 +24,7 @@ use script_bindings::root::{Dom, DomRoot};
 use script_bindings::str::DOMString;
 use stylo_atoms::Atom;
 
-use crate::dom::animationeffect::AnimationEffect;
+use crate::dom::animationeffect::{AnimationEffect, Phase};
 use crate::dom::animationplaybackevent::AnimationPlaybackEvent;
 use crate::dom::bindings::codegen::Bindings::AnimationBinding::{
     AnimationMethods, AnimationPlayState, AnimationReplaceState,
@@ -38,11 +39,13 @@ use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::css::cssstyledeclaration::CSSStyleDeclaration;
+use crate::dom::effectstack::compute_effect_stack;
 use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::keyframeeffect::KeyframeEffect;
+use crate::dom::node::{Node, NodeTraits};
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::types::AnimationTimeline;
@@ -100,11 +103,21 @@ pub(crate) struct Animation {
     finish_notification_queued: Cell<bool>,
 
     /// <https://drafts.csswg.org/web-animations-1/#animation-replace-state>
-    persisted: Cell<bool>,
+    replace_state: Cell<AnimationReplaceState>,
+
+    /// The position of this animation in the global animation list, which decides between
+    /// animations of the same property.
+    /// <https://drafts.csswg.org/web-animations-1/#animation-class>
+    sequence_number: u64,
+
+    /// Whether the document updates this animation on its animation frames.
+    has_animation_frames: Cell<bool>,
 }
 
 impl Animation {
     fn new_inherited(ready_promise: TracedPromise, finished_promise: TracedPromise) -> Self {
+        static NEXT_SEQUENCE_NUMBER: AtomicU64 = AtomicU64::new(0);
+
         Self {
             event_target: EventTarget::new_inherited(),
             id: Default::default(),
@@ -119,7 +132,9 @@ impl Animation {
             ready_promise: DomRefCell::new(ready_promise),
             finished_promise: DomRefCell::new(finished_promise),
             finish_notification_queued: Cell::new(false),
-            persisted: Cell::new(false),
+            replace_state: Cell::new(AnimationReplaceState::Active),
+            sequence_number: NEXT_SEQUENCE_NUMBER.fetch_add(1, Ordering::Relaxed),
+            has_animation_frames: Cell::new(false),
         }
     }
 
@@ -225,17 +240,145 @@ impl Animation {
         AnimationPlayState::Running
     }
 
+    pub(crate) fn sequence_number(&self) -> u64 {
+        self.sequence_number
+    }
+
+    pub(crate) fn keyframe_effect(&self) -> Option<DomRoot<KeyframeEffect>> {
+        self.associated_effect
+            .get()
+            .and_then(DomRoot::downcast::<KeyframeEffect>)
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#in-effect>
+    pub(crate) fn is_in_effect(&self) -> bool {
+        self.associated_effect
+            .get()
+            .is_some_and(|effect| effect.transformed_progress().is_some())
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#current>
+    fn is_current(&self) -> bool {
+        let Some(effect) = self.associated_effect.get() else {
+            return false;
+        };
+        match effect.phase() {
+            Phase::Active => self.play_state() != AnimationPlayState::Finished,
+            Phase::Before => self.playback_rate.get() > 0.0,
+            Phase::After => self.playback_rate.get() < 0.0,
+            Phase::Idle => false,
+        }
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#relevant-animations>
+    pub(crate) fn is_relevant(&self) -> bool {
+        self.replace_state.get() != AnimationReplaceState::Removed &&
+            (self.is_in_effect() || self.is_current())
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#replaceable-animation>
+    pub(crate) fn is_replaceable(&self) -> bool {
+        self.replace_state.get() != AnimationReplaceState::Removed &&
+            self.play_state() == AnimationPlayState::Finished &&
+            self.has_active_timeline() &&
+            self.is_in_effect()
+    }
+
+    pub(crate) fn is_persisted(&self) -> bool {
+        self.replace_state.get() == AnimationReplaceState::Persisted
+    }
+
+    /// The steps for one animation of
+    /// <https://drafts.csswg.org/web-animations-1/#remove-replaced-animations>.
+    pub(crate) fn remove_replaced(&self, no_gc: &NoGC) {
+        // Step 1. Set animation's replace state to removed.
+        self.replace_state.set(AnimationReplaceState::Removed);
+        self.update_effect_stack(no_gc);
+
+        // Step 2. Create an AnimationPlaybackEvent, removeEvent.
+        // Step 3. Set removeEvent's type attribute to remove.
+        // Step 4. Set removeEvent's currentTime attribute to the current time of animation.
+        // Step 5. Set removeEvent's timelineTime attribute to the current time of the timeline
+        // with which animation is associated.
+        // Step 6. If animation has a document for timing, then append removeEvent to its document
+        // for timing's pending animation event queue along with its target, animation.
+        self.queue_playback_event(
+            Atom::from("remove"),
+            self.current_time(),
+            self.timeline_time(),
+        );
+    }
+
+    /// Tell the element that this animation's effect applies to about a change that may affect
+    /// its style.
+    fn update_effect_stack(&self, no_gc: &NoGC) {
+        let Some(target) = self
+            .keyframe_effect()
+            .and_then(|effect| effect.styled_target())
+        else {
+            return;
+        };
+        if target.update_script_animation(no_gc, self, self.is_relevant()) {
+            target
+                .owner_document_unrooted(no_gc)
+                .animation_manager()
+                .note_script_animation_change(&target);
+        }
+    }
+
+    /// The effect is about to be taken away or to get a different target, so the current target
+    /// is no longer affected by this animation.
+    pub(crate) fn leave_effect_stack(&self, no_gc: &NoGC) {
+        let Some(target) = self
+            .keyframe_effect()
+            .and_then(|effect| effect.styled_target())
+        else {
+            return;
+        };
+        if target.update_script_animation(no_gc, self, false) {
+            target
+                .owner_document_unrooted(no_gc)
+                .animation_manager()
+                .note_script_animation_change(&target);
+        }
+    }
+
+    /// Something other than the timing of the associated effect has changed.
+    pub(crate) fn effect_changed(&self, no_gc: &NoGC) {
+        self.update_effect_stack(no_gc);
+        self.request_animation_frames();
+    }
+
+    /// The timing of the associated effect has changed.
+    pub(crate) fn effect_timing_changed(&self, cx: &mut JSContext) {
+        self.update_finished_state(cx, false, false);
+        self.request_animation_frames();
+    }
+
+    /// Set whether the document updates this animation on its animation frames, and return
+    /// whether it did before.
+    pub(crate) fn set_has_animation_frames(&self, has_animation_frames: bool) -> bool {
+        self.has_animation_frames.replace(has_animation_frames)
+    }
+
     /// Whether this animation needs the document's animation frames: it has a task waiting for
-    /// the next frame, or it is running toward the end of its effect.
-    pub(crate) fn needs_animation_frames(&self) -> bool {
-        self.pending_task.get().is_some() ||
-            (self.play_state() == AnimationPlayState::Running &&
-                self.associated_effect_end().is_finite())
+    /// the next frame, it is running toward the end of its effect, or it runs forever and can be
+    /// seen doing that.
+    fn needs_animation_frames(&self) -> bool {
+        if self.pending_task.get().is_some() {
+            return true;
+        }
+        if self.playback_rate.get() == 0.0 || self.play_state() != AnimationPlayState::Running {
+            return false;
+        }
+        self.associated_effect_end().is_finite() ||
+            self.keyframe_effect()
+                .is_some_and(|effect| effect.has_visible_target())
     }
 
     /// Ask the document to update this animation on its animation frames.
-    fn request_animation_frames(&self) {
-        if self.needs_animation_frames() {
+    pub(crate) fn request_animation_frames(&self) {
+        if !self.has_animation_frames.get() && self.needs_animation_frames() {
             let window = self.window();
             window
                 .Document()
@@ -704,6 +847,9 @@ impl Animation {
             let promise = self.new_promise(cx);
             *self.finished_promise.borrow_mut() = promise;
         }
+
+        // Everything that changes the current time or the effect ends up here.
+        self.update_effect_stack(cx.no_gc());
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#finish-notification-steps>
@@ -728,15 +874,43 @@ impl Animation {
         // with which animation is associated.
         // Step 7. If animation has a document for timing, then append finishEvent to its document
         // for timing's pending animation event queue along with its target, animation.
-        self.queue_playback_event(Atom::from("finish"), self.current_time());
+        //
+        // > The scheduled event time is the result of converting animation's associated effect
+        // > end to an origin-relative time.
+        let timeline_time = self.timeline_time();
+        let scheduled_time = self
+            .start_time
+            .get()
+            .zip(timeline_time)
+            .map(|(start_time, now)| {
+                let effect_end = if self.playback_rate() < 0.0 {
+                    0.0
+                } else {
+                    self.associated_effect_end()
+                };
+                (start_time + effect_end / self.playback_rate()).min(now)
+            });
+        self.queue_playback_event(Atom::from("finish"), self.current_time(), scheduled_time);
     }
 
-    fn queue_playback_event(&self, type_: Atom, current_time: Option<f64>) {
+    fn queue_playback_event(
+        &self,
+        type_: Atom,
+        current_time: Option<f64>,
+        scheduled_time: Option<f64>,
+    ) {
         let window = self.window();
         window
             .Document()
             .animation_manager()
-            .queue_web_animation_event(&window, self, type_, current_time, self.timeline_time());
+            .queue_web_animation_event(
+                &window,
+                self,
+                type_,
+                current_time,
+                self.timeline_time(),
+                scheduled_time,
+            );
     }
 
     /// Dispatch an event that was queued for this animation.
@@ -826,7 +1000,7 @@ impl Animation {
             // Step 1.5 Create an AnimationPlaybackEvent, cancelEvent, whose currentTime is null
             // and whose timelineTime is the current time of the timeline, and append it to the
             // document for timing's pending animation event queue.
-            self.queue_playback_event(Atom::from("cancel"), None);
+            self.queue_playback_event(Atom::from("cancel"), None, self.timeline_time());
         }
 
         // Step 2. Make animation's hold time unresolved.
@@ -835,6 +1009,7 @@ impl Animation {
         // Step 3. Make animation's start time unresolved.
         self.start_time.set(None);
         self.previous_current_time.set(None);
+        self.update_effect_stack(cx.no_gc());
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#finish-an-animation>
@@ -940,6 +1115,8 @@ impl Animation {
         match previous_play_state {
             AnimationPlayState::Idle | AnimationPlayState::Paused => {
                 self.apply_any_pending_playback_rate();
+                // The direction of playback decides which phase a boundary belongs to.
+                self.update_effect_stack(cx.no_gc());
             },
             AnimationPlayState::Finished => {
                 let unconstrained_current_time = self.current_time_with_hold_time(None);
@@ -993,7 +1170,7 @@ impl Animation {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#animation-set-the-timeline-of-an-animation>
-    fn set_the_timeline(&self, cx: Option<&mut JSContext>, timeline: Option<&AnimationTimeline>) {
+    fn set_the_timeline(&self, cx: &mut JSContext, timeline: Option<&AnimationTimeline>) {
         // Step 1. Let old timeline be the current timeline of animation, if any.
         // Step 2. If new timeline is the same object as old timeline, abort this procedure.
         if self.timeline.get().as_deref() == timeline {
@@ -1011,18 +1188,12 @@ impl Animation {
 
         // Step 5. Run the procedure to update an animation's finished state for animation with the
         // did seek flag set to false, and the synchronously notify flag set to false.
-        if let Some(cx) = cx {
-            self.update_finished_state(cx, false, false);
-            self.request_animation_frames();
-        }
+        self.update_finished_state(cx, false, false);
+        self.request_animation_frames();
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#animation-set-the-associated-effect-of-an-animation>
-    fn set_the_associated_effect(
-        &self,
-        cx: Option<&mut JSContext>,
-        effect: Option<&AnimationEffect>,
-    ) {
+    fn set_the_associated_effect(&self, cx: &mut JSContext, effect: Option<&AnimationEffect>) {
         // Step 1. Let old effect be the current associated effect of animation, if any.
         let old_effect = self.associated_effect.get();
 
@@ -1042,11 +1213,12 @@ impl Animation {
         // animation (this procedure) on previous animation passing null as new effect.
         if let Some(previous) = effect.and_then(|effect| effect.associated_animation()) {
             if &*previous != self {
-                previous.associated_effect.set(None);
+                previous.set_the_associated_effect(cx, None);
             }
         }
 
         // Step 6. Let the associated effect of animation be new effect.
+        self.leave_effect_stack(cx.no_gc());
         if let Some(old_effect) = old_effect {
             old_effect.set_associated_animation(None);
         }
@@ -1057,10 +1229,8 @@ impl Animation {
 
         // Step 7. Run the procedure to update an animation's finished state for animation with the
         // did seek flag set to false, and the synchronously notify flag set to false.
-        if let Some(cx) = cx {
-            self.update_finished_state(cx, false, false);
-            self.request_animation_frames();
-        }
+        self.update_finished_state(cx, false, false);
+        self.request_animation_frames();
     }
 }
 
@@ -1080,17 +1250,16 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         // as the new timeline; or, if the timeline argument is missing, passing the default document
         // timeline of the Document associated with the Window that is the current global object.
         match timeline {
-            Some(timeline) => animation.set_the_timeline(None, timeline),
+            Some(timeline) => animation.set_the_timeline(cx, timeline),
             None => {
-                let document = window.document_unrooted(cx.no_gc());
-                let timeline = document.Timeline();
-                animation.set_the_timeline(None, Some(timeline.upcast()));
+                let timeline = window.document_unrooted(cx.no_gc()).Timeline();
+                animation.set_the_timeline(cx, Some(timeline.upcast()));
             },
         }
 
         // Step 3. Run the procedure to set the associated effect of an animation on animation passing
         // source as the new effect.
-        animation.set_the_associated_effect(None, effect);
+        animation.set_the_associated_effect(cx, effect);
 
         animation
     }
@@ -1114,7 +1283,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
     fn SetEffect(&self, cx: &mut JSContext, effect: Option<&AnimationEffect>) {
         // > Setting this attribute updates the object’s associated effect using
         // > the procedure to set the associated effect of an animation.
-        self.set_the_associated_effect(Some(cx), effect);
+        self.set_the_associated_effect(cx, effect);
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-timeline>
@@ -1126,7 +1295,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
     fn SetTimeline(&self, cx: &mut JSContext, timeline: Option<&AnimationTimeline>) {
         // > Setting this attribute updates the object’s timeline using the procedure
         // > to set the timeline of an animation.
-        self.set_the_timeline(Some(cx), timeline);
+        self.set_the_timeline(cx, timeline);
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-starttime>
@@ -1173,12 +1342,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-replacestate>
     fn ReplaceState(&self) -> AnimationReplaceState {
-        // Animations are not replaced yet, since their effects are not composited.
-        if self.persisted.get() {
-            AnimationReplaceState::Persisted
-        } else {
-            AnimationReplaceState::Active
-        }
+        self.replace_state.get()
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-pending>
@@ -1236,45 +1400,96 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-persist>
-    fn Persist(&self) {
-        self.persisted.set(true);
+    fn Persist(&self, cx: &mut JSContext) {
+        self.replace_state.set(AnimationReplaceState::Persisted);
+        self.update_effect_stack(cx.no_gc());
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-commitstyles>
     fn CommitStyles(&self, cx: &mut JSContext) -> ErrorResult {
-        let Some(effect) = self.associated_effect.get() else {
+        // Step 1. Let targets be the set of all effect targets for animation effects associated
+        // with animation.
+        let Some(effect) = self.keyframe_effect() else {
             return Ok(());
         };
-        let Some(keyframe_effect) = effect.downcast::<KeyframeEffect>() else {
-            return Ok(());
-        };
-        let Some(target) = keyframe_effect.target() else {
+        let Some(target) = effect.target() else {
             return Ok(());
         };
 
-        // > If target is not an element capable of having a style attribute (for example, it is
-        // > a pseudo-element or is an element in a document format for which style attributes are
-        // > not defined) throw a "NoModificationAllowedError" DOMException and abort these steps.
-        let style: DomRoot<CSSStyleDeclaration> =
-            if let Some(element) = target.downcast::<HTMLElement>() {
-                DomRoot::upcast(element.Style(cx))
-            } else if let Some(element) = target.downcast::<SVGElement>() {
-                DomRoot::upcast(element.Style(cx))
-            } else {
-                return Err(Error::NoModificationAllowed(Some(
-                    "The effect's target has no style attribute".to_owned(),
-                )));
+        // Step 2.1 If target is not an element capable of having a style attribute (for example,
+        // it is a pseudo-element or is an element in a document format for which style attributes
+        // are not defined) throw a "NoModificationAllowedError" DOMException and abort these
+        // steps.
+        let style: Option<DomRoot<CSSStyleDeclaration>> = if effect.targets_pseudo_element() {
+            None
+        } else if let Some(element) = target.downcast::<HTMLElement>() {
+            Some(DomRoot::upcast(element.Style(cx)))
+        } else {
+            target
+                .downcast::<SVGElement>()
+                .map(|element| DomRoot::upcast(element.Style(cx)))
+        };
+        let Some(style) = style else {
+            return Err(Error::NoModificationAllowed(Some(
+                "The effect's target has no style attribute".to_owned(),
+            )));
+        };
+
+        // Step 2.2 If, after applying any pending style changes, target is not being rendered,
+        // throw an "InvalidStateError" DOMException and abort these steps.
+        let window = target.owner_window();
+        window.layout_reflow(cx, QueryMsg::StyleQuery);
+        if !target.upcast::<Node>().is_connected() || target.is_display_none() {
+            return Err(Error::InvalidState(Some(
+                "The effect's target is not being rendered".to_owned(),
+            )));
+        }
+
+        // Step 2.4 For each property targeted by effects,
+        // Step 2.4.1 Let partialEffectStack be a copy of the effect stack for property on target.
+        // Step 2.4.2 If animation's replace state is removed, add all animation effects associated
+        // with animation whose effect target is target and that include property as a target
+        // property to partialEffectStack.
+        // Step 2.4.3 Remove from partialEffectStack any animation effects whose associated
+        // animation has a higher composite order than animation.
+        let mut partial_effect_stack = target.script_animations();
+        partial_effect_stack.retain(|animation| animation.sequence_number < self.sequence_number);
+        partial_effect_stack.push(DomRoot::from_ref(self));
+
+        // Step 2.4.4 Let effect value be the result of calculating the result of
+        // partialEffectStack for property using target's computed style.
+        let address = target.upcast::<Node>().to_trusted_node_address();
+        let Some(base_style) = window
+            .animation_base_styles_query(&[(address, None)])
+            .pop()
+            .flatten()
+        else {
+            return Ok(());
+        };
+        // The active interval includes its last instant here, so that the final value of an
+        // animation that finished without a fill mode can be committed.
+        let values = compute_effect_stack(
+            cx.no_gc(),
+            &target,
+            &base_style,
+            &partial_effect_stack,
+            Some(self),
+        );
+
+        // Step 2.4.5 Set a CSS declaration of property for effect value in inline style.
+        // Step 2.5 Update style attribute for inline style.
+        for property in effect.animated_properties(base_style.style.writing_mode) {
+            let Some(value) = values.get(&property) else {
+                continue;
             };
-
-        // An effect that is not in effect contributes nothing to commit.
-        let Some(progress) = effect.transformed_progress() else {
-            return Ok(());
-        };
-        for (property, value) in keyframe_effect.declarations_nearest_to(progress) {
+            let mut css = String::new();
+            if value.uncompute().to_css(&mut css).is_err() {
+                continue;
+            }
             style.SetProperty(
                 cx,
-                DOMString::from(property),
-                DOMString::from(value),
+                DOMString::from(property.as_borrowed().name()),
+                DOMString::from(css),
                 DOMString::new(),
             )?;
         }
