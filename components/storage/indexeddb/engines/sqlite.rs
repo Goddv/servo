@@ -923,10 +923,7 @@ impl KvsEngine for SqliteEngine {
     }
 
     fn version(&self) -> Result<u64, Self::Error> {
-        let version: i64 =
-            self.connection
-                .query_row("SELECT version FROM database LIMIT 1", [], |row| row.get(0))?;
-        Ok(u64::from_ne_bytes(version.to_ne_bytes()))
+        Self::read_version(&self.connection)
     }
 
     fn set_version(&self, version: u64) -> Result<(), Self::Error> {
@@ -935,6 +932,27 @@ impl KvsEngine for SqliteEngine {
 }
 
 impl SqliteEngine {
+    // Deleting an unopened database still needs its previous version.
+    // Avoid initializing or repairing a database just to remove it.
+    pub(crate) fn persisted_version(directory: &Path) -> Result<u64, Error> {
+        let path = directory.join("indexeddb.sqlite");
+        if !path
+            .try_exists()
+            .map_err(|_| Error::InvalidPath(path.clone()))?
+        {
+            return Ok(0);
+        }
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Self::read_version(&connection)
+    }
+
+    fn read_version(connection: &Connection) -> Result<u64, Error> {
+        let version: i64 =
+            connection.query_row("SELECT version FROM database LIMIT 1", [], |row| row.get(0))?;
+        Ok(u64::from_ne_bytes(version.to_ne_bytes()))
+    }
+
     fn write_version(connection: &Connection, version: u64) -> Result<(), Error> {
         let rows_affected = connection.execute(
             "UPDATE database SET version = ?",
@@ -1123,6 +1141,21 @@ mod tests {
         assert_eq!(db.key_generator_current_number("drafts"), Some(9));
         assert_eq!(db.key_generator_current_number("empty"), Some(5));
         assert_eq!(db.key_generator_current_number("manual"), None);
+    }
+
+    #[test]
+    fn deletion_reads_the_previous_version_without_creating_a_database() {
+        let (_directory, path, created, _proxy, _handle) = create_db("closed".into());
+        let info = IndexedDBDescription {
+            name: "closed".into(),
+            origin: test_origin(),
+        };
+        assert_eq!(SqliteEngine::persisted_version(&path).unwrap(), 0);
+        assert!(!path.join("indexeddb.sqlite").exists());
+        let db = SqliteEngine::new(path.clone(), created, &info, get_pool()).unwrap();
+        db.set_version(7).unwrap();
+        drop(db);
+        assert_eq!(SqliteEngine::persisted_version(&path).unwrap(), 7);
     }
 
     #[test]

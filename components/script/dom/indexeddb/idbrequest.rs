@@ -162,6 +162,10 @@ impl RequestListener {
             .transaction
             .get()
             .expect("Request unexpectedly has no transaction");
+        if !transaction.take_request(self.request_id) {
+            // Aborting the transaction already queued this request's error.
+            return;
+        }
         // Substep 1: Set the result of request to result.
         request.set_ready_state_done();
 
@@ -439,6 +443,35 @@ impl IDBRequest {
 
     pub fn set_source(&self, source: Option<&IDBObjectStore>) {
         self.source.set(source);
+    }
+
+    /// <https://w3c.github.io/IndexedDB/#abort-a-transaction>
+    pub(crate) fn queue_abort_error(&self) {
+        let request = Trusted::new(self);
+        self.global()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(task!(abort_indexeddb_request: move |cx| {
+                let request = request.root();
+                let global = request.global();
+                let mut realm = enter_auto_realm(cx, &*request);
+                let cx: &mut JSContext = &mut realm;
+                request.set_ready_state_done();
+                rooted!(&in(cx) let undefined = UndefinedValue());
+                request.set_result(undefined.handle());
+                request.set_error(cx, Some(Error::Abort(None)));
+                let event = Event::new(
+                    cx,
+                    &global,
+                    Atom::from("error"),
+                    EventBubbles::Bubbles,
+                    EventCancelable::Cancelable,
+                );
+                event.fire(cx, request.upcast());
+                if let Some(transaction) = request.transaction() {
+                    transaction.request_finished();
+                }
+            }));
     }
 
     pub fn set_ready_state_done(&self) {

@@ -56,7 +56,7 @@ pub struct IDBTransaction {
 
     store_handles: DomRefCell<HashMap<String, Dom<IDBObjectStore>>>,
     // https://www.w3.org/TR/IndexedDB-3/#transaction-request-list
-    requests: DomRefCell<Vec<Dom<IDBRequest>>>,
+    requests: DomRefCell<Vec<Option<Dom<IDBRequest>>>>,
     // https://www.w3.org/TR/IndexedDB-3/#transaction-active-flag
     active: Cell<bool>,
     // https://www.w3.org/TR/IndexedDB-3/#transaction-finish
@@ -458,11 +458,23 @@ impl IDBTransaction {
     }
 
     pub fn add_request(&self, request: &IDBRequest) {
-        self.requests.borrow_mut().push(Dom::from_ref(request));
+        self.requests
+            .borrow_mut()
+            .push(Some(Dom::from_ref(request)));
         // Increase the number of outstanding requests so that we can detect when
         // the transaction is allowed to finish.
         self.pending_request_count
             .set(self.pending_request_count.get() + 1);
+    }
+
+    // A cursor can reuse an IDBRequest. Clear the entry for this operation
+    // before firing an event, as its listener may enqueue a new iteration.
+    pub(crate) fn take_request(&self, request_id: u64) -> bool {
+        self.requests
+            .borrow_mut()
+            .get_mut(request_id as usize)
+            .and_then(Option::take)
+            .is_some()
     }
 
     pub fn request_finished(&self) {
@@ -510,6 +522,12 @@ impl IDBTransaction {
             self.restore_associated_object_store_handles_after_abort(cx);
         }
         self.abort_initiated.set(true);
+        // Some requests may have finished on the storage thread, while others
+        // are still queued behind an earlier writer. Both must fail, once, in
+        // request order before the transaction's abort event.
+        for request in self.requests.borrow_mut().drain(..).flatten() {
+            request.queue_abort_error();
+        }
         // https://w3c.github.io/IndexedDB/#transaction-concept
         // Explicit abort() leaves transaction.error null. Outstanding
         // requests still receive their own AbortError.
@@ -636,7 +654,7 @@ impl IDBTransaction {
                     cx,
                     &global,
                     Atom::from("abort"),
-                    EventBubbles::DoesNotBubble,
+                    EventBubbles::Bubbles,
                     EventCancelable::NotCancelable,
                 );
                 event.fire(cx, this.upcast());

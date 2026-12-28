@@ -115,4 +115,30 @@ for (const abort of [false, true]) {
     },
     `Queued put generates inline keys after an earlier writer ${abort ? 'aborts' : 'commits'}`);
 }
+
+indexeddb_test(
+  (t, db) => db.createObjectStore('drafts'),
+  (t, db) => {
+    const blocker = db.transaction('drafts', 'readwrite');
+    blocker.objectStore('drafts').put('first', 1);
+    const tx = db.transaction('drafts', 'readwrite');
+    const events = [];
+    for (const key of [1, 2, 3]) {
+      const request = tx.objectStore('drafts').put('second', key);
+      request.onsuccess = t.unreached_func('Canceled request succeeded');
+      request.onerror = t.step_func(event => {
+        assert_equals(request.error.name, 'AbortError');
+        assert_equals(request.result, undefined);
+        events.push(key);
+        event.preventDefault();
+      });
+    }
+    tx.onabort = t.step_func(() => events.push('transaction'));
+    db.onabort = t.step_func_done(event => {
+      assert_equals(event.target, tx);
+      assert_array_equals(events, [1, 2, 3, 'transaction']);
+    });
+    tx.abort();
+  },
+  'Requests blocked by an earlier writer fail in order before abort bubbles to the database');
 </script>

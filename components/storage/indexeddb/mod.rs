@@ -1836,77 +1836,36 @@ impl IndexedDBManager {
             );
         };
 
-        // Step 4: Let db be the database named name in storageKey, if one exists. Otherwise, return 0 (zero).
-        let version = if let Some(db) = self.databases.remove(&key) {
-            // Step 5: Let openConnections be the set of all connections associated with db.
-            // Step6: For each entry of openConnections that does not have its close pending flag set to true,
-            // queue a database task to fire a version change event named versionchange
-            // at entry with db’s version and null.
-            // Step 7: Wait for all of the events to be fired.
-            // Step 8: If any of the connections in openConnections are still not closed,
-            // queue a database task to fire a version change event
-            // named blocked at request with db’s version and null.
-            // Step 9: Wait until all connections in openConnections are closed.
-            // TODO: implement connections.
-
-            // Step 10: Let version be db’s version.
-            let res = db.version();
-            let Ok(version) = res else {
-                *processed = true;
-                if sender
-                    .send(BackendResult::Err(BackendError::DbErr(
-                        res.unwrap_err().to_string(),
-                    )))
-                    .is_err()
-                {
-                    debug!("Script went away during pending database delete.");
-                }
-                return;
+        // A database absent from this process can still exist in the
+        // profile, for example after a restart. Look it up without creating it.
+        let result = (|| -> BackendResult<u64> {
+            let storage = &proxy_map.handle;
+            let offline = || BackendError::DbErr("Client storage disconnected".into());
+            let version = if let Some(db) = self.databases.remove(&key) {
+                // TODO: wait for all open connections to close before deleting.
+                // Drop SQLite handles before deleting the directory on Windows.
+                db.version().map_err(backend_error_from_sqlite_error)?
+            } else {
+                let path = storage
+                    .get_database_path(proxy_map.bottle_id, db_name.clone())
+                    .recv()
+                    .map_err(|_| offline())?
+                    .map_err(BackendError::DbErr)?;
+                let Some(path) = path else {
+                    return Ok(0);
+                };
+                SqliteEngine::persisted_version(&path).map_err(backend_error_from_sqlite_error)?
             };
-
-            // Note: ensure db is dropped before deleting directory,
-            // to get around windows file locks.
-            drop(db);
-
-            // Step 11: Delete db.
-            // If this fails for any reason,
-            // return an appropriate error (e.g. a QuotaExceededError, or an "UnknownError" DOMException).
-            let Ok(response) = proxy_map
-                .handle
+            storage
                 .delete_database(proxy_map.bottle_id, db_name.clone())
                 .recv()
-            else {
-                if sender
-                    .send(BackendResult::Err(BackendError::DbErr(
-                        "Failed to communicate with client storage.".to_string(),
-                    )))
-                    .is_err()
-                {
-                    debug!("Script went away during pending database delete.");
-                }
-                return;
-            };
-            if let Err(err) = response {
-                if sender
-                    .send(BackendResult::Err(BackendError::DbErr(format!(
-                        "Client storage error: {err:?}"
-                    ))))
-                    .is_err()
-                {
-                    debug!("Script went away during pending database delete.");
-                }
-                return;
-            }
-            version
-        } else {
-            0
-        };
-
-        // step 12: Return version.
-        if sender.send(BackendResult::Ok(version)).is_err() {
+                .map_err(|_| offline())?
+                .map_err(BackendError::DbErr)?;
+            Ok(version)
+        })();
+        if sender.send(result).is_err() {
             debug!("Script went away during pending database delete.");
         }
-
         *processed = true;
     }
 
@@ -1987,50 +1946,34 @@ impl IndexedDBManager {
 
     fn handle_sync_operation(&mut self, operation: SyncOperation) {
         match operation {
-            SyncOperation::GetDatabases(sender, origin) => {
-                // The in-parallel steps of https://www.w3.org/TR/IndexedDB/#dom-idbfactory-databases
-
-                // Step 4.1 Let databases be the set of databases in storageKey.
-                // If this cannot be determined for any reason,
-                // then queue a database task to reject p with an appropriate error
-                // (e.g. an "UnknownError" DOMException) and terminate these steps.
-                // TODO: separate database and connection concepts.
-                // For now using `self.databases`, which track connections.
-
-                // Step 4.2: Let result be a new list.
-                let info_list: Vec<DatabaseInfo> = self
-                    .databases
-                    .iter()
-                    .filter_map(|(description, info)| {
-                        // Step 4.3: For each db of databases:
-                        if let Ok(version) = info.version() {
-                            // Step 4.3.4: If db’s version is 0, then continue.
-                            if version == 0 {
-                                None
-                            } else {
-                                // Step 4.3.5: Let info be a new IDBDatabaseInfo dictionary.
-                                // Step 4.3.6: Set info’s name dictionary member to db’s name.
-                                // Step 4.3.7: Set info’s version dictionary member to db’s version.
-                                // Step 4.3.8: Append info to result.
-                                if description.origin == origin {
-                                    Some(DatabaseInfo {
-                                        name: description.name.clone(),
-                                        version,
-                                    })
-                                } else {
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-
-                // IndexedDB `databases()` / "get a list of databases" returns the visible list;
-                // filtering out non-user-visible entries must not turn success into an internal error.
+            SyncOperation::GetDatabases(sender, origin, proxy_map) => {
                 // https://w3c.github.io/IndexedDB/#dom-idbfactory-databases
-                let result = Ok(info_list);
+                // The registry includes databases from previous sessions. Only
+                // use the current storage bottle and skip uncommitted creations.
+                let result = (|| -> BackendResult<Vec<DatabaseInfo>> {
+                    let paths = proxy_map
+                        .handle
+                        .database_paths(proxy_map.bottle_id)
+                        .recv()
+                        .map_err(|_| BackendError::DbErr("Client storage disconnected".into()))?
+                        .map_err(BackendError::DbErr)?;
+                    let mut databases = Vec::new();
+                    for (name, path) in paths {
+                        let description = IndexedDBDescription {
+                            name: name.clone(),
+                            origin: origin.clone(),
+                        };
+                        let version = match self.databases.get(&description) {
+                            Some(db) => db.version(),
+                            None => SqliteEngine::persisted_version(&path),
+                        }
+                        .map_err(backend_error_from_sqlite_error)?;
+                        if version != 0 {
+                            databases.push(DatabaseInfo { name, version });
+                        }
+                    }
+                    Ok(databases)
+                })();
 
                 // Step 4.4: Queue a database task to resolve p with result.
                 if sender.send(result).is_err() {

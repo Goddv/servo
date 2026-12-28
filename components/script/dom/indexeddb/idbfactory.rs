@@ -672,6 +672,14 @@ impl IDBFactoryMethods<crate::DomTypeHolder> for IDBFactory {
         // Step 3: Let p be a new promise.
         let p = Promise::new(cx, &global);
 
+        let proxy_map = match self.obtain_a_local_storage_bottle_map(&global, storage_key.clone()) {
+            Ok(proxy_map) => proxy_map,
+            Err(error) => {
+                p.reject_error(cx, error);
+                return p;
+            },
+        };
+
         // Note: the option is required to pass the promise to a task from within the generic callback,
         // see #41356
         let mut trusted_promise: Option<TrustedPromise> = Some(TrustedPromise::from(&p));
@@ -714,7 +722,7 @@ impl IDBFactoryMethods<crate::DomTypeHolder> for IDBFactory {
         })
         .expect("Could not create databases callback");
 
-        let get_operation = SyncOperation::GetDatabases(callback, storage_key);
+        let get_operation = SyncOperation::GetDatabases(callback, storage_key, proxy_map);
         if global
             .storage_threads()
             .send(IndexedDBThreadMsg::Sync(get_operation))
