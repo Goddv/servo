@@ -950,7 +950,7 @@ impl KvsEngine for SqliteEngine {
 
 impl SqliteEngine {
     // Deleting an unopened database still needs its previous version.
-    // Avoid initializing or repairing a database just to remove it.
+    // Never create a database or initialize its schema just to inspect it.
     pub(crate) fn persisted_version(directory: &Path) -> Result<u64, Error> {
         let path = directory.join("indexeddb.sqlite");
         if !path
@@ -959,8 +959,22 @@ impl SqliteEngine {
         {
             return Ok(0);
         }
-        let result = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .and_then(|connection| Self::initialized_version(&connection));
+        let read = |flags| {
+            Connection::open_with_flags(&path, flags)
+                .and_then(|connection| Self::initialized_version(&connection))
+        };
+        let result = read(rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).or_else(|err| {
+            // After a crash even a SELECT may require SQLite to roll back a
+            // hot journal or recover the WAL. Only retry those errors, and
+            // only on an existing file. Never guess the committed version.
+            match err.sqlite_error().map(|error| error.extended_code.get()) {
+                Some(
+                    rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+                    | rusqlite::ffi::SQLITE_READONLY_RECOVERY,
+                ) => read(rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE),
+                _ => Err(err),
+            }
+        });
         match result {
             // An interrupted creation has no committed version. A corrupt file
             // must not hide other databases or prevent an explicit delete.
@@ -1186,6 +1200,39 @@ mod tests {
         let db = SqliteEngine::new(path.clone(), created, &info, get_pool()).unwrap();
         db.set_version(7).unwrap();
         drop(db);
+        assert_eq!(SqliteEngine::persisted_version(&path).unwrap(), 7);
+    }
+
+    #[test]
+    fn listing_recovers_the_committed_version_after_a_crash() {
+        let (_directory, path, _, _proxy, _handle) = create_db("journal".into());
+        // Force dirty pages to disk, then copy both files before rollback.
+        // The copies look like the files left by a process that died mid-write.
+        let source = path.join("in-progress");
+        let db = rusqlite::Connection::open(&source).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             PRAGMA synchronous = FULL;
+             PRAGMA cache_size = 1;
+             CREATE TABLE database(version INTEGER);
+             INSERT INTO database VALUES (7);
+             BEGIN IMMEDIATE;
+             UPDATE database SET version = 8;
+             CREATE TABLE spill(value BLOB);
+             INSERT INTO spill VALUES (zeroblob(131072));",
+        )
+        .unwrap();
+        let file = path.join("indexeddb.sqlite");
+        std::fs::copy(source, &file).unwrap();
+        std::fs::copy(
+            path.join("in-progress-journal"),
+            path.join("indexeddb.sqlite-journal"),
+        )
+        .unwrap();
+        drop(db);
+
+        assert_eq!(SqliteEngine::persisted_version(&path).unwrap(), 7);
+        assert!(!path.join("indexeddb.sqlite-journal").exists());
         assert_eq!(SqliteEngine::persisted_version(&path).unwrap(), 7);
     }
 
