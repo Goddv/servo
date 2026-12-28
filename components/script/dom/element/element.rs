@@ -1708,6 +1708,22 @@ impl<'dom> LayoutDom<'dom, Element> {
         unsafe { (self.unsafe_get()).style_attribute.borrow_for_layout() }
     }
 
+    /// The declarations for the current values of animations made from script.
+    #[expect(unsafe_code)]
+    pub(crate) fn script_animation_declarations(
+        self,
+    ) -> Option<&'dom ServoArc<Locked<PropertyDeclarationBlock>>> {
+        unsafe {
+            self.unsafe_get()
+                .rare_data
+                .borrow_for_layout()
+                .as_ref()?
+                .script_animations
+                .as_ref()?
+                .declarations()
+        }
+    }
+
     pub(crate) fn local_name(self) -> &'dom LocalName {
         &(self.unsafe_get()).local_name
     }
@@ -2649,6 +2665,8 @@ impl Element {
         mutation: AttributeMutation,
     ) {
         let doc = self.upcast::<Node>().owner_doc();
+        // The declarations can be modified in place, which leaves the element with the same rules.
+        self.set_script_animation_base_style(cx.no_gc(), None);
         // Modifying the `style` attribute might change style.
         *self.style_attribute.borrow_mut() = match mutation {
             AttributeMutation::Set(_) => {
@@ -5302,12 +5320,12 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             UnrestrictedDoubleOrKeyframeAnimationOptions::KeyframeAnimationOptions(opts) => opts
                 .timeline
                 .as_ref()
-                .and_then(|inner| inner.as_ref().map(Dom::as_rooted)),
+                .map(|timeline| timeline.as_ref().map(Dom::as_rooted)),
             _ => None,
         };
         let timeline = timeline.unwrap_or_else(|| {
             let document = self.owner_document();
-            DomRoot::upcast(document.Timeline())
+            Some(DomRoot::upcast(document.Timeline()))
         });
 
         // Step 2. Construct a new KeyframeEffect object effect in the relevant Realm
@@ -5344,7 +5362,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             &window,
             None,
             Some(effect.upcast()),
-            Some(Some(&timeline)),
+            Some(timeline.as_deref()),
         );
 
         // Step 5. If options is a KeyframeAnimationOptions object, assign the value of the id member of options
@@ -5608,6 +5626,12 @@ impl VirtualMethods for Element {
         }
 
         self.register_current_id_and_name_attribute(cx);
+
+        if self.has_script_animations() {
+            self.owner_document_unrooted(cx.no_gc())
+                .animation_manager()
+                .note_script_animation_change(self);
+        }
     }
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {

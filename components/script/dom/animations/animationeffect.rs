@@ -4,6 +4,7 @@
 
 use cssparser::Parser;
 use dom_struct::dom_struct;
+use js::context::JSContext;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::AnimationEffectBinding::{
     AnimationEffectMethods, ComputedEffectTiming, EffectTiming, FillMode, OptionalEffectTiming,
@@ -22,10 +23,10 @@ use style::values::specified::TimingFunction;
 use style_traits::{ParsingMode, ToCss};
 
 use crate::css::css::parser_context_for_document;
-use crate::dom::Window;
 use crate::dom::animation::Animation;
 use crate::dom::bindings::codegen::UnionTypes::UnrestrictedDoubleOrString;
 use crate::dom::bindings::root::MutNullableDom;
+use crate::dom::{Document, Window};
 
 /// <https://drafts.csswg.org/web-animations-1/#animationeffect>
 #[dom_struct]
@@ -48,6 +49,25 @@ pub(crate) enum Phase {
     Active,
     After,
     Idle,
+}
+
+/// How far an effect is through its keyframes.
+#[derive(Clone, Copy)]
+pub(crate) struct EffectProgress {
+    /// <https://drafts.csswg.org/web-animations-1/#transformed-progress>
+    pub(crate) value: f64,
+    /// <https://drafts.csswg.org/css-easing/#before-flag>
+    before_flag: bool,
+}
+
+impl EffectProgress {
+    pub(crate) fn before_flag(&self) -> BeforeFlag {
+        if self.before_flag {
+            BeforeFlag::Set
+        } else {
+            BeforeFlag::Unset
+        }
+    }
 }
 
 #[derive(Clone, JSTraceable, MallocSizeOf)]
@@ -156,6 +176,12 @@ impl AnimationEffect {
 
     /// <https://drafts.csswg.org/web-animations-1/#animation-effect-phases-and-states>
     pub(crate) fn phase(&self) -> Phase {
+        self.phase_with_endpoint(false)
+    }
+
+    /// The animation effect phase. If `endpoint_inclusive` is true, the active interval includes
+    /// the instant at which it ends (or starts, when playing backwards).
+    fn phase_with_endpoint(&self, endpoint_inclusive: bool) -> Phase {
         let Some(local_time) = self.local_time() else {
             return Phase::Idle;
         };
@@ -170,12 +196,16 @@ impl AnimationEffect {
             .map_or(1.0, |animation| animation.playback_rate());
         let animation_direction_backwards = playback_rate < 0.0;
         if local_time < before_active_boundary_time ||
-            (animation_direction_backwards && local_time == before_active_boundary_time)
+            (animation_direction_backwards &&
+                !endpoint_inclusive &&
+                local_time == before_active_boundary_time)
         {
             return Phase::Before;
         }
         if local_time > active_after_boundary_time ||
-            (!animation_direction_backwards && local_time == active_after_boundary_time)
+            (!animation_direction_backwards &&
+                !endpoint_inclusive &&
+                local_time == active_after_boundary_time)
         {
             return Phase::After;
         }
@@ -183,11 +213,11 @@ impl AnimationEffect {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#active-time>
-    fn active_time(&self) -> Option<f64> {
+    fn active_time(&self, phase: Phase) -> Option<f64> {
         let local_time = self.local_time()?;
         let start_delay = *self.specified_timing_properties.borrow().start_delay;
         let fill_mode = self.computed_fill_mode();
-        match self.phase() {
+        match phase {
             Phase::Before => matches!(fill_mode, FillMode::Backwards | FillMode::Both)
                 .then(|| (local_time - start_delay).max(0.0)),
             Phase::Active => Some(local_time - start_delay),
@@ -201,12 +231,12 @@ impl AnimationEffect {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#overall-progress>
-    fn overall_progress(&self) -> Option<f64> {
-        let active_time = self.active_time()?;
+    fn overall_progress(&self, phase: Phase) -> Option<f64> {
+        let active_time = self.active_time(phase)?;
         let iteration_start = *self.specified_timing_properties.borrow().iteration_start;
         let iteration_duration = self.iteration_duration();
         let overall_progress = if iteration_duration == 0.0 {
-            if self.phase() == Phase::Before {
+            if phase == Phase::Before {
                 0.0
             } else {
                 self.specified_timing_properties.borrow().iteration_count
@@ -218,8 +248,8 @@ impl AnimationEffect {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#simple-iteration-progress>
-    fn simple_iteration_progress(&self) -> Option<f64> {
-        let overall_progress = self.overall_progress()?;
+    fn simple_iteration_progress(&self, phase: Phase) -> Option<f64> {
+        let overall_progress = self.overall_progress(phase)?;
         let (iteration_count, iteration_start) = {
             let timing = self.specified_timing_properties.borrow();
             (timing.iteration_count, *timing.iteration_start)
@@ -229,9 +259,9 @@ impl AnimationEffect {
         } else {
             overall_progress % 1.0
         };
-        let active_time = self.active_time()?;
+        let active_time = self.active_time(phase)?;
         if progress == 0.0 &&
-            matches!(self.phase(), Phase::Active | Phase::After) &&
+            matches!(phase, Phase::Active | Phase::After) &&
             active_time == self.active_duration() &&
             iteration_count != 0.0
         {
@@ -241,15 +271,15 @@ impl AnimationEffect {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#current-iteration>
-    fn current_iteration(&self) -> Option<f64> {
+    fn current_iteration(&self, phase: Phase) -> Option<f64> {
         // > If the active time is unresolved, return unresolved.
-        self.active_time()?;
+        self.active_time(phase)?;
         let iteration_count = self.specified_timing_properties.borrow().iteration_count;
-        if self.phase() == Phase::After && iteration_count.is_infinite() {
+        if phase == Phase::After && iteration_count.is_infinite() {
             return Some(f64::INFINITY);
         }
-        let simple_iteration_progress = self.simple_iteration_progress()?;
-        let overall_progress = self.overall_progress()?;
+        let simple_iteration_progress = self.simple_iteration_progress(phase)?;
+        let overall_progress = self.overall_progress(phase)?;
         if simple_iteration_progress == 1.0 {
             return Some(overall_progress.floor() - 1.0);
         }
@@ -257,9 +287,9 @@ impl AnimationEffect {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#directed-progress>
-    fn directed_progress(&self) -> Option<f64> {
-        let simple_iteration_progress = self.simple_iteration_progress()?;
-        Some(if self.directed_progress_is_forwards() {
+    fn directed_progress(&self, phase: Phase) -> Option<f64> {
+        let simple_iteration_progress = self.simple_iteration_progress(phase)?;
+        Some(if self.directed_progress_is_forwards(phase) {
             simple_iteration_progress
         } else {
             1.0 - simple_iteration_progress
@@ -268,30 +298,35 @@ impl AnimationEffect {
 
     /// <https://drafts.csswg.org/web-animations-1/#transformed-progress>
     pub(crate) fn transformed_progress(&self) -> Option<f64> {
-        let directed_progress = self.directed_progress()?;
-        let current_direction_forwards = self.directed_progress_is_forwards();
-        let before_flag = if (self.phase() == Phase::Before && current_direction_forwards) ||
-            (self.phase() == Phase::After && !current_direction_forwards)
-        {
-            BeforeFlag::Set
-        } else {
-            BeforeFlag::Unset
+        self.effect_progress(false).map(|progress| progress.value)
+    }
+
+    /// The transformed progress together with the side from which steps are approached.
+    pub(crate) fn effect_progress(&self, endpoint_inclusive: bool) -> Option<EffectProgress> {
+        let phase = self.phase_with_endpoint(endpoint_inclusive);
+        let directed_progress = self.directed_progress(phase)?;
+        let current_direction_forwards = self.directed_progress_is_forwards(phase);
+        let mut progress = EffectProgress {
+            value: directed_progress,
+            before_flag: (phase == Phase::Before && current_direction_forwards) ||
+                (phase == Phase::After && !current_direction_forwards),
         };
         let easing = self
             .specified_timing_properties
             .borrow()
             .easing_function
             .to_computed_value_without_context();
-        Some(easing.calculate_output(directed_progress, before_flag, 1e-7))
+        progress.value = easing.calculate_output(directed_progress, progress.before_flag(), 1e-7);
+        Some(progress)
     }
 
     /// Whether the <https://drafts.csswg.org/web-animations-1/#current-direction> is forwards.
-    fn directed_progress_is_forwards(&self) -> bool {
+    fn directed_progress_is_forwards(&self, phase: Phase) -> bool {
         match self.specified_timing_properties.borrow().playback_direction {
             PlaybackDirection::Normal => true,
             PlaybackDirection::Reverse => false,
             direction => {
-                let mut d = self.current_iteration().unwrap_or(0.0);
+                let mut d = self.current_iteration(phase).unwrap_or(0.0);
                 if direction == PlaybackDirection::Alternate_reverse {
                     d += 1.0;
                 }
@@ -364,21 +399,7 @@ impl AnimationEffect {
         let Ok(easing) = input
             .easing
             .as_ref()
-            .map(|easing| {
-                let easing = easing.str();
-                let mut parser = Parser::new(&easing);
-
-                // None of these values should matter
-                let document = self.window.Document();
-                let urlextradata = document.url().into_url().into();
-                let parser_context = parser_context_for_document(
-                    &document,
-                    CssRuleType::Style,
-                    ParsingMode::DEFAULT,
-                    &urlextradata,
-                );
-                TimingFunction::parse(&parser_context, &mut parser).map_err(|_| ())
-            })
+            .map(|easing| parse_easing_function(&self.window.Document(), &easing.str()).ok_or(()))
             .transpose()
         else {
             return Err(Error::Type(
@@ -492,16 +513,35 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
             activeDuration: Some(self.active_duration()),
             localTime: Some(self.local_time().and_then(Finite::new)),
             progress: Some(self.transformed_progress().and_then(Finite::new)),
-            currentIteration: Some(self.current_iteration()),
+            currentIteration: Some(self.current_iteration(self.phase())),
         }
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationeffect-updatetiming>
-    fn UpdateTiming(&self, timing: &OptionalEffectTiming) -> Fallible<()> {
+    fn UpdateTiming(&self, cx: &mut JSContext, timing: &OptionalEffectTiming) -> Fallible<()> {
         // > Updates the specified timing properties of this animation effect by performing the procedure
         // > to update the timing properties of an animation effect passing the timing parameter as input.
-        self.update_the_timing_properties(timing)
+        self.update_the_timing_properties(timing)?;
+        if let Some(animation) = self.associated_animation.get() {
+            animation.effect_timing_changed(cx);
+        }
+        Ok(())
     }
+}
+
+/// Parse an `<easing-function>`, which has to be all of `input`.
+pub(crate) fn parse_easing_function(document: &Document, input: &str) -> Option<TimingFunction> {
+    // None of these values should matter
+    let urlextradata = document.url().into_url().into();
+    let parser_context = parser_context_for_document(
+        document,
+        CssRuleType::Style,
+        ParsingMode::DEFAULT,
+        &urlextradata,
+    );
+    Parser::new(input)
+        .parse_entirely(|parser| TimingFunction::parse(&parser_context, parser))
+        .ok()
 }
 
 #[derive(Clone, Copy, Debug, JSTraceable, MallocSizeOf)]

@@ -7,17 +7,18 @@
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
 use std::cell::Cell;
+use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use cssparser::ToCss;
 use embedder_traits::{AnimationState as AnimationsPresentState, UntrustedNodeAddress};
 use js::context::NoGC;
-use layout_api::AnimatingImages;
+use layout_api::{AnimatingImages, RestyleReason};
 use libc::c_void;
 use paint_api::ImageUpdate;
 use parking_lot::RwLock;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::domstring::TracedDOMString;
@@ -45,6 +46,9 @@ use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::NoTrace;
+use crate::dom::document::Document;
+use crate::dom::effectstack::{find_replaced_animations, update_effect_stacks};
+use crate::dom::element::Element;
 use crate::dom::event::Event;
 use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
 use crate::dom::transitionevent::TransitionEvent;
@@ -85,6 +89,21 @@ pub(crate) struct AnimationManager {
     /// Whether [`Self::web_animations`] was last reported as needing animation frames.
     has_web_animations: Cell<bool>,
 
+    /// The connected elements that animations made from script apply to.
+    script_animation_targets: DomRefCell<FxHashSet<Dom<Element>>>,
+
+    /// Whether the values of animations made from script have to be computed again before the
+    /// next layout.
+    script_animations_are_stale: Cell<bool>,
+
+    /// The same for elements that have no style because they are not being rendered. Only a
+    /// query for their style needs these values.
+    unstyled_script_animations_are_stale: Cell<bool>,
+
+    /// Whether something other than the matching rules may have changed the styles that
+    /// animations made from script build on.
+    script_animation_base_styles_are_stale: Cell<bool>,
+
     /// Events queued by animations made from script, in the order they were queued.
     pending_web_animation_events: DomRefCell<Vec<WebAnimationEvent>>,
 
@@ -109,6 +128,10 @@ impl AnimationManager {
             pending_events: Default::default(),
             web_animations: Default::default(),
             has_web_animations: Cell::new(false),
+            script_animation_targets: Default::default(),
+            script_animations_are_stale: Cell::new(false),
+            unstyled_script_animations_are_stale: Cell::new(false),
+            script_animation_base_styles_are_stale: Cell::new(false),
             pending_web_animation_events: Default::default(),
             timeline_value_at_last_dirty: Cell::new(0.0),
             image_callback_timer_id: Default::default(),
@@ -129,19 +152,23 @@ impl AnimationManager {
         self.rooted_animation_nodes.borrow_mut().clear();
         self.rooted_image_nodes.borrow_mut().clear();
         self.pending_events.borrow_mut().clear();
-        self.web_animations.borrow_mut().clear();
+        for animation in self.web_animations.borrow_mut().drain(..) {
+            animation.set_has_animation_frames(false);
+        }
+        self.script_animation_targets.borrow_mut().clear();
+        self.script_animations_are_stale.set(false);
+        self.unstyled_script_animations_are_stale.set(false);
         self.pending_web_animation_events.borrow_mut().clear();
     }
 
     /// Update `animation` on this document's animation frames until it no longer needs them.
     pub(crate) fn add_web_animation(&self, window: &Window, animation: &WebAnimation) {
-        {
-            let mut animations = self.web_animations.borrow_mut();
-            if animations.iter().any(|existing| &**existing == animation) {
-                return;
-            }
-            animations.push(Dom::from_ref(animation));
+        if animation.set_has_animation_frames(true) {
+            return;
         }
+        self.web_animations
+            .borrow_mut()
+            .push(Dom::from_ref(animation));
         self.update_web_animations_presence(window);
     }
 
@@ -156,19 +183,101 @@ impl AnimationManager {
         if animations.is_empty() {
             return;
         }
-        let still_animating: Vec<_> = animations
-            .into_iter()
-            .filter(|animation| animation.update_on_animation_frame(cx))
-            .collect();
-        {
-            let mut animations = self.web_animations.borrow_mut();
-            for animation in still_animating {
-                if !animations.iter().any(|existing| **existing == *animation) {
-                    animations.push(Dom::from_ref(&*animation));
-                }
+        for animation in animations {
+            animation.set_has_animation_frames(false);
+            if animation.update_on_animation_frame(cx) && !animation.set_has_animation_frames(true)
+            {
+                self.web_animations
+                    .borrow_mut()
+                    .push(Dom::from_ref(&*animation));
             }
         }
         self.update_web_animations_presence(window);
+    }
+
+    /// The values of the animations made from script that target `target` may have changed.
+    pub(crate) fn note_script_animation_change(&self, target: &Element) {
+        if !target.upcast::<Node>().is_connected() {
+            return;
+        }
+        self.script_animation_targets
+            .borrow_mut()
+            .insert(Dom::from_ref(target));
+        self.script_animations_are_stale.set(true);
+    }
+
+    pub(crate) fn has_script_animation_targets(&self) -> bool {
+        !self.script_animation_targets.borrow().is_empty()
+    }
+
+    /// Whether what is drawn does not show the values of animations made from script yet.
+    pub(crate) fn needs_script_animation_update(&self) -> bool {
+        self.script_animations_are_stale.get()
+    }
+
+    /// Styles are about to be updated for the given reason, which may change what animations
+    /// made from script build on.
+    pub(crate) fn note_restyle(&self, reason: RestyleReason) {
+        self.script_animations_are_stale.set(true);
+        // Changes to the matching rules and to inherited styles are noticed, others are not.
+        if !(RestyleReason::PendingRestyles | RestyleReason::DOMChanged).contains(reason) {
+            self.script_animation_base_styles_are_stale.set(true);
+        }
+    }
+
+    /// Compute the values of animations made from script again, if that is necessary. Returns
+    /// whether any element has to be restyled for that.
+    ///
+    /// This needs styles to be up to date, apart from the effect of these animations.
+    pub(crate) fn update_script_animations(
+        &self,
+        document: &Document,
+        cx: &mut js::context::JSContext,
+        include_unstyled: bool,
+    ) -> bool {
+        let is_stale = self.script_animations_are_stale.take();
+        if !is_stale && !(include_unstyled && self.unstyled_script_animations_are_stale.get()) {
+            return false;
+        }
+
+        let mut has_unstyled = false;
+        let mut targets = Vec::new();
+        self.script_animation_targets.borrow_mut().retain(|target| {
+            if !target.upcast::<Node>().is_connected() ||
+                !target.has_script_animations() ||
+                *target.owner_document() != *document
+            {
+                return false;
+            }
+            if include_unstyled || target.is_styled() {
+                targets.push(DomRoot::from_ref(&**target));
+            } else {
+                has_unstyled = true;
+            }
+            true
+        });
+        self.unstyled_script_animations_are_stale.set(has_unstyled);
+
+        update_effect_stacks(
+            cx,
+            &targets,
+            self.script_animation_base_styles_are_stale.take(),
+        )
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#remove-replaced-animations>
+    pub(crate) fn remove_replaced_animations(&self, cx: &mut js::context::JSContext) {
+        let targets: Vec<_> = self
+            .script_animation_targets
+            .borrow()
+            .iter()
+            .map(|target| DomRoot::from_ref(&**target))
+            .collect();
+        for target in targets {
+            for animation in find_replaced_animations(&target) {
+                animation.remove_replaced(cx.no_gc());
+            }
+        }
     }
 
     fn update_web_animations_presence(&self, window: &Window) {
@@ -189,6 +298,7 @@ impl AnimationManager {
         event_type: Atom,
         current_time: Option<f64>,
         timeline_time: Option<f64>,
+        scheduled_time: Option<f64>,
     ) {
         let was_empty = {
             let mut events = self.pending_web_animation_events.borrow_mut();
@@ -198,6 +308,7 @@ impl AnimationManager {
                 event_type,
                 current_time,
                 timeline_time,
+                scheduled_time,
             });
             was_empty
         };
@@ -722,9 +833,26 @@ impl AnimationManager {
         // Take all of the events here, in case sending one of these events
         // triggers adding new events by forcing a layout.
         let events = std::mem::take(&mut *self.pending_events.safe_borrow_mut(cx.no_gc()));
-        let web_animation_events: Vec<_> =
-            std::mem::take(&mut *self.pending_web_animation_events.borrow_mut())
-                .into_iter()
+        let web_animation_events: Vec<_> = {
+            let mut events = self.pending_web_animation_events.borrow_mut();
+            // > Perform a stable sort of the animation events in events to dispatch as follows:
+            // > 1. Sort the events by their scheduled event time […] and events whose scheduled
+            // >    event time is unresolved sort before events with a resolved scheduled event time.
+            // > 2. Within events with equal scheduled event times, sort by their composite order.
+            //
+            // TODO: Sort these together with the events of CSS animations and transitions.
+            events.sort_by(|a, b| {
+                a.scheduled_time
+                    .partial_cmp(&b.scheduled_time)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| {
+                        a.animation
+                            .sequence_number()
+                            .cmp(&b.animation.sequence_number())
+                    })
+            });
+            events
+                .drain(..)
                 .map(|event| {
                     (
                         DomRoot::from_ref(&*event.animation),
@@ -733,7 +861,8 @@ impl AnimationManager {
                         event.timeline_time,
                     )
                 })
-                .collect();
+                .collect()
+        };
         for (animation, event_type, current_time, timeline_time) in web_animation_events {
             animation.dispatch_playback_event(cx, event_type, current_time, timeline_time);
         }
@@ -881,6 +1010,8 @@ struct WebAnimationEvent {
     event_type: Atom,
     current_time: Option<f64>,
     timeline_time: Option<f64>,
+    /// <https://drafts.csswg.org/web-animations-1/#scheduled-event-time>
+    scheduled_time: Option<f64>,
 }
 
 #[derive(Deserialize, JSTraceable, MallocSizeOf, Serialize)]

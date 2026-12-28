@@ -14,31 +14,37 @@ use bitflags::bitflags;
 use embedder_traits::UntrustedNodeAddress;
 use euclid::{Point2D, Rect, Size2D};
 use layout_api::{
-    AxesOverflow, BoxAreaType, CSSPixelRectVec, DangerousStyleElementOf, LayoutElement,
-    LayoutElementType, LayoutNode, LayoutNodeType, OffsetParentResponse, ScrollContainerQueryFlags,
-    ScrollContainerResponse,
+    AnimationBaseStyle, AxesOverflow, BoxAreaType, CSSPixelRectVec, DangerousStyleElementOf,
+    LayoutElement, LayoutElementType, LayoutNode, LayoutNodeType, OffsetParentResponse,
+    ScrollContainerQueryFlags, ScrollContainerResponse,
 };
 use paint_api::display_list::ScrollTree;
-use script::layout_dom::ServoLayoutNode;
+use script::layout_dom::{ServoDangerousStyleElement, ServoLayoutNode};
 use servo_arc::Arc as ServoArc;
 use servo_base::text::Utf32CodeUnits;
 use servo_geometry::{FastLayoutTransform, au_rect_to_f32_rect, f32_rect_to_au_rect};
 use servo_url::ServoUrl;
 use style::Zero;
+use style::animation::AnimationSetKey;
 use style::computed_values::display::T as Display;
 use style::computed_values::position::T as Position;
 use style::computed_values::visibility::T as Visibility;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapseValue;
-use style::context::{QuirksMode, SharedStyleContext, StyleContext, ThreadLocalStyleContext};
-use style::dom::{NodeInfo, OpaqueNode};
+use style::context::{
+    CascadeInputs, QuirksMode, SharedStyleContext, StyleContext, ThreadLocalStyleContext,
+};
+use style::dom::{NodeInfo, OpaqueNode, TDocument, TElement, TNode};
 use style::logical_geometry::WritingMode;
+use style::properties::cascade::CascadeReparenting;
 use style::properties::style_structs::Font;
 use style::properties::{
     ComputedValues, Importance, LonghandId, PropertyDeclarationBlock, PropertyDeclarationId,
     PropertyId, ShorthandId, SourcePropertyDeclaration, parse_one_declaration_into,
 };
+use style::rule_tree::{CascadeLevel, CascadeOrigin, RuleCascadeFlags, StrongRuleNode};
 use style::selector_parser::PseudoElement;
-use style::shared_lock::SharedRwLock;
+use style::shared_lock::{Locked, SharedRwLock};
+use style::stylesheets::layer_rule::LayerOrder;
 use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style::stylist::RuleInclusion;
 use style::traversal::resolve_style;
@@ -1692,4 +1698,186 @@ fn au_or_auto_sides(sides: PhysicalSides<Au>) -> PhysicalSides<AuOrAuto> {
         AuOrAuto::LengthPercentage(sides.bottom),
         AuOrAuto::LengthPercentage(sides.left),
     )
+}
+
+/// Get the style that animations made from script build on for `node`, or `None` if that is
+/// still `previous`.
+#[expect(unsafe_code)]
+pub(crate) fn process_animation_base_style_query(
+    context: &SharedStyleContext,
+    node: ServoLayoutNode<'_>,
+    previous: Option<&AnimationBaseStyle>,
+) -> Option<AnimationBaseStyle> {
+    let element = unsafe { node.as_element()?.dangerous_style_element() };
+    let current_style = current_style_or_resolve(context, element);
+    let rule_tree = context.stylist.rule_tree();
+    let rules = current_style.rules();
+    let rules = rule_tree
+        .remove_animation_rules(rules)
+        .unwrap_or_else(|| rules.clone());
+    let (parent_style, layout_parent_style) = parent_styles_for_animations(context, element);
+
+    let key = AnimationSetKey::new_for_non_pseudo(node.opaque());
+    let css_animations = context.animations.get_all_declarations(
+        &key,
+        context.current_time_for_animations,
+        &element.as_node().owner_doc().shared_style_locks().author,
+    );
+    let has_css_animations = !css_animations.is_empty();
+
+    let is_same_style =
+        |a: &Option<ServoArc<ComputedValues>>, b: &Option<ServoArc<ComputedValues>>| match (a, b) {
+            (Some(a), Some(b)) => ServoArc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+    if let Some(previous) = previous
+        && !has_css_animations
+        && !previous.has_css_animations
+        && previous.rules == rules
+        && is_same_style(&previous.parent_style, &parent_style)
+        && is_same_style(&previous.layout_parent_style, &layout_parent_style)
+    {
+        return None;
+    }
+
+    let mut rules_with_css_animations = rules.clone();
+    for (origin, declarations) in [
+        (CascadeOrigin::Animations, &css_animations.animations),
+        (CascadeOrigin::Transitions, &css_animations.transitions),
+    ] {
+        rule_tree.replace_single_rule_at_level(
+            CascadeLevel::new(origin),
+            LayerOrder::root(),
+            declarations
+                .as_ref()
+                .map(|declarations| declarations.borrow_arc()),
+            &mut rules_with_css_animations,
+        );
+    }
+    let style = if rules_with_css_animations == *current_style.rules() {
+        current_style
+    } else {
+        cascade_for_animations(
+            context,
+            element,
+            rules_with_css_animations,
+            &current_style,
+            parent_style.as_deref(),
+            layout_parent_style.as_deref(),
+        )
+    };
+    Some(AnimationBaseStyle {
+        style,
+        rules,
+        parent_style,
+        layout_parent_style,
+        has_css_animations,
+    })
+}
+
+/// Get the style that `node` has with each of `keyframes` as its only animation.
+#[expect(unsafe_code)]
+pub(crate) fn process_animation_keyframe_styles_query(
+    context: &SharedStyleContext,
+    node: ServoLayoutNode<'_>,
+    base_style: &AnimationBaseStyle,
+    keyframes: &[ServoArc<Locked<PropertyDeclarationBlock>>],
+) -> Vec<ServoArc<ComputedValues>> {
+    let Some(element) = node.as_element() else {
+        return Vec::new();
+    };
+    let element = unsafe { element.dangerous_style_element() };
+    keyframes
+        .iter()
+        .map(|keyframe| {
+            let mut rules = base_style.rules.clone();
+            context.stylist.rule_tree().replace_single_rule_at_level(
+                CascadeLevel::new(CascadeOrigin::Animations),
+                LayerOrder::root(),
+                Some(keyframe.borrow_arc()),
+                &mut rules,
+            );
+            cascade_for_animations(
+                context,
+                element,
+                rules,
+                &base_style.style,
+                base_style.parent_style.as_deref(),
+                base_style.layout_parent_style.as_deref(),
+            )
+        })
+        .collect()
+}
+
+fn cascade_for_animations(
+    context: &SharedStyleContext,
+    element: ServoDangerousStyleElement<'_>,
+    rules: StrongRuleNode,
+    current_style: &ComputedValues,
+    parent_style: Option<&ComputedValues>,
+    layout_parent_style: Option<&ComputedValues>,
+) -> ServoArc<ComputedValues> {
+    let inputs = CascadeInputs {
+        rules: Some(rules),
+        visited_rules: current_style.visited_rules().cloned(),
+        flags: current_style.flags.for_cascade_inputs(),
+        included_cascade_flags: RuleCascadeFlags::empty(),
+    };
+    context.stylist.cascade_style_and_visited(
+        Some(element),
+        None,
+        &inputs,
+        &context.guards,
+        parent_style,
+        layout_parent_style,
+        CascadeReparenting::No,
+        &Default::default(),
+        None,
+        &mut Default::default(),
+        &mut Default::default(),
+    )
+}
+
+/// The style that `element` inherits from, and the style of its closest ancestor that has a box.
+fn parent_styles_for_animations(
+    context: &SharedStyleContext,
+    element: ServoDangerousStyleElement<'_>,
+) -> (
+    Option<ServoArc<ComputedValues>>,
+    Option<ServoArc<ComputedValues>>,
+) {
+    let Some(parent) = element.inheritance_parent() else {
+        return (None, None);
+    };
+    let parent_style = current_style_or_resolve(context, parent);
+    let mut layout_parent = parent;
+    let mut layout_parent_style = parent_style.clone();
+    while layout_parent_style.is_display_contents()
+        && let Some(ancestor) = layout_parent.traversal_parent()
+    {
+        layout_parent = ancestor;
+        layout_parent_style = current_style_or_resolve(context, ancestor);
+    }
+    (Some(parent_style), Some(layout_parent_style))
+}
+
+/// The current style of `element`, which is resolved here if the element is not being rendered.
+fn current_style_or_resolve(
+    context: &SharedStyleContext,
+    element: ServoDangerousStyleElement<'_>,
+) -> ServoArc<ComputedValues> {
+    if let Some(data) = element.borrow_data()
+        && let Some(style) = data.styles.get_primary()
+    {
+        return style.clone();
+    }
+    let mut thread_local = ThreadLocalStyleContext::new();
+    let mut context = StyleContext {
+        shared: context,
+        thread_local: &mut thread_local,
+    };
+    resolve_style(&mut context, element, RuleInclusion::All, None, None)
+        .primary()
+        .clone()
 }

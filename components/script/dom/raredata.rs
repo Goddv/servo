@@ -21,6 +21,7 @@ use crate::dom::customelementregistry::{
     CustomElementDefinition, CustomElementReaction, CustomElementRegistry, CustomElementState,
 };
 use crate::dom::domtokenlist::DOMTokenList;
+use crate::dom::effectstack::ElementScriptAnimations;
 use crate::dom::html::htmlelement::{HTMLElement, PopoverState};
 use crate::dom::html::htmlslotelement::SlottableData;
 use crate::dom::html::internals::elementinternals::ElementInternals;
@@ -81,6 +82,8 @@ pub(crate) struct ElementRareData {
     /// in named getter loops so it's worth looking up quickly when present
     #[no_trace]
     pub(crate) name_attribute: Option<Atom>,
+    /// The animations made from script that target this element.
+    pub(crate) script_animations: Option<Box<ElementScriptAnimations>>,
     /// The client rect reported by layout.
     #[no_trace]
     pub(crate) client_rect: Option<LayoutValue<Rect<i32, CSSPixel>>>,

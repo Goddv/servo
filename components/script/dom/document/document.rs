@@ -3499,7 +3499,8 @@ impl Document {
         if !self.window().layout_blocked() &&
             (!self.restyle_reason(no_gc).is_empty() ||
                 self.window().layout().needs_new_display_list() ||
-                self.window().layout().needs_accessibility_update())
+                self.window().layout().needs_accessibility_update() ||
+                self.animation_manager.needs_script_animation_update())
         {
             return true;
         }
@@ -5501,6 +5502,7 @@ impl Document {
             .update_for_new_timeline_value(&self.window, current_timeline_value);
         self.animation_manager
             .update_web_animations(&self.window, cx);
+        self.animation_manager.remove_replaced_animations(cx);
         self.maybe_mark_animating_nodes_as_dirty(cx.no_gc());
 
         // > 3. Perform a microtask checkpoint.

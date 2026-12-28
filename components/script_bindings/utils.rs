@@ -242,7 +242,7 @@ pub(crate) fn find_enum_value<'a, T>(
 /// Get the property with name `property` from `object`.
 /// Returns `Err(())` on JSAPI failure (there is a pending exception), and
 /// `Ok(false)` if there was no property with the given name.
-pub(crate) fn get_dictionary_property(
+pub fn get_dictionary_property(
     cx: &mut JSContext,
     object: HandleObject,
     property: &CStr,
