@@ -409,33 +409,29 @@ impl PlayerInner {
     fn set_audio_track(&mut self, stream_index: i32, enabled: bool) -> Result<(), PlayerError> {
         // GstPlay can select the default tracks before we receive metadata.
         // Selecting an already active stream returns FALSE just like a failure.
-        if enabled
-            && self
-                .player
-                .current_audio_track()
-                .is_some_and(|track| track.index() == stream_index)
+        if self
+            .player
+            .current_audio_track()
+            .is_none_or(|track| track.index() != stream_index)
         {
-            return Ok(());
+            self.player
+                .set_audio_track(stream_index)
+                .map_err(|_| PlayerError::SetTrackFailed)?;
         }
-        self.player
-            .set_audio_track(stream_index)
-            .map_err(|_| PlayerError::SetTrackFailed)?;
         self.player.set_audio_track_enabled(enabled);
         Ok(())
     }
 
     fn set_video_track(&mut self, stream_index: i32, enabled: bool) -> Result<(), PlayerError> {
-        if enabled
-            && self
-                .player
-                .current_video_track()
-                .is_some_and(|track| track.index() == stream_index)
+        if self
+            .player
+            .current_video_track()
+            .is_none_or(|track| track.index() != stream_index)
         {
-            return Ok(());
+            self.player
+                .set_video_track(stream_index)
+                .map_err(|_| PlayerError::SetTrackFailed)?;
         }
-        self.player
-            .set_video_track(stream_index)
-            .map_err(|_| PlayerError::SetTrackFailed)?;
         self.player.set_video_track_enabled(enabled);
         Ok(())
     }
