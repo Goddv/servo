@@ -365,11 +365,8 @@ impl SVGSVGElement {
     }
 
     /// <https://www.w3.org/TR/SVG11/coords.html#ViewBoxAttribute>
-    pub fn ratio_from_view_box(&self, view_box: Option<&DOMString>) -> Option<f32> {
-        let view_box = view_box?;
-
-        let view_box_str = view_box.str();
-        let mut iter = view_box_str
+    fn ratio_from_view_box(&self, view_box: &str) -> Option<f32> {
+        let mut iter = view_box
             .split(|c| char_is_whitespace(c) || c == ',')
             .filter(|part| !part.is_empty());
         let _min_x = iter.next().and_then(|string| parse_double(string).ok())?;
@@ -437,6 +434,14 @@ impl VirtualMethods for SVGSVGElement {
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
 
+        // A clone receives already parsed attributes. Update here so cloning,
+        // importing and removing a viewBox all change the intrinsic ratio.
+        if attr.local_name() == &local_name!("viewBox") {
+            let ratio = mutation
+                .new_value(attr)
+                .and_then(|value| self.ratio_from_view_box(value.as_ref()));
+            self.viewbox_ratio.set(ratio);
+        }
         self.invalidate_serialized_subtree(cx.no_gc());
     }
 
@@ -476,13 +481,6 @@ impl VirtualMethods for SVGSVGElement {
                 AttrValue::LengthPercentage(value.to_string(), val.ok())
             },
 
-            local_name!("viewBox") => {
-                let viewbox_ratio = self.ratio_from_view_box(Some(&value));
-                self.viewbox_ratio.set(viewbox_ratio);
-                self.super_type()
-                    .unwrap()
-                    .parse_plain_attribute(name, value)
-            },
             _ => self
                 .super_type()
                 .unwrap()
