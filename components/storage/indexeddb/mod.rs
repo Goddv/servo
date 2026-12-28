@@ -92,6 +92,7 @@ struct TxnInfo {
     mode: IndexedDBTxnMode,
     scope: Vec<TxnScopeStore>,
     live: bool,
+    finish_after_batch: bool,
 }
 
 #[derive(MallocSizeOf)]
@@ -170,6 +171,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
                 mode: mode.clone(),
                 scope,
                 live: true,
+                finish_after_batch: false,
             },
         );
         self.transactions
@@ -1137,6 +1139,7 @@ impl IndexedDBManager {
                     db_name,
                     txn,
                 } => {
+                    let mut finish_after_batch = false;
                     let should_notify = self
                         .get_database_mut(origin.clone(), db_name.clone())
                         .is_some_and(|db| {
@@ -1156,7 +1159,11 @@ impl IndexedDBManager {
                                 },
                             }
 
-                            if db.abort(&origin, &db_name, txn) {
+                            finish_after_batch = db
+                                .txn_info
+                                .get(&txn)
+                                .is_some_and(|info| info.finish_after_batch);
+                            if db.abort(&origin, &db_name, txn) || finish_after_batch {
                                 return false;
                             }
 
@@ -1166,7 +1173,13 @@ impl IndexedDBManager {
                             db.can_notify_txn_maybe_commit(txn)
                         });
 
-                    if should_notify {
+                    if finish_after_batch {
+                        self.handle_sync_operation(SyncOperation::TransactionFinished {
+                            origin,
+                            db_name,
+                            txn,
+                        });
+                    } else if should_notify {
                         self.handle_sync_operation(SyncOperation::TxnMaybeCommit {
                             origin,
                             db_name,
@@ -2417,6 +2430,14 @@ impl IndexedDBManager {
             } => {
                 let maybe_commit_txns =
                     if let Some(db) = self.get_database_mut(origin.clone(), db_name.clone()) {
+                        // A discarded global can finish before the storage thread.
+                        // Keep its scope locked until the in-flight batch completes.
+                        if (db.running_readwrite == Some(txn) || db.running_readonly.contains(&txn)) &&
+                            let Some(info) = db.txn_info.get_mut(&txn)
+                        {
+                            info.finish_after_batch = true;
+                            return;
+                        }
                         db.finish_transaction(txn);
                         db.schedule_transactions(origin.clone(), &db_name);
                         db.maybe_commit_candidates()

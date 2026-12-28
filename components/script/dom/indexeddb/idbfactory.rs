@@ -492,6 +492,24 @@ impl IDBFactory {
         Ok(())
     }
 
+    pub(crate) fn has_unfinished_transactions(&self) -> bool {
+        self.indexeddb_transactions
+            .borrow()
+            .values()
+            .any(|bucket| bucket.iter().any(|txn| !txn.is_finished()))
+    }
+
+    /// Only the transactions created by this global lose their event loop.
+    /// Upgrades are handled separately by the connection queue.
+    pub(crate) fn finish_transactions_for_teardown(&self) {
+        let transactions = std::mem::take(&mut *self.indexeddb_transactions.borrow_mut());
+        for bucket in transactions.values() {
+            for transaction in bucket {
+                transaction.finish_for_teardown();
+            }
+        }
+    }
+
     pub(crate) fn abort_pending_upgrades_and_close_databases(&self) {
         let global = self.global();
         let connections = self.connections.borrow();

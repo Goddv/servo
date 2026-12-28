@@ -365,6 +365,9 @@ pub(crate) struct GlobalScope {
 impl GlobalScope {
     /// Terminate any ongoing fetches, close event source, and clear loaded script modules.
     pub(crate) fn tear_down(&self) {
+        if let Some(factory) = self.indexeddb_factory() {
+            factory.finish_transactions_for_teardown();
+        }
         self.fetch_group_mut().terminate(self);
         self.close_event_sources();
         if let Some(window) = self.downcast::<Window>() &&

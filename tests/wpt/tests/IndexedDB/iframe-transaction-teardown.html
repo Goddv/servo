@@ -1,0 +1,74 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>A removed frame releases its IndexedDB transaction scope</title>
+<link rel="help" href="https://w3c.github.io/IndexedDB/#close-a-database-connection">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="resources/support.js"></script>
+<body>
+<script>
+for (const commit of [false, true]) {
+  const operation = commit ? 'an explicitly committed' : 'a pending';
+  indexeddb_test(
+    (t, db) => db.createObjectStore('store').put('value', 'key'),
+    (t, db) => {
+      const frame = document.createElement('iframe');
+      document.body.append(frame);
+      t.add_cleanup(() => frame.remove());
+
+      const open = frame.contentWindow.indexedDB.open(db.name);
+      open.onerror = t.unreached_func('The frame must open the database');
+      open.onsuccess = t.step_func(() => {
+        const first = open.result.transaction('store', 'readwrite');
+        if (commit) {
+          first.objectStore('store').get('key');
+          first.objectStore('store').put('new value', 'key');
+          first.commit();
+        } else {
+          first.objectStore('store').get('key');
+        }
+        // Discard the frame before its request success task can run.
+        frame.remove();
+
+        const second = db.transaction('store', 'readwrite');
+        const read = second.objectStore('store').get('key');
+        second.onabort = t.unreached_func('The parent transaction must not abort');
+        second.oncomplete = t.step_func_done(() => {
+          assert_equals(read.result, commit ? 'new value' : 'value');
+        });
+      });
+    },
+    `Removing an iframe with ${operation} transaction unblocks a subsequent readwrite transaction`);
+}
+
+indexeddb_test(
+  (t, db) => db.createObjectStore('records', {autoIncrement: true}),
+  (t, db) => {
+    const frame = document.createElement('iframe');
+    document.body.append(frame);
+    t.add_cleanup(() => frame.remove());
+    const open = frame.contentWindow.indexedDB.open(db.name);
+    open.onerror = t.unreached_func('The frame must open the database');
+    open.onsuccess = t.step_func(() => {
+      const first = open.result.transaction('records', 'readwrite');
+      const store = first.objectStore('records');
+      store.put('old').onsuccess = t.step_func(() => {
+        store.get(1);
+        frame.remove();
+
+        const second = db.transaction('records', 'readwrite');
+        const records = second.objectStore('records');
+        const before = records.get(1);
+        const write = records.put('new');
+        second.onabort = t.unreached_func('The parent transaction must not abort');
+        second.oncomplete = t.step_func_done(() => {
+          // A rolled-back write can free its key, but a surviving row
+          // must never be overwritten by the next generated key.
+          if (before.result !== undefined)
+            assert_greater_than(write.result, 1);
+        });
+      });
+    });
+  },
+  'Discarding an iframe does not reuse an auto-generated key of a surviving record');
+</script>

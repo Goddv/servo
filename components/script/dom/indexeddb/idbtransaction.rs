@@ -550,6 +550,50 @@ impl IDBTransaction {
             .send(IndexedDBThreadMsg::Sync(operation));
     }
 
+    /// The global is going away, so no complete or abort event can release
+    /// this transaction's scope. An ordinary database.close() still waits for
+    /// the script callbacks and must not take this path.
+    pub(crate) fn finish_for_teardown(&self) {
+        if self.finished.get() || self.mode == IDBTransactionMode::Versionchange {
+            return;
+        }
+        // Another window can still hold a reference to the transaction.
+        self.active.set(false);
+        self.finished.set(true);
+        self.clear_registered_in_global();
+        self.clear_cleanup_event_loop();
+
+        if !self.committing.get() || self.commit_started.get() || self.abort_initiated.get() {
+            // Drop queued work once the running batch has drained. The backend
+            // cannot roll back writes, so do not rewind their key generators.
+            self.notify_backend_transaction_finished();
+            return;
+        }
+
+        // An explicit commit() may still be waiting for outstanding requests.
+        // Complete those requests without queuing a task on the discarded global.
+        let sender = self.get_idb_thread();
+        let callback = GenericCallback::new(move |result: Result<TxnCompleteMsg, SendError>| {
+            if let Ok(message) = result {
+                let _ = sender.send(IndexedDBThreadMsg::Sync(SyncOperation::TransactionFinished {
+                    origin: message.origin,
+                    db_name: message.db_name,
+                    txn: message.txn,
+                }));
+            }
+        })
+        .expect("Could not create IndexedDB teardown callback");
+        let operation = SyncOperation::Commit(
+            callback,
+            self.global().origin().immutable().clone(),
+            String::from(self.db.get_name()),
+            self.serial_number,
+        );
+        let _ = self
+            .get_idb_thread()
+            .send(IndexedDBThreadMsg::Sync(operation));
+    }
+
     fn notify_backend_transaction_finished(&self) {
         let global = self.global();
         let _ = self.get_idb_thread().send(IndexedDBThreadMsg::Sync(
