@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>HTML lists number their own items, also if the page resets other counters on them</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/#list-owner">
+<link rel="help" href="https://drafts.csswg.org/css-lists/#list-item-counter">
+<link rel="match" href="list-item-counter-owner-ref.html">
+<style>
+body { margin: 8px; font: 16px/18px monospace; }
+section { float: left; width: 190px; height: 110px; }
+ol, ul, menu { margin: 0; padding: 0; list-style: decimal inside; counter-reset: other; }
+.contents { display: contents; }
+</style>
+<section><ol><li>a<li>b<ol><li>x<li>y</ol><li>c</ol></section>
+<section><ol><li>a<ul><li>x</ul><li>b<menu><li>x</menu><li>c</ol></section>
+<section><ol start="5"><li>a<li>b</ol><ol><li>c</ol></section>
+<section><ol reversed><li>a<li>b<li>c</ol></section>
+<section><ol reversed start="9"><li>a<li>b</ol></section>
+<!-- These lists are next to the items, not in one. -->
+<section><ol><li>a</li><ol><li>x</li></ol><li>b</li></ol></section>
+<section><ol reversed><li>a</li><ol reversed><li>x</li><li>y</li></ol><li>b</li></ol></section>
+<section><ol><li>a</li><div class="contents"><ol><li>x</li></ol><li>b</li></div><li>c</li></ol></section>

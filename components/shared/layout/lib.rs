@@ -73,7 +73,7 @@ use servo_constellation_traits::SharedWorkerManagerSenders;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use style::Atom;
 use style::animation::DocumentAnimationSet;
-use style::attr::AttrValue;
+use style::attr::{AttrValue, parse_integer};
 use style::color::AbsoluteColor;
 use style::context::QuirksMode;
 use style::data::ElementDataWrapper;
@@ -221,6 +221,18 @@ pub struct HTMLCanvasData {
     pub image_key: Option<ImageKey>,
     pub width: u32,
     pub height: u32,
+}
+
+/// The value of the `list-item` counter before the first item of an `ol` element, if its `start`
+/// or `reversed` attribute has an effect on it. For a list that counts down to one, this is
+/// `i32::MIN`, which stands for a reversed counter without a value.
+/// <https://html.spec.whatwg.org/multipage/#lists-3>
+pub fn list_item_counter_start(start: Option<&str>, is_reversed: bool) -> Option<i32> {
+    match start.map(|start| parse_integer(start.chars())) {
+        Some(Ok(start)) if is_reversed => Some(start.saturating_add(1)),
+        Some(Ok(start)) => Some(start.saturating_sub(1)),
+        _ => is_reversed.then_some(i32::MIN),
+    }
 }
 
 /// Whether an element with this name is a [never-rendered] SVG element or a gradient stop.

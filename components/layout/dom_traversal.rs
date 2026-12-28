@@ -18,9 +18,9 @@ use style::values::generics::counters::{Content, ContentItem};
 use style::values::specified::Quotes;
 
 use crate::context::LayoutContext;
+use crate::counters;
 use crate::dom::{BoxSlot, LayoutBox, NodeExt};
 use crate::flow::inline::SharedInlineStyles;
-use crate::lists::generate_counter_representation;
 use crate::quotes::quotes_for_lang;
 use crate::replaced::ReplacedContents;
 use crate::style_ext::{
@@ -434,11 +434,17 @@ pub(crate) fn generate_pseudo_element_content(
                             };
                             maybe_quote.map(PseudoElementContentItem::Text)
                         },
-                        ContentItem::Counter(_, style) | ContentItem::Counters(_, _, style) => {
-                            // TODO: Add support for counters, this assumes a value of 0.
-                            Some(PseudoElementContentItem::Text(
-                                generate_counter_representation(style).to_string(),
-                            ))
+                        ContentItem::Counter(name, style) => {
+                            let node = pseudo_element_info.node;
+                            Some(PseudoElementContentItem::Text(counters::counter(
+                                context, node, name, style,
+                            )))
+                        },
+                        ContentItem::Counters(name, separator, style) => {
+                            let node = pseudo_element_info.node;
+                            Some(PseudoElementContentItem::Text(counters::counters(
+                                context, node, name, separator, style,
+                            )))
                         },
                         ContentItem::NoOpenQuote | ContentItem::NoCloseQuote => None,
                     }

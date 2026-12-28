@@ -32,7 +32,7 @@ use js::rust::HandleObject;
 use layout_api::{
     ACCESSKIT_ROLE_TO_ARIA_ROLE, AccessibilityDamage, LayoutDamage, QueryMsg,
     RelativeSelectorMutation, ScrollContainerQueryFlags, StyleData, is_never_rendered_svg_element,
-    with_layout_state,
+    list_item_counter_start, with_layout_state,
 };
 use net_traits::ReferrerPolicy;
 use net_traits::request::{CorsSettings, CredentialsMode};
@@ -51,7 +51,7 @@ use selectors::sink::Push;
 use servo_arc::{Arc as ServoArc, ArcBorrow as ServoArcBorrow};
 use servo_url::ServoUrl;
 use style::applicable_declarations::ApplicableDeclarationBlock;
-use style::attr::{AttrValue, LengthOrPercentageOrAuto};
+use style::attr::{AttrValue, LengthOrPercentageOrAuto, parse_integer};
 use style::context::QuirksMode;
 use style::invalidation::element::element_wrapper::ElementSnapshot;
 use style::invalidation::element::invalidation_map::TSStateForInvalidation;
@@ -72,9 +72,10 @@ use style::stylesheets::layer_rule::LayerOrder;
 use style::stylesheets::{CssRuleType, UrlExtraData};
 use style::values::computed::{Overflow, UserSelect};
 use style::values::generics::NonNegative;
+use style::values::generics::counters::CounterPair;
 use style::values::generics::position::PreferredRatio;
 use style::values::generics::ratio::Ratio;
-use style::values::{AtomIdent, AtomString, computed, specified};
+use style::values::{AtomIdent, AtomString, CustomIdent, computed, specified};
 use style::{ArcSlice, CaseSensitivityExt, dom_apis, thread_state};
 use style_traits::CSSPixel;
 use stylo_atoms::Atom;
@@ -163,9 +164,11 @@ use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmllabelelement::HTMLLabelElement;
 use crate::dom::html::htmllegendelement::HTMLLegendElement;
+use crate::dom::html::htmllielement::HTMLLIElement;
 use crate::dom::html::htmllinkelement::HTMLLinkElement;
 use crate::dom::html::htmlmarqueeelement::HTMLMarqueeElement;
 use crate::dom::html::htmlobjectelement::HTMLObjectElement;
+use crate::dom::html::htmlolistelement::HTMLOListElement;
 use crate::dom::html::htmloptgroupelement::HTMLOptGroupElement;
 use crate::dom::html::htmloptionelement::HTMLOptionElement;
 use crate::dom::html::htmloutputelement::HTMLOutputElement;
@@ -1631,6 +1634,33 @@ impl<'dom> LayoutDom<'dom, Element> {
                         specified::border::BorderSideWidth::from_px(0.),
                     ));
                 },
+            }
+        }
+
+        // https://html.spec.whatwg.org/multipage/#lists-3
+        let list_item = |value, is_reversed| {
+            vec![CounterPair {
+                name: CustomIdent(Atom::from("list-item")),
+                value: specified::Integer::new(value),
+                is_reversed,
+            }]
+        };
+        if self.is::<HTMLLIElement>() {
+            let value = self.get_attr_val_for_layout(&ns!(), &local_name!("value"));
+            if let Some(Ok(value)) = value.map(|value| parse_integer(value.chars())) {
+                push(PropertyDeclaration::CounterSet(specified::CounterSet::new(
+                    list_item(value, false),
+                )));
+            }
+        } else if self.is::<HTMLOListElement>() {
+            let is_reversed = self
+                .get_attr_for_layout(&ns!(), &local_name!("reversed"))
+                .is_some();
+            let start = self.get_attr_val_for_layout(&ns!(), &local_name!("start"));
+            if let Some(value) = list_item_counter_start(start, is_reversed) {
+                push(PropertyDeclaration::CounterReset(
+                    specified::CounterReset::new(list_item(value, is_reversed)),
+                ));
             }
         }
 

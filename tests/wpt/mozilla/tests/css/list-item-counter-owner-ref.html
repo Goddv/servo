@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>HTML lists number their own items, also if the page resets other counters on them</title>
+<style>
+body { margin: 8px; font: 16px/18px monospace; }
+section { float: left; width: 190px; height: 110px; }
+p { margin: 0; }
+</style>
+<section><p>1. a<p>2. b<p>1. x<p>2. y<p>3. c</section>
+<section><p>1. a<p>1. x<p>2. b<p>1. x<p>3. c</section>
+<section><p>5. a<p>6. b<p>1. c</section>
+<section><p>3. a<p>2. b<p>1. c</section>
+<section><p>9. a<p>8. b</section>
+<section><p>1. a<p>1. x<p>2. b</section>
+<section><p>2. a<p>2. x<p>1. y<p>1. b</section>
+<section><p>1. a<p>1. x<p>2. b<p>3. c</section>
