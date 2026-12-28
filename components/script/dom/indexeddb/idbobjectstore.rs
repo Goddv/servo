@@ -1,7 +1,6 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
-use std::cell::Cell;
 use std::collections::HashMap;
 
 use dom_struct::dom_struct;
@@ -92,7 +91,6 @@ struct IDBObjectStoreRollbackState {
     rollback_name: Option<DOMString>,
     #[no_trace]
     rollback_indexes: Vec<indexeddb::IndexedDBIndex>,
-    key_generator_current_number: Option<i64>,
 }
 
 #[dom_struct]
@@ -106,7 +104,6 @@ pub struct IDBObjectStore {
     abort_state_on_abort: DomRefCell<Option<IDBObjectStoreRollbackState>>,
     transaction: Dom<IDBTransaction>,
     has_key_generator: bool,
-    key_generator_current_number: Cell<Option<i64>>,
 
     // We store the db name in the object store to address backend operations
     // that are keyed by (origin, database name, object store name).
@@ -116,7 +113,6 @@ pub struct IDBObjectStore {
 pub(crate) struct IDBObjectStoreAbortState {
     pub(crate) newly_created_during_transaction: bool,
     pub(crate) rollback_indexes_on_abort: Vec<indexeddb::IndexedDBIndex>,
-    pub(crate) key_generator_current_number: Option<i64>,
 }
 
 impl IDBObjectStore {
@@ -140,14 +136,7 @@ impl IDBObjectStore {
         let IDBObjectStoreAbortState {
             newly_created_during_transaction,
             rollback_indexes_on_abort,
-            key_generator_current_number,
         } = abort_state;
-        let key_generator_current_number = if has_key_generator {
-            Some(key_generator_current_number.unwrap_or(1))
-        } else {
-            None
-        };
-
         IDBObjectStore {
             reflector_: Reflector::new(),
             name: DomRefCell::new(name.traced()),
@@ -158,11 +147,9 @@ impl IDBObjectStore {
                 newly_created_during_transaction,
                 rollback_name: None,
                 rollback_indexes: rollback_indexes_on_abort,
-                key_generator_current_number,
             })),
             transaction: Dom::from_ref(transaction),
             has_key_generator,
-            key_generator_current_number: Cell::new(key_generator_current_number),
             db_name: db_name.traced(),
         }
     }
@@ -221,12 +208,6 @@ impl IDBObjectStore {
                 index.key_path.clone().into(),
             );
         }
-
-        // Restore key generator state for existing object store handles.
-        if self.has_key_generator && !abort_state.newly_created_during_transaction {
-            self.key_generator_current_number
-                .set(abort_state.key_generator_current_number);
-        }
     }
 
     pub(crate) fn transaction(&self) -> DomRoot<IDBTransaction> {
@@ -274,52 +255,23 @@ impl IDBObjectStore {
         self.has_key_generator
     }
 
-    /// <https://w3c.github.io/IndexedDB/#generate-a-key>
-    fn generate_key_for_put(&self) -> Fallible<(IndexedDBKeyType, i64)> {
-        // Step 1. Let generator be store's key generator.
-        let Some(current_number) = self.key_generator_current_number.get() else {
+    /// Inline generated keys are allocated when the writer runs. Reconstruct
+    /// the property on each returned clone, including values read by cursors.
+    /// Older rows and explicitly keyed objects already contain the property.
+    pub(crate) fn restore_inline_key(
+        &self,
+        cx: &mut JSContext,
+        value: HandleValue,
+        key: &IndexedDBKeyType,
+    ) -> ErrorResult {
+        if self.has_key_generator &&
+            let Some(path @ KeyPath::String(name)) = &self.key_path &&
+            matches!(extract_key(cx, value, path, None)?, ExtractionResult::Failure) &&
+            !inject_key_into_value(cx, value, key, name)?
+        {
             return Err(Error::Data(None));
-        };
-        // Step 2. Let key be generator's current number.
-        let key = current_number as f64;
-        // Step 3. If key is greater than 2^53 (9007199254740992), then return failure.
-        if key > 9_007_199_254_740_992.0 {
-            return Err(Error::Constraint(None));
         }
-        // Step 4. Increase generator's current number by 1.
-        let next_current_number = current_number
-            .checked_add(1)
-            .ok_or(Error::Constraint(None))?;
-        // Step 5. Return key.
-        Ok((IndexedDBKeyType::Number(key), next_current_number))
-    }
-
-    /// <https://w3c.github.io/IndexedDB/#possibly-update-the-key-generator>
-    fn possibly_update_the_key_generator(&self, key: &IndexedDBKeyType) -> Option<i64> {
-        // Step 1. If the type of key is not number, abort these steps.
-        let IndexedDBKeyType::Number(number) = key else {
-            return None;
-        };
-
-        // Step 2. Let value be the value of key.
-        let mut value = *number;
-        // Step 3. Set value to the minimum of value and 2^53 (9007199254740992).
-        value = value.min(9_007_199_254_740_992.0);
-        // Step 4. Set value to the largest integer not greater than value.
-        value = value.floor();
-        // Step 5. Let generator be store's key generator.
-        let current_number = self.key_generator_current_number.get()?;
-        // Step 6. If value is greater than or equal to generator's current number,
-        // then set generator's current number to value + 1.
-        if value < current_number as f64 {
-            return None;
-        }
-
-        let next = value + 1.0;
-        if next > i64::MAX as f64 {
-            return Some(i64::MAX);
-        }
-        Some(next as i64)
+        Ok(())
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#object-store-in-line-keys>
@@ -401,7 +353,6 @@ impl IDBObjectStore {
 
         // Step 8. If key was given, then:
         let mut serialized_key = None;
-        let mut key_generator_current_number_for_put = None;
 
         if !key.is_undefined() {
             // Step 8.1. Let r be the result of converting a value to a key with key.
@@ -411,7 +362,6 @@ impl IDBObjectStore {
             // "DataError" DOMException.
             // Handled by `into_result()` above.
             // Step 8.3. Let key be r.
-            key_generator_current_number_for_put = self.possibly_update_the_key_generator(&key);
             serialized_key = Some(key);
         }
 
@@ -431,8 +381,6 @@ impl IDBObjectStore {
                     ExtractionResult::Invalid => return Err(Error::Data(None)),
                     // Step 11.3. If kpk is not failure, let key be kpk.
                     ExtractionResult::Key(kpk) => {
-                        key_generator_current_number_for_put =
-                            self.possibly_update_the_key_generator(&kpk);
                         serialized_key = Some(kpk);
                     },
                     // Step 11.4. Otherwise (kpk is failure):
@@ -452,19 +400,8 @@ impl IDBObjectStore {
                             return Err(Error::Data(None));
                         }
 
-                        // Prepares the generated key and injected clone here so Step 12 can
-                        // pass the final key/value pair to the storage backend.
-                        let (generated_key, next_current_number) = self.generate_key_for_put()?;
-                        if !inject_key_into_value(
-                            cx,
-                            cloned_js_value.handle(),
-                            &generated_key,
-                            key_path,
-                        )? {
-                            return Err(Error::Data(None));
-                        }
-                        serialized_key = Some(generated_key);
-                        key_generator_current_number_for_put = Some(next_current_number);
+                        // Leave the key absent until this request actually runs.
+                        // A preceding transaction can still commit or roll back.
                     },
                 }
 
@@ -486,17 +423,11 @@ impl IDBObjectStore {
                     key: serialized_key,
                     value: serialized_value,
                     should_overwrite: !no_overwrite,
-                    key_generator_current_number: key_generator_current_number_for_put,
                 })
             },
             None,
             None,
         )?;
-        // Keep the in-memory key generator in sync with the queued put request.
-        if let Some(next_key_generator_current_number) = key_generator_current_number_for_put {
-            self.key_generator_current_number
-                .set(Some(next_key_generator_current_number));
-        }
         // Step 13. Return the result (an IDBRequest) of running asynchronously execute a request
         // with handle and operation.
         Ok(request)

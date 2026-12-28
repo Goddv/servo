@@ -6,9 +6,9 @@ use std::collections::VecDeque;
 
 use malloc_size_of::MallocSizeOf;
 use malloc_size_of_derive::MallocSizeOf;
-use storage_traits::indexeddb::{
-    AsyncOperation, CreateObjectResult, IndexedDBIndex, IndexedDBTxnMode, KeyPath,
-};
+#[cfg(test)]
+use storage_traits::indexeddb::CreateObjectResult;
+use storage_traits::indexeddb::{AsyncOperation, IndexedDBIndex, IndexedDBTxnMode, KeyPath};
 
 pub use self::sqlite::SqliteEngine;
 
@@ -31,6 +31,13 @@ pub struct KvsTransaction {
 pub trait KvsEngine: MallocSizeOf {
     type Error: std::error::Error;
 
+    /// One writer owns the backing database until the logical transaction ends.
+    fn writer_id(&self) -> Option<u64>;
+    fn begin_write(&mut self, txn: u64) -> Result<(), Self::Error>;
+    fn commit_write(&mut self, txn: u64, version: Option<u64>) -> Result<(), Self::Error>;
+    fn rollback_write(&mut self, txn: u64) -> Result<(), Self::Error>;
+
+    #[cfg(test)]
     fn create_store(
         &self,
         store_name: &str,
@@ -38,12 +45,8 @@ pub trait KvsEngine: MallocSizeOf {
         auto_increment: bool,
     ) -> Result<CreateObjectResult, Self::Error>;
 
+    #[cfg(test)]
     fn delete_store(&self, store_name: &str) -> Result<(), Self::Error>;
-
-    fn rename_store(&self, store_name: &str, new_name: &str) -> Result<(), Self::Error>;
-
-    #[expect(dead_code)]
-    fn close_store(&self, store_name: &str) -> Result<(), Self::Error>;
 
     fn process_transaction(
         &self,
@@ -52,25 +55,9 @@ pub trait KvsEngine: MallocSizeOf {
     );
 
     fn key_generator_current_number(&self, store_name: &str) -> Option<i64>;
-    fn set_key_generator_current_number(
-        &self,
-        store_name: &str,
-        current_number: i64,
-    ) -> Result<(), Self::Error>;
     fn key_path(&self, store_name: &str) -> Option<KeyPath>;
     fn object_store_names(&self) -> Result<Vec<String>, Self::Error>;
-    fn object_store_ids(&self) -> Result<Vec<(i64, String)>, Self::Error>;
     fn indexes(&self, store_name: &str) -> Result<Vec<IndexedDBIndex>, Self::Error>;
-
-    fn create_index(
-        &self,
-        store_name: &str,
-        index_name: String,
-        key_path: KeyPath,
-        unique: bool,
-        multi_entry: bool,
-    ) -> Result<CreateObjectResult, Self::Error>;
-    fn delete_index(&self, store_name: &str, index_name: String) -> Result<(), Self::Error>;
 
     fn version(&self) -> Result<u64, Self::Error>;
     fn set_version(&self, version: u64) -> Result<(), Self::Error>;

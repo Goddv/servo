@@ -25,8 +25,8 @@ use servo_base::threadpool::ThreadPool;
 use servo_url::origin::ImmutableOrigin;
 use storage_traits::client_storage::StorageProxyMap;
 use storage_traits::indexeddb::{
-    AsyncOperation, BackendError, BackendResult, ConnectionMsg, CreateObjectResult, DatabaseInfo,
-    DbResult, IndexedDBIndex, IndexedDBObjectStore, IndexedDBThreadMsg, IndexedDBTxnMode, KeyPath,
+    AsyncOperation, BackendError, BackendResult, ConnectionMsg, DatabaseInfo, DbResult,
+    IndexedDBIndex, IndexedDBObjectStore, IndexedDBThreadMsg, IndexedDBTxnMode, KeyPath,
     SyncOperation, TxnCompleteMsg,
 };
 use uuid::Uuid;
@@ -72,27 +72,13 @@ pub struct IndexedDBDescription {
 }
 
 #[derive(MallocSizeOf)]
-struct KeyGeneratorSnapshot {
-    // Mirrors IndexedDB's "key generator current number" for rollback on abort.
-    // https://w3c.github.io/IndexedDB/#key-generator-current-number
-    // Backed by i64 so we can represent the IndexedDB-mandated range.
-    store_name: String,
-    current_number: i64,
-}
-
-#[derive(MallocSizeOf)]
-struct TxnScopeStore {
-    name: String,
-    key_generator_snapshot: Option<KeyGeneratorSnapshot>,
-}
-
-#[derive(MallocSizeOf)]
 struct TxnInfo {
     created_seq: u64,
     mode: IndexedDBTxnMode,
-    scope: Vec<TxnScopeStore>,
-    live: bool,
-    finish_after_batch: bool,
+    scope: HashSet<String>,
+    upgrade_version: Option<u64>,
+    write_failed: bool,
+    finish_requested: bool,
 }
 
 #[derive(MallocSizeOf)]
@@ -143,25 +129,6 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
         if self.txn_info.contains_key(&txn) {
             return;
         }
-        let scope: HashSet<String> = scope.into_iter().collect();
-        let scope: Vec<TxnScopeStore> = scope
-            .into_iter()
-            .map(|store_name| {
-                let key_generator_snapshot = if mode == IndexedDBTxnMode::Readwrite {
-                    self.key_generator_current_number(&store_name)
-                        .map(|current_number| KeyGeneratorSnapshot {
-                            store_name: store_name.clone(),
-                            current_number,
-                        })
-                } else {
-                    None
-                };
-                TxnScopeStore {
-                    name: store_name,
-                    key_generator_snapshot,
-                }
-            })
-            .collect();
         let created_seq = self.next_created_seq;
         self.next_created_seq += 1;
         self.txn_info.insert(
@@ -169,9 +136,10 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
             TxnInfo {
                 created_seq,
                 mode: mode.clone(),
-                scope,
-                live: true,
-                finish_after_batch: false,
+                scope: scope.into_iter().collect(),
+                upgrade_version: None,
+                write_failed: false,
+                finish_requested: false,
             },
         );
         self.transactions
@@ -194,9 +162,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
             return true;
         }
 
-        a.scope
-            .iter()
-            .any(|store| b.scope.iter().any(|other| other.name == store.name))
+        !a.scope.is_disjoint(&b.scope)
     }
 
     fn earlier_overlapping_live_exists<F>(&self, transaction: u64, predicate: F) -> bool
@@ -207,9 +173,8 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
             return false;
         };
 
-        let comes_before = |other_transaction: &TxnInfo| {
-            other_transaction.live && other_transaction.created_seq < current.created_seq
-        };
+        let comes_before =
+            |other_transaction: &TxnInfo| other_transaction.created_seq < current.created_seq;
 
         self.txn_info.iter().any(|(other_transaction, other)| {
             *other_transaction != transaction &&
@@ -342,25 +307,31 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
                 continue;
             };
 
-            if self.running_readwrite == Some(txn) {
-                if !transaction.requests.is_empty() && self.queued_readwrite_set.insert(txn) {
-                    self.queued_readwrite.push_back(txn);
-                }
-                continue;
-            }
-
             if transaction.requests.is_empty() {
                 continue;
             }
-            if !self.can_start_by_spec(txn) {
+            // SQLite allows one writer per database. A batch ending does not
+            // release that writer: a success handler can submit more requests.
+            if self.engine.writer_id().is_some_and(|id| id != txn) || !self.can_start_by_spec(txn) {
                 if self.queued_readwrite_set.insert(txn) {
                     self.queued_readwrite.push_back(txn);
                 }
                 continue;
             }
 
-            // Mark running and start async.
-            // DO NOT clear here; clear on EngineTxnBatchComplete.
+            if let Err(error) = self.engine.begin_write(txn) {
+                if let Some(info) = self.txn_info.get_mut(&txn) {
+                    info.write_failed = true;
+                }
+                if let Some(transaction) = self.transactions.get_mut(&txn) {
+                    for request in transaction.requests.drain(..) {
+                        request
+                            .operation
+                            .notify_error(BackendError::DbErr(format!("{error:?}")));
+                    }
+                }
+                continue;
+            }
             self.running_readwrite = Some(txn);
             self.start_transaction(origin, db_name.to_string(), txn, None);
             return;
@@ -497,7 +468,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
             .txn_info
             .iter()
             .filter_map(|(txn, info)| {
-                if !info.live || !self.can_commit_now(*txn) {
+                if !self.can_commit_now(*txn) {
                     return None;
                 }
                 Some((*txn, info.created_seq))
@@ -507,50 +478,31 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
         candidates.into_iter().map(|(txn, _)| txn).collect()
     }
 
+    fn commit_transaction(&mut self, txn: u64) -> BackendResult<()> {
+        let Some(info) = self.txn_info.get(&txn) else {
+            return Err(BackendError::Abort);
+        };
+        if info.write_failed {
+            self.abort_transaction(txn);
+            return Err(BackendError::Abort);
+        }
+        self.engine
+            .commit_write(txn, info.upgrade_version)
+            .map_err(|error| BackendError::DbErr(format!("{error:?}")))
+    }
+
     fn finish_transaction(&mut self, txn: u64) {
-        if let Some(info) = self.txn_info.get_mut(&txn) {
-            info.live = false;
-        }
+        // A discarded global cannot deliver another script callback. If it
+        // never sent Commit, its open SQLite transaction must be rolled back.
+        self.abort_transaction(txn);
         self.txn_info.remove(&txn);
-        self.transactions.remove(&txn);
-        self.queued_readonly.retain(|queued| *queued != txn);
-        self.queued_readwrite.retain(|queued| *queued != txn);
-        self.queued_readonly_set.remove(&txn);
-        self.queued_readwrite_set.remove(&txn);
-        if self.running_readwrite == Some(txn) {
-            self.running_readwrite = None;
-        }
-        self.running_readonly.remove(&txn);
-        self.handled_next_unhandled_request_id.remove(&txn);
-        self.handled_pending.remove(&txn);
-        self.pending_commit_callbacks.remove(&txn);
     }
 
     fn abort_transaction(&mut self, txn: u64) {
-        let key_generator_snapshots = self
-            .txn_info
-            .get(&txn)
-            .filter(|info| info.mode == IndexedDBTxnMode::Readwrite)
-            .map(|info| {
-                info.scope
-                    .iter()
-                    .filter_map(|store| store.key_generator_snapshot.as_ref())
-                    .map(|snapshot| KeyGeneratorSnapshot {
-                        store_name: snapshot.store_name.clone(),
-                        current_number: snapshot.current_number,
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        // https://w3c.github.io/IndexedDB/#key-generator-construct
-        // Likewise, if a transaction is aborted, the current number of the
-        // key generator for each object store in the transaction’s scope is
-        // reverted to the value it had before the transaction was started.
-        let res = self.restore_key_generators_after_abort(&key_generator_snapshots);
-        debug_assert!(res.is_ok(), "Restoring key generators should not fail.");
-
+        if let Err(error) = self.engine.rollback_write(txn) {
+            error!("Failed to roll back IndexedDB transaction {txn}: {error:?}");
+        }
         // Keep scheduling metadata until script reports TransactionFinished.
-        // https://w3c.github.io/IndexedDB/#transaction-lifetime
         self.transactions.remove(&txn);
         self.queued_readonly.retain(|queued| *queued != txn);
         self.queued_readwrite.retain(|queued| *queued != txn);
@@ -569,50 +521,6 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
         self.engine.key_generator_current_number(store_name)
     }
 
-    fn set_key_generator_current_number(
-        &self,
-        store_name: &str,
-        current_number: i64,
-    ) -> DbResult<()> {
-        self.engine
-            .set_key_generator_current_number(store_name, current_number)
-            .map_err(|err| format!("{err:?}"))
-    }
-
-    /// <https://w3c.github.io/IndexedDB/#key-generator-construct>
-    fn restore_key_generators_after_abort(
-        &self,
-        key_generator_snapshots: &[KeyGeneratorSnapshot],
-    ) -> DbResult<()> {
-        // Likewise, if a transaction is aborted, the current number of the key
-        // generator for each object store in the transaction’s scope is
-        // reverted to the value it had before the transaction was started.
-        for snapshot in key_generator_snapshots {
-            self.set_key_generator_current_number(&snapshot.store_name, snapshot.current_number)?;
-        }
-        Ok(())
-    }
-
-    /// <https://w3c.github.io/IndexedDB/#key-generator-construct>
-    fn object_store(&self, store_name: &str) -> DbResult<IndexedDBObjectStore> {
-        // A key generator has a current number.
-        let key_generator_current_number = self.key_generator_current_number(store_name);
-        Ok(IndexedDBObjectStore {
-            key_path: self.key_path(store_name),
-            has_key_generator: key_generator_current_number.is_some(),
-            key_generator_current_number,
-            indexes: self.indexes(store_name)?,
-            name: store_name.to_string(),
-        })
-    }
-
-    fn object_stores(&self) -> DbResult<Vec<(i64, IndexedDBObjectStore)>> {
-        self.object_store_ids()?
-            .into_iter()
-            .map(|(id, store_name)| Ok((id, self.object_store(&store_name)?)))
-            .collect()
-    }
-
     fn key_path(&self, store_name: &str) -> Option<KeyPath> {
         self.engine.key_path(store_name)
     }
@@ -623,179 +531,10 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
             .map_err(|err| format!("{err:?}"))
     }
 
-    fn object_store_ids(&self) -> DbResult<Vec<(i64, String)>> {
-        self.engine
-            .object_store_ids()
-            .map_err(|err| format!("{err:?}"))
-    }
-
     fn indexes(&self, store_name: &str) -> DbResult<Vec<IndexedDBIndex>> {
         self.engine
             .indexes(store_name)
             .map_err(|err| format!("{err:?}"))
-    }
-
-    fn create_index(
-        &self,
-        store_name: &str,
-        index_name: String,
-        key_path: KeyPath,
-        unique: bool,
-        multi_entry: bool,
-    ) -> DbResult<CreateObjectResult> {
-        self.engine
-            .create_index(store_name, index_name, key_path, unique, multi_entry)
-            .map_err(|err| format!("{err:?}"))
-    }
-
-    fn delete_index(&self, store_name: &str, index_name: String) -> DbResult<()> {
-        self.engine
-            .delete_index(store_name, index_name)
-            .map_err(|err| format!("{err:?}"))
-    }
-
-    fn create_object_store(
-        &mut self,
-        store_name: &str,
-        key_path: Option<KeyPath>,
-        auto_increment: bool,
-    ) -> DbResult<CreateObjectResult> {
-        self.engine
-            .create_store(store_name, key_path, auto_increment)
-            .map_err(|err| format!("{err:?}"))
-    }
-
-    fn rename_object_store(&mut self, store_name: &str, new_name: &str) -> DbResult<()> {
-        self.engine
-            .rename_store(store_name, new_name)
-            .map_err(|err| format!("{err:?}"))
-    }
-
-    fn delete_object_store(&mut self, store_name: &str) -> DbResult<()> {
-        // https://www.w3.org/TR/IndexedDB-3/#dom-idbdatabase-deleteobjectstore
-        // Step 7. Destroy store.
-        let indexes = self
-            .engine
-            .indexes(store_name)
-            .map_err(|err| format!("{err:?}"))?;
-        for index in indexes {
-            self.engine
-                .delete_index(store_name, index.name)
-                .map_err(|err| format!("{err:?}"))?;
-        }
-        self.engine
-            .delete_store(store_name)
-            .map_err(|err| format!("{err:?}"))
-    }
-
-    /// Restores the object-store metadata snapshot captured before an aborted
-    /// upgrade: remove stores/indexes created during the aborted upgrade, revert
-    /// renamed stores, create stores/indexes that existed before it, and reset
-    /// key-generator current numbers for stores that use key generators.
-    fn restore_object_stores(
-        &mut self,
-        object_stores: &[(i64, IndexedDBObjectStore)],
-    ) -> DbResult<()> {
-        let expected_store_names: HashMap<i64, &str> = object_stores
-            .iter()
-            .map(|(id, store)| (*id, store.name.as_str()))
-            .collect();
-
-        let mut current_store_names = HashSet::new();
-        let mut renamed_stores = Vec::new();
-        for (id, store_name) in self.object_store_ids()? {
-            match expected_store_names.get(&id) {
-                None => self.delete_object_store(&store_name)?,
-                Some(&expected_name) if expected_name != store_name => {
-                    renamed_stores.push((store_name, expected_name))
-                },
-                Some(_) => {
-                    current_store_names.insert(store_name);
-                },
-            }
-        }
-
-        // Move renamed stores to unused names first, so that stores whose names
-        // were swapped during the upgrade don't collide while being restored.
-        let mut taken_names: HashSet<String> = current_store_names
-            .iter()
-            .cloned()
-            .chain(renamed_stores.iter().map(|(name, _)| name.clone()))
-            .chain(expected_store_names.values().map(|name| name.to_string()))
-            .collect();
-        let mut moved_stores = Vec::with_capacity(renamed_stores.len());
-        for (store_name, expected_name) in renamed_stores {
-            let temporary_name = (0..)
-                .map(|n| format!("{store_name}-{n}"))
-                .find(|name| !taken_names.contains(name))
-                .expect("There should always be an unused name");
-            self.rename_object_store(&store_name, &temporary_name)?;
-            taken_names.insert(temporary_name.clone());
-            moved_stores.push((temporary_name, expected_name));
-        }
-        for (temporary_name, expected_name) in moved_stores {
-            self.rename_object_store(&temporary_name, expected_name)?;
-            current_store_names.insert(expected_name.to_string());
-        }
-
-        for (_, store) in object_stores {
-            if !current_store_names.contains(&store.name) {
-                // https://w3c.github.io/IndexedDB/#key-generator-construct
-                // The initial value of a key generator’s current number is 1,
-                // set when the associated object store is created.
-                self.create_object_store(
-                    &store.name,
-                    store.key_path.clone(),
-                    store.has_key_generator,
-                )?;
-                current_store_names.insert(store.name.clone());
-            }
-
-            if let Some(current_number) = store.key_generator_current_number {
-                // https://w3c.github.io/IndexedDB/#key-generator-construct
-                // Modifying a key generator’s current number is considered part
-                // of a database operation. This means that if the operation
-                // fails and the operation is reverted, the current number is
-                // reverted to the value it had before the operation started.
-                // Likewise, if a transaction is aborted, the current number of
-                // the key generator for each object store in the transaction’s
-                // scope is reverted to the value it had before the transaction
-                // was started.
-                self.set_key_generator_current_number(&store.name, current_number)?;
-            }
-
-            let mut current_index_names: HashSet<String> = self
-                .indexes(&store.name)?
-                .into_iter()
-                .map(|index| index.name)
-                .collect();
-            let expected_index_names: HashSet<String> = store
-                .indexes
-                .iter()
-                .map(|index| index.name.clone())
-                .collect();
-
-            for index_name in current_index_names.clone() {
-                if !expected_index_names.contains(&index_name) {
-                    self.delete_index(&store.name, index_name.clone())?;
-                    current_index_names.remove(&index_name);
-                }
-            }
-
-            for index in &store.indexes {
-                if !current_index_names.contains(&index.name) {
-                    self.create_index(
-                        &store.name,
-                        index.name.clone(),
-                        index.key_path.clone(),
-                        index.unique,
-                        index.multi_entry,
-                    )?;
-                }
-            }
-        }
-
-        Ok(())
     }
 
     fn version(&self) -> Result<u64, E::Error> {
@@ -815,8 +554,6 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
     ///
     /// This only aborts the transaction if one was previously queued by adding an abort
     /// callback to [`Self::pending_abort_callbacks`].
-    ///
-    /// TODO: implement the abort algorithm and rollback for the engine.
     fn abort(&mut self, origin: &ImmutableOrigin, database_name: &str, transaction: u64) -> bool {
         let message = || TxnCompleteMsg {
             origin: origin.clone(),
@@ -832,11 +569,9 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
             return false;
         }
 
-        for callback in self
-            .take_pending_commit_callbacks(transaction)
-            .into_iter()
-            .chain(abort_callbacks)
-        {
+        let commits = self.take_pending_commit_callbacks(transaction);
+        self.abort_transaction(transaction);
+        for callback in commits.into_iter().chain(abort_callbacks) {
             if callback.send(message()).is_err() {
                 error!(
                     "Failed to send deferred abort completion for \
@@ -845,7 +580,6 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
             }
         }
 
-        self.abort_transaction(transaction);
         self.schedule_transactions(origin.clone(), database_name);
         true
     }
@@ -1044,7 +778,6 @@ struct VersionUpgrade {
     old: u64,
     new: u64,
     transaction: u64,
-    object_stores: Vec<(i64, IndexedDBObjectStore)>,
 }
 
 /// <https://w3c.github.io/IndexedDB/#connection>
@@ -1139,7 +872,7 @@ impl IndexedDBManager {
                     db_name,
                     txn,
                 } => {
-                    let mut finish_after_batch = false;
+                    let mut finish_requested = false;
                     let should_notify = self
                         .get_database_mut(origin.clone(), db_name.clone())
                         .is_some_and(|db| {
@@ -1159,11 +892,13 @@ impl IndexedDBManager {
                                 },
                             }
 
-                            finish_after_batch = db
+                            let aborted = db.abort(&origin, &db_name, txn);
+                            finish_requested = db
                                 .txn_info
                                 .get(&txn)
-                                .is_some_and(|info| info.finish_after_batch);
-                            if db.abort(&origin, &db_name, txn) || finish_after_batch {
+                                .is_some_and(|info| info.finish_requested) &&
+                                !db.pending_commit_callbacks.contains_key(&txn);
+                            if aborted || finish_requested {
                                 return false;
                             }
 
@@ -1173,7 +908,7 @@ impl IndexedDBManager {
                             db.can_notify_txn_maybe_commit(txn)
                         });
 
-                    if finish_after_batch {
+                    if finish_requested {
                         self.handle_sync_operation(SyncOperation::TransactionFinished {
                             origin,
                             db_name,
@@ -1241,20 +976,28 @@ impl IndexedDBManager {
             origin: origin.clone(),
             name: db_name.clone(),
         };
-        let callbacks = {
+        let (callbacks, result, finish_requested) = {
             let Some(db) = self.databases.get_mut(&key) else {
                 return;
             };
             if !db.can_commit_now(txn) {
                 return;
             }
-            db.take_pending_commit_callbacks(txn)
-        };
+            let callbacks = db.take_pending_commit_callbacks(txn);
+            if callbacks.is_empty() {
+                self.dispatch_txn_maybe_commit(origin, db_name, txn);
+                return;
+            }
 
-        if callbacks.is_empty() {
-            self.dispatch_txn_maybe_commit(origin, db_name, txn);
-            return;
-        }
+            // Report completion only after all request batches have committed.
+            let result = db.commit_transaction(txn);
+            db.schedule_transactions(origin.clone(), &db_name);
+            let finish_requested = db
+                .txn_info
+                .get(&txn)
+                .is_some_and(|info| info.finish_requested);
+            (callbacks, result, finish_requested)
+        };
 
         for callback in callbacks {
             if callback
@@ -1262,7 +1005,7 @@ impl IndexedDBManager {
                     origin: origin.clone(),
                     db_name: db_name.clone(),
                     txn,
-                    result: Ok(()),
+                    result: result.clone(),
                 })
                 .is_err()
             {
@@ -1271,6 +1014,13 @@ impl IndexedDBManager {
                     db_name, txn
                 );
             }
+        }
+        if finish_requested {
+            self.handle_sync_operation(SyncOperation::TransactionFinished {
+                origin,
+                db_name,
+                txn,
+            });
         }
     }
 
@@ -1455,6 +1205,9 @@ impl IndexedDBManager {
         upgrade: &VersionUpgrade,
         proxy_map: &StorageProxyMap,
     ) {
+        if let Some(db) = self.databases.get_mut(key) {
+            db.finish_transaction(upgrade.transaction);
+        }
         if upgrade.old == 0 {
             if let Some(db) = self.databases.remove(key) {
                 // Note: ensure db is dropped before deleting directory,
@@ -1472,21 +1225,7 @@ impl IndexedDBManager {
                     error!("Failed to delete database {:?}", key.name);
                 }
             }
-            return;
         }
-
-        let Some(db) = self.databases.get_mut(key) else {
-            return debug_assert!(false, "Db should have been created");
-        };
-        db.finish_transaction(upgrade.transaction);
-        let res = db.set_version(upgrade.old);
-        debug_assert!(res.is_ok(), "Setting a db version should not fail.");
-
-        // Step 4. Set connection’s object store set to the set of object stores
-        // in database if database previously existed, or the empty set if
-        // database was newly created.
-        let res = db.restore_object_stores(&upgrade.object_stores);
-        debug_assert!(res.is_ok(), "Restoring object stores should not fail.");
     }
 
     /// Aborting the current upgrade for an origin.
@@ -1697,14 +1436,10 @@ impl IndexedDBManager {
 
         // Step 7: Let old version be db’s version.
         let old_version = db.version().expect("DB should have a version.");
-        let object_stores = db
-            .object_stores()
-            .expect("Fetching object stores should not fail.");
 
-        // Step 8: Set db’s version to version. This change is considered part of the
-        // transaction, and so if the transaction is aborted, this change is reverted.
-        db.set_version(new_version)
-            .expect("Setting the version should not fail");
+        // Step 8: Script sees the new version in the upgrade event. Publish
+        // it in SQLite only when the schema and data commit together.
+        db.txn_info.get_mut(&transaction).unwrap().upgrade_version = Some(new_version);
 
         // Step 9: Set request’s processed flag to true.
         *processed = true;
@@ -1712,7 +1447,6 @@ impl IndexedDBManager {
             old: old_version,
             new: new_version,
             transaction,
-            object_stores,
         });
 
         // Step 10: Queue a database task to run these steps.
@@ -2330,7 +2064,6 @@ impl IndexedDBManager {
                     IndexedDBObjectStore {
                         key_path: db.key_path(&store_name),
                         has_key_generator: key_generator_current_number.is_some(),
-                        key_generator_current_number,
                         indexes: db.indexes(&store_name).unwrap_or_default(),
                         name: store_name,
                     }
@@ -2339,43 +2072,17 @@ impl IndexedDBManager {
             },
             SyncOperation::Commit(callback, origin, db_name, txn) => {
                 // https://w3c.github.io/IndexedDB/#commit-a-transaction
-                // TODO: implement the commit algorithm and only reply after the backend has
-                // transitioned the transaction to committed/aborted (should be atomic).
                 if let Some(db) = self.get_database_mut(origin.clone(), db_name.clone()) {
-                    if db.can_commit_now(txn) {
-                        if callback
-                            .send(TxnCompleteMsg {
-                                origin: origin.clone(),
-                                db_name: db_name.clone(),
-                                txn,
-                                result: Ok(()),
-                            })
-                            .is_err()
-                        {
-                            error!(
-                                "Failed to send immediate commit completion for db '{}' txn {}.",
-                                db_name, txn
-                            );
-                        }
-                    } else {
-                        db.queue_pending_commit_callback(txn, callback);
-                    }
-                    db.schedule_transactions(origin, &db_name);
-                } else if callback
-                    .send(TxnCompleteMsg {
+                    db.queue_pending_commit_callback(txn, callback);
+                    self.handle_txn_maybe_commit(origin, db_name, txn);
+                } else {
+                    let _ = callback.send(TxnCompleteMsg {
                         origin,
-                        db_name: db_name.clone(),
+                        db_name,
                         txn,
-                        // If the database entry has already been removed, treat commit as a
-                        // no-op success so script side completion does not spuriously abort.
+                        // Deleting a database can race the completion message.
                         result: Ok(()),
-                    })
-                    .is_err()
-                {
-                    error!(
-                        "Failed to send commit completion for missing db '{}' txn {}.",
-                        db_name, txn
-                    );
+                    });
                 }
             },
             SyncOperation::Abort(abort_callback, origin, db_name, txn) => {
@@ -2431,11 +2138,14 @@ impl IndexedDBManager {
                 let maybe_commit_txns =
                     if let Some(db) = self.get_database_mut(origin.clone(), db_name.clone()) {
                         // A discarded global can finish before the storage thread.
-                        // Keep its scope locked until the in-flight batch completes.
-                        if (db.running_readwrite == Some(txn) || db.running_readonly.contains(&txn)) &&
+                        // Keep its scope locked until the in-flight batch and
+                        // any commit already requested by script have completed.
+                        if (db.running_readwrite == Some(txn) ||
+                            db.running_readonly.contains(&txn) ||
+                            db.pending_commit_callbacks.contains_key(&txn)) &&
                             let Some(info) = db.txn_info.get_mut(&txn)
                         {
-                            info.finish_after_batch = true;
+                            info.finish_requested = true;
                             return;
                         }
                         db.finish_transaction(txn);
@@ -2567,83 +2277,40 @@ mod tests {
     use servo_base::threadpool::ThreadPool;
     use servo_url::ImmutableOrigin;
     use servo_url::origin::Scheme;
-    use storage_traits::indexeddb::{IndexedDBTxnMode, KeyPath};
+    use storage_traits::indexeddb::IndexedDBTxnMode;
     use url::Host;
 
     use super::{IndexedDBDescription, IndexedDBEnvironment};
-    use crate::indexeddb::engines::SqliteEngine;
-
-    fn test_origin() -> ImmutableOrigin {
-        ImmutableOrigin::Tuple(
-            Scheme::Other("test_origin".to_string()),
-            Host::Domain("localhost".to_string()),
-            80,
-        )
-    }
+    use crate::indexeddb::engines::{KvsEngine, SqliteEngine};
 
     #[test]
-    fn test_restore_object_stores_removes_created_store_and_indexes() {
-        let base_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let thread_pool = ThreadPool::global();
-        let description = IndexedDBDescription {
-            name: "test_db".to_string(),
-            origin: test_origin(),
+    fn aborting_a_queued_transaction_keeps_the_active_writer() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = IndexedDBDescription {
+            name: "test".into(),
+            origin: ImmutableOrigin::Tuple(
+                Scheme::Other("test".into()),
+                Host::Domain("localhost".into()),
+                80,
+            ),
         };
         let engine = SqliteEngine::new(
-            base_dir.path().to_path_buf(),
+            directory.path().to_path_buf(),
             true,
-            &description,
-            thread_pool,
+            &db,
+            ThreadPool::global(),
         )
         .unwrap();
         let (sender, _receiver) = generic_channel::channel().unwrap();
         let mut env = IndexedDBEnvironment::new(engine, sender);
-
-        let object_stores = env.object_stores().unwrap();
-        assert!(object_stores.is_empty());
-
-        env.create_object_store("not_books", None, false).unwrap();
-        env.create_index(
-            "not_books",
-            "not_by_author".to_string(),
-            KeyPath::String("author".to_string()),
-            false,
-            false,
-        )
-        .unwrap();
-
-        env.restore_object_stores(&object_stores).unwrap();
-
-        assert_eq!(env.object_store_names().unwrap(), Vec::<String>::new());
-    }
-
-    #[test]
-    fn test_abort_transaction_restores_readwrite_key_generator_current_number() {
-        let base_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let thread_pool = ThreadPool::global();
-        let description = IndexedDBDescription {
-            name: "test_db".to_string(),
-            origin: test_origin(),
-        };
-        let engine = SqliteEngine::new(
-            base_dir.path().to_path_buf(),
-            true,
-            &description,
-            thread_pool,
-        )
-        .unwrap();
-        let (sender, _receiver) = generic_channel::channel().unwrap();
-        let mut env = IndexedDBEnvironment::new(engine, sender);
-
-        env.create_object_store("books", None, true).unwrap();
-        assert_eq!(env.key_generator_current_number("books"), Some(1));
-
-        env.register_transaction(1, IndexedDBTxnMode::Readwrite, vec!["books".to_string()]);
-        env.set_key_generator_current_number("books", 345680)
-            .unwrap();
-
-        env.abort_transaction(1);
-
-        assert_eq!(env.key_generator_current_number("books"), Some(1));
+        for txn in [1, 2] {
+            env.register_transaction(txn, IndexedDBTxnMode::Readwrite, vec!["books".into()]);
+        }
+        env.engine.begin_write(1).unwrap();
+        env.abort_transaction(2);
+        env.finish_transaction(2);
+        assert_eq!(env.engine.writer_id(), Some(1));
+        env.finish_transaction(1);
+        assert_eq!(env.engine.writer_id(), None);
     }
 }

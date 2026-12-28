@@ -1,0 +1,118 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>IndexedDB transaction rollback and generated keys</title>
+<link rel="help" href="https://w3c.github.io/IndexedDB/#abort-transaction">
+<link rel="help" href="https://w3c.github.io/IndexedDB/#generate-a-key">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="resources/support.js"></script>
+<body>
+<script>
+'use strict';
+
+indexeddb_test(
+  (t, db) => {
+    db.createObjectStore('drafts').put('saved', 1);
+    db.createObjectStore('notes').put('kept', 2);
+  },
+  (t, db) => {
+    const tx = db.transaction(['drafts', 'notes'], 'readwrite');
+    tx.onerror = t.unreached_func('Both writes must succeed before abort');
+    tx.oncomplete = t.unreached_func('The writes must not commit');
+    tx.objectStore('drafts').put('changed', 1).onsuccess = t.step_func(() => {
+      tx.objectStore('notes').clear().onsuccess = t.step_func(() => tx.abort());
+    });
+    tx.onabort = t.step_func(() => {
+      assert_equals(tx.error, null, 'Explicit abort has no error');
+      const read = db.transaction(['drafts', 'notes']);
+      const draft = read.objectStore('drafts').get(1);
+      const note = read.objectStore('notes').get(2);
+      read.onabort = t.unreached_func('Both stores must remain readable');
+      read.oncomplete = t.step_func_done(() => {
+        assert_equals(draft.result, 'saved');
+        assert_equals(note.result, 'kept');
+      });
+    });
+  },
+  'Aborting rolls back successful writes across stores and request callbacks');
+
+indexeddb_test(
+  (t, db) => db.createObjectStore('original').put('saved', 1),
+  (t, db) => {
+    db.close();
+    const upgrade = indexedDB.open(db.name, 2);
+    upgrade.onsuccess = t.unreached_func('The upgrade must abort');
+    upgrade.onupgradeneeded = t.step_func(() => {
+      upgrade.result.deleteObjectStore('original');
+      const temp = upgrade.result.createObjectStore('temporary');
+      temp.put('new', 1).onsuccess = t.step_func(() => upgrade.transaction.abort());
+    });
+    upgrade.onerror = t.step_func(event => {
+      event.preventDefault();
+      assert_equals(upgrade.error.name, 'AbortError');
+      const reopen = indexedDB.open(db.name);
+      reopen.onerror = t.unreached_func('The old database must reopen');
+      reopen.onupgradeneeded = t.unreached_func('The database must still exist');
+      reopen.onsuccess = t.step_func(() => {
+        const restored = reopen.result;
+        t.add_cleanup(() => restored.close());
+        assert_equals(restored.version, 1);
+        assert_array_equals(Array.from(restored.objectStoreNames), ['original']);
+        const read = restored.transaction('original').objectStore('original').get(1);
+        read.onerror = t.unreached_func('The original store must be readable');
+        read.onsuccess = t.step_func_done(() => assert_equals(read.result, 'saved'));
+      });
+    });
+  },
+  'Aborting an upgrade restores the version, deleted store and its contents');
+
+for (const abort of [false, true]) {
+  indexeddb_test(
+    (t, db) => db.createObjectStore('items', {keyPath: 'meta.id', autoIncrement: true}),
+    (t, db) => {
+      const first = db.transaction('items', 'readwrite');
+      first.onerror = t.unreached_func('The first writer must generate a key');
+      const items = first.objectStore('items');
+      // Queue the second writer before the first has generated its key.
+      items.get(1).onsuccess = t.step_func(() => {
+        const put = items.put({name: 'first'});
+        put.onsuccess = t.step_func(() => {
+          assert_equals(put.result, 1);
+          if (abort)
+            first.abort();
+        });
+      });
+      if (abort)
+        first.oncomplete = t.unreached_func('The first writer must abort');
+      else
+        first.onabort = t.unreached_func('The first writer must commit');
+
+      const second = db.transaction('items', 'readwrite');
+      const input = {name: 'second'};
+      const put = second.objectStore('items').put(input);
+      second.onabort = t.unreached_func('The second writer must commit');
+      second.oncomplete = t.step_func(() => {
+        const key = abort ? 1 : 2;
+        assert_equals(put.result, key);
+        assert_false('meta' in input, 'Only the stored clone receives a key');
+        const read = db.transaction('items');
+        const store = read.objectStore('items');
+        const one = store.get(key);
+        const all = store.getAll();
+        const cursor = store.openCursor(key);
+        read.onabort = t.unreached_func('All read paths must succeed');
+        read.oncomplete = t.step_func_done(() => {
+          assert_equals(one.result.meta.id, key);
+          assert_equals(one.result.name, 'second');
+          assert_array_equals(all.result.map(item => item.meta.id), abort ? [1] : [1, 2]);
+          assert_array_equals(all.result.map(item => item.name),
+                              abort ? ['second'] : ['first', 'second']);
+          assert_equals(cursor.result.primaryKey, key);
+          assert_equals(cursor.result.value.meta.id, key);
+          assert_equals(cursor.result.value.name, 'second');
+        });
+      });
+    },
+    `Queued put generates inline keys after an earlier writer ${abort ? 'aborts' : 'commits'}`);
+}
+</script>

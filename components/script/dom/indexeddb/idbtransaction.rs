@@ -339,8 +339,6 @@ impl IDBTransaction {
                         this.finalize_abort();
                     }
                 }
-                // TODO: https://w3c.github.io/IndexedDB/#commit-a-transaction
-                // Backend commit/rollback is not yet atomic.
             }));
         })
         .expect("Could not create callback");
@@ -480,6 +478,10 @@ impl IDBTransaction {
     }
 
     pub(crate) fn initiate_abort(&self, cx: &mut JSContext, error: Error) {
+        self.abort_with_cause(cx, Some(error));
+    }
+
+    fn abort_with_cause(&self, cx: &mut JSContext, cause: Option<Error>) {
         // https://w3c.github.io/IndexedDB/#transaction-lifetime
         // Step 4: An abort will also be initiated following a failed request that is not handled by script.
         // A transaction can be aborted at any time before it is finished,
@@ -509,9 +511,10 @@ impl IDBTransaction {
         }
         self.abort_initiated.set(true);
         // https://w3c.github.io/IndexedDB/#transaction-concept
-        // A transaction has a error which is set if the transaction is aborted.
-        // NOTE: Implementors need to keep in mind that the value "null" is considered an error, as it is set from abort()
-        if self.error.get().is_none() &&
+        // Explicit abort() leaves transaction.error null. Outstanding
+        // requests still receive their own AbortError.
+        if let Some(error) = cause &&
+            self.error.get().is_none() &&
             let Ok(exception) = create_dom_exception(cx, &self.global(), error)
         {
             self.error.set(Some(&exception));
@@ -564,8 +567,8 @@ impl IDBTransaction {
         self.clear_cleanup_event_loop();
 
         if !self.committing.get() || self.commit_started.get() || self.abort_initiated.get() {
-            // Drop queued work once the running batch has drained. The backend
-            // cannot roll back writes, so do not rewind their key generators.
+            // Storage rolls back uncommitted batches before releasing the scope.
+            // A commit already sent to storage keeps its place in the queue.
             self.notify_backend_transaction_finished();
             return;
         }
@@ -738,7 +741,7 @@ impl IDBTransaction {
     fn object_store_parameters(
         &self,
         object_store_name: &DOMString,
-    ) -> Option<(IDBObjectStoreParameters, Vec<IndexedDBIndex>, Option<i64>)> {
+    ) -> Option<(IDBObjectStoreParameters, Vec<IndexedDBIndex>)> {
         let global = self.global();
         let idb_sender = global.storage_threads().sender();
         let (sender, receiver) =
@@ -770,7 +773,6 @@ impl IDBTransaction {
                 keyPath: key_path,
             },
             object_store.indexes,
-            object_store.key_generator_current_number,
         ))
     }
 
@@ -838,24 +840,21 @@ impl IDBTransactionMethods<crate::DomTypeHolder> for IDBTransaction {
             &self.global(),
             self.db.get_name(),
             name.clone(),
-            parameters.as_ref().map(|(params, _, _)| params),
+            parameters.as_ref().map(|(params, _)| params),
             IDBObjectStoreAbortState {
                 newly_created_during_transaction: false,
                 rollback_indexes_on_abort: if self.mode == IDBTransactionMode::Versionchange {
                     parameters
                         .as_ref()
-                        .map(|(_, indexes, _)| indexes.clone())
+                        .map(|(_, indexes)| indexes.clone())
                         .unwrap_or_default()
                 } else {
                     Vec::new()
                 },
-                key_generator_current_number: parameters
-                    .as_ref()
-                    .and_then(|(_, _, key_generator_current_number)| *key_generator_current_number),
             },
             self,
         );
-        if let Some(indexes) = parameters.map(|(_, indexes, _)| indexes) {
+        if let Some(indexes) = parameters.map(|(_, indexes)| indexes) {
             for index in indexes {
                 store.add_index(
                     cx,
@@ -889,11 +888,11 @@ impl IDBTransactionMethods<crate::DomTypeHolder> for IDBTransaction {
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbtransaction-abort>
     fn Abort(&self, cx: &mut JSContext) -> Fallible<()> {
-        if self.finished.get() || self.committing.get() {
+        if self.finished.get() || self.committing.get() || self.abort_initiated.get() {
             return Err(Error::InvalidState(None));
         }
         self.active.set(false);
-        self.initiate_abort(cx, Error::Abort(None));
+        self.abort_with_cause(cx, None);
         self.request_backend_abort();
 
         Ok(())

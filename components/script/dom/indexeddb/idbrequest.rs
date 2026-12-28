@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericSend, SendError};
 use storage_traits::indexeddb::{
     AsyncOperation, AsyncReadOnlyOperation, BackendError, BackendResult, IndexedDBKeyType,
-    IndexedDBRecord, IndexedDBThreadMsg, IndexedDBTxnMode, PutItemResult, SyncOperation,
+    IndexedDBRecord, IndexedDBThreadMsg, IndexedDBTxnMode, IndexedDBValue, PutItemResult,
+    SyncOperation,
 };
 use stylo_atoms::Atom;
 
@@ -53,8 +54,8 @@ struct RequestListener {
 pub enum IdbResult {
     Key(IndexedDBKeyType),
     Keys(Vec<IndexedDBKeyType>),
-    Value(Vec<u8>),
-    Values(Vec<Vec<u8>>),
+    Value(IndexedDBValue),
+    Values(Vec<IndexedDBValue>),
     Count(u64),
     Iterate(Vec<IndexedDBRecord>),
     Error(Error),
@@ -73,14 +74,14 @@ impl From<Vec<IndexedDBKeyType>> for IdbResult {
     }
 }
 
-impl From<Vec<u8>> for IdbResult {
-    fn from(value: Vec<u8>) -> Self {
+impl From<IndexedDBValue> for IdbResult {
+    fn from(value: IndexedDBValue) -> Self {
         IdbResult::Value(value)
     }
 }
 
-impl From<Vec<Vec<u8>>> for IdbResult {
-    fn from(value: Vec<Vec<u8>>) -> Self {
+impl From<Vec<IndexedDBValue>> for IdbResult {
+    fn from(value: Vec<IndexedDBValue>) -> Self {
         IdbResult::Values(value)
     }
 }
@@ -89,7 +90,9 @@ impl From<PutItemResult> for IdbResult {
     fn from(value: PutItemResult) -> Self {
         match value {
             PutItemResult::Key(key) => Self::Key(key),
-            PutItemResult::CannotOverwrite => Self::Error(Error::Constraint(None)),
+            PutItemResult::CannotOverwrite | PutItemResult::KeyGeneratorExhausted => {
+                Self::Error(Error::Constraint(None))
+            },
         }
     }
 }
@@ -177,10 +180,16 @@ impl RequestListener {
                     array.to_jsval(cx, answer.handle_mut());
                 },
                 IdbResult::Value(serialized_data) => {
-                    let result = postcard::from_bytes(&serialized_data)
+                    let result = postcard::from_bytes(&serialized_data.data)
                         .map_err(|_| Error::Data(None))
                         .and_then(|data| {
-                            structuredclone::read(cx, &global, data, answer.handle_mut())
+                            structuredclone::read(cx, &global, data, answer.handle_mut())?;
+                            if let Some(key) = &serialized_data.inline_key &&
+                                let Some(store) = request.source.get()
+                            {
+                                store.restore_inline_key(cx, answer.handle(), key)?;
+                            }
+                            Ok(())
                         });
                     if let Err(e) = result {
                         warn!("Error reading structuredclone data");
@@ -191,10 +200,16 @@ impl RequestListener {
                 IdbResult::Values(serialized_values) => {
                     rooted!(&in(cx) let mut values = vec![JSVal::default(); serialized_values.len()]);
                     for (i, serialized_data) in serialized_values.into_iter().enumerate() {
-                        let result = postcard::from_bytes(&serialized_data)
+                        let result = postcard::from_bytes(&serialized_data.data)
                             .map_err(|_| Error::Data(None))
                             .and_then(|data| {
-                                structuredclone::read(cx, &global, data, values.handle_mut_at(i))
+                                structuredclone::read(cx, &global, data, values.handle_mut_at(i))?;
+                                if let Some(key) = &serialized_data.inline_key &&
+                                    let Some(store) = request.source.get()
+                                {
+                                    store.restore_inline_key(cx, values.handle_at(i), key)?;
+                                }
+                                Ok(())
                             });
                         if let Err(e) = result {
                             warn!("Error reading structuredclone data");
