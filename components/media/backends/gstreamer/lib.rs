@@ -149,32 +149,28 @@ impl GStreamerBackend {
             decoder.set_rank(gstreamer::Rank::NONE);
         }
 
-        type MediaInstancesVec = Vec<(usize, Weak<Mutex<dyn MediaInstance>>)>;
-        let instances: HashMap<ClientContextId, MediaInstancesVec> = Default::default();
-        let instances = Arc::new(Mutex::new(instances));
+        let instances = Arc::new(Mutex::new(WeakMediaInstanceHashMap::new()));
 
         let instances_ = instances.clone();
         let (backend_chan, recvr) = mpsc::channel();
         thread::Builder::new()
             .name("GStreamerBackend ShutdownThread".to_owned())
             .spawn(move || {
-                match recvr.recv().unwrap() {
-                    BackendMsg::Shutdown {
-                        context,
-                        id,
-                        tx_ack,
-                    } => {
-                        let mut instances_ = instances_.lock().unwrap();
-                        if let Some(vec) = instances_.get_mut(&context) {
-                            vec.retain(|m| m.0 != id);
-                            if vec.is_empty() {
-                                instances_.remove(&context);
-                            }
+                for BackendMsg::Shutdown {
+                    context,
+                    id,
+                    tx_ack,
+                } in recvr
+                {
+                    let mut instances = instances_.lock().unwrap();
+                    if let Some(entries) = instances.get_mut(&context) {
+                        entries.retain(|entry| entry.0 != id);
+                        if entries.is_empty() {
+                            instances.remove(&context);
                         }
-                        // tell caller we are done removing this instance
-                        let _ = tx_ack.send(());
-                    },
-                };
+                    }
+                    let _ = tx_ack.send(());
+                }
             })
             .unwrap();
 
@@ -191,20 +187,22 @@ impl GStreamerBackend {
         id: &ClientContextId,
         cb: &dyn Fn(&dyn MediaInstance) -> Result<(), MediaInstanceError>,
     ) {
-        let mut instances = self.instances.lock().unwrap();
-        match instances.get_mut(id) {
-            Some(vec) => vec.retain(|(_, weak)| match weak.upgrade() {
-                Some(instance) => {
-                    if cb(&*(instance.lock().unwrap())).is_err() {
-                        warn!("Error executing media instance action");
-                    }
-                    true
-                },
-                _ => false,
-            }),
-            None => {
-                warn!("Trying to exec media action on an unknown client context");
-            },
+        // Dropping the last strong reference waits for the shutdown thread,
+        // which needs the registry lock. Release it before upgrading any weak refs.
+        let entries = self
+            .instances
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .unwrap_or_default();
+        for (_, weak) in entries {
+            let Some(instance) = weak.upgrade() else {
+                continue;
+            };
+            if cb(&*instance.lock().unwrap()).is_err() {
+                warn!("Error executing media instance action");
+            }
         }
     }
 }
