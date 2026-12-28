@@ -151,6 +151,7 @@ struct PlayerInner {
     #[ignore_malloc_size_of = "External Type"]
     play_state: gstreamer_play::PlayState,
     paused: Cell<bool>,
+    at_end: bool,
     can_resume: Cell<bool>,
     playback_rate: Cell<f64>,
     muted: Cell<bool>,
@@ -232,6 +233,7 @@ impl PlayerInner {
             return Ok(());
         }
 
+        self.at_end = false;
         self.paused.set(false);
         self.can_resume.set(false);
         self.player.play();
@@ -240,6 +242,7 @@ impl PlayerInner {
 
     pub fn stop(&mut self) -> Result<(), PlayerError> {
         self.player.stop();
+        self.at_end = false;
         self.paused.set(true);
         self.can_resume.set(false);
         self.last_metadata = None;
@@ -253,8 +256,12 @@ impl PlayerInner {
         }
 
         self.paused.set(true);
-        self.can_resume.set(true);
-        self.player.pause();
+        // GstPlay already stopped at EOS. Pausing it now would seek to zero,
+        // replacing the last frame and reporting a new position to the page.
+        self.can_resume.set(!self.at_end);
+        if !self.at_end {
+            self.player.pause();
+        }
         Ok(())
     }
 
@@ -294,6 +301,13 @@ impl PlayerInner {
             return Err(PlayerError::SeekOutOfRange);
         }
 
+        // A seek from a finished, paused element must stay paused. Switch
+        // GstPlay to that state only now that we want to leave the last frame.
+        // Looping, in contrast, seeks while still playing.
+        if self.at_end && self.paused.get() {
+            self.player.pause();
+        }
+        self.at_end = false;
         let time = time * 1_000_000_000.;
         self.player
             .seek(gstreamer::ClockTime::from_nseconds(time as u64));
@@ -707,6 +721,7 @@ impl GStreamerPlayer {
             seekable: true,
             play_state: gstreamer_play::PlayState::Stopped,
             paused: Cell::new(DEFAULT_PAUSED),
+            at_end: false,
             can_resume: Cell::new(DEFAULT_CAN_RESUME),
             playback_rate: Cell::new(DEFAULT_PLAYBACK_RATE),
             muted: Cell::new(DEFAULT_MUTED),
@@ -722,7 +737,12 @@ impl GStreamerPlayer {
         let inner = inner.as_ref().unwrap();
         let observer = self.observer.clone();
         // Handle `end-of-stream` signal.
+        let weak_inner = Arc::downgrade(inner);
         signal_adapter.connect_end_of_stream(move |_| {
+            let Some(inner) = weak_inner.upgrade() else {
+                return;
+            };
+            inner.lock().unwrap().at_end = true;
             let _ = notify!(observer, PlayerEvent::EndOfStream);
         });
 

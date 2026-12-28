@@ -53,5 +53,20 @@ promise_test(async t => {
   assert_true(video.paused, "playback has paused");
   assert_equals(video.currentTime, video.duration, "position includes the last fraction of a millisecond");
   assert_array_equals(events, ["pause", "ended"]);
+
+  // A backend pause can issue a delayed seek to zero after the ended event.
+  await new Promise(resolve => t.step_timeout(resolve, 500));
+  assert_true(video.ended, "playback stays ended");
+  assert_equals(video.currentTime, video.duration, "the final position is stable");
+
+  const moved = once(video, "seeked");
+  video.currentTime = 1;
+  await moved;
+  assert_false(video.ended, "an explicit seek leaves the end");
+  assert_true(video.paused, "seeking alone does not resume playback");
+  assert_approx_equals(video.currentTime, 1, 0.1);
+  await video.play();
+  while (video.currentTime < 1.4) await once(video, "timeupdate");
+  assert_false(video.paused, "play resumes from the requested position");
 }, "End of stream updates the position before pause and ended");
 </script>
