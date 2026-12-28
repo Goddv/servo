@@ -181,6 +181,7 @@ impl EllipsisLayout {
                     font_context,
                     TypesetOrientation::Horizontal.webrender_font_instance_flags(),
                 ),
+                font,
                 baseline: PhysicalPoint::new(Au::zero(), baseline),
                 retained_edge: Au::zero(),
                 left_to_right: style.writing_mode.is_bidi_ltr(),

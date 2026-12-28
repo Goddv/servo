@@ -9,6 +9,7 @@ mod font_context;
 pub mod font_feature_values;
 mod font_store;
 mod glyph;
+mod glyph_mask;
 #[expect(unsafe_code)]
 pub mod platform; // Public because integration tests need this
 mod shapers;

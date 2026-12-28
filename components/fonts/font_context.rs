@@ -21,6 +21,7 @@ use log::{debug, trace};
 use malloc_size_of::MallocSizeOf;
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::blob_url_store::UrlWithBlobClaim;
+use net_traits::image_cache::TextMask;
 use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
     CredentialsMode, Destination, Referrer, RequestBuilder, RequestClient, RequestMode,
@@ -62,6 +63,7 @@ use crate::font_feature_values::{
     ResolvedFontVariantAlternates,
 };
 use crate::font_store::{CrossThreadFontStore, FontStore};
+use crate::glyph_mask::GlyphMaskRasterizer;
 use crate::system_font_service_proxy::SystemFontServiceProxy;
 use crate::{FontData, LowercaseFontFamilyName, SkrifaFont};
 
@@ -156,6 +158,10 @@ pub struct FontContext {
 
     /// A cache of `skrifa` `Font`s used to share table data between font instances.
     skrifa_font_cache: SkrifaFontCache,
+
+    /// Draws the text of `background-clip: text` into masks.
+    #[ignore_malloc_size_of = "Belongs to the platform's font API"]
+    glyph_mask_rasterizer: Mutex<GlyphMaskRasterizer>,
 
     have_removed_web_fonts: AtomicBool,
 
@@ -255,6 +261,7 @@ impl FontContext {
             webrender_font_instance_keys: RwLock::default(),
             have_removed_web_fonts: AtomicBool::new(false),
             font_data: RwLock::default(),
+            glyph_mask_rasterizer: Default::default(),
             skrifa_font_cache: SkrifaFontCache {
                 web_fonts: Default::default(),
                 system_font_service_proxy: Some(system_font_service_proxy),
@@ -274,6 +281,16 @@ impl FontContext {
     /// Takes all finished `@font-face` loads, leaving the list empty.
     pub fn take_finished_web_font_loads(&self) -> Vec<FinishedWebFontLoad> {
         std::mem::take(&mut *self.finished_web_font_loads.lock())
+    }
+
+    /// Draw text into an alpha mask, one byte per pixel. `fonts` has the font of each of the
+    /// runs of `mask`, with the flags for the orientation of its text.
+    pub fn rasterize_text_mask(
+        &self,
+        mask: &TextMask,
+        fonts: &[(FontRef, FontInstanceFlags)],
+    ) -> Vec<u8> {
+        self.glyph_mask_rasterizer.lock().rasterize(mask, fonts)
     }
 
     fn get_font_data(&self, identifier: &FontIdentifier) -> Option<FontData> {

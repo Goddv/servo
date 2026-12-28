@@ -8773,6 +8773,7 @@ dependencies = [
  "uuid",
  "webrender_api",
  "winapi",
+ "wr_glyph_rasterizer",
  "xml",
  "yeslogic-fontconfig-sys",
 ]

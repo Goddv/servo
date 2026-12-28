@@ -20,7 +20,7 @@ use net_traits::image_cache::{
     FontResolver, Image, ImageCache, ImageCacheFactory, ImageCacheResponseCallback,
     ImageCacheResponseMessage, ImageCacheResult, ImageLoadListener, ImageOrMetadataAvailable,
     ImageResponse, PendingImageId, PolygonMask, RasterizationCompleteResponse, RasterizationResult,
-    VectorImage, VectorImageNaturalSizes,
+    TextMask, VectorImage, VectorImageNaturalSizes,
 };
 use net_traits::request::CorsSettings;
 use net_traits::{FetchResponseMsg, Metadata, NetworkError};
@@ -54,6 +54,9 @@ const MAX_SVG_DEPTH: u32 = 500;
 /// How many `clip-path: polygon()` masks to keep in WebRender. An animated polygon
 /// makes a new mask every frame, so the least recently used ones are deleted.
 const MAX_POLYGON_MASKS: usize = 128;
+
+/// How many bytes of `background-clip: text` masks to keep in WebRender beyond those in use.
+const MAX_TEXT_MASK_BYTES: usize = 32 * 1024 * 1024;
 
 thread_local! {
     pub static SUPPRESS_ABORT_IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
@@ -837,6 +840,13 @@ struct ImageCacheStore {
 
     /// The polygons in `polygon_masks`, least recently used first.
     polygon_mask_order: VecDeque<PolygonMask>,
+
+    /// Rasterized `background-clip: text` masks, by their text, with the display list that
+    /// last used each.
+    text_masks: FxHashMap<TextMask, (WebRenderImageKey, u64)>,
+
+    /// The number of display lists built with this cache.
+    display_list_count: u64,
 }
 
 impl ImageCacheStore {
@@ -872,6 +882,47 @@ impl ImageCacheStore {
             };
             if let Some(old_key) = self.polygon_masks.remove(&oldest) {
                 deletions.push(ImageUpdate::DeleteImage(old_key));
+            }
+        }
+        if !deletions.is_empty() {
+            self.paint_api
+                .update_images(self.webview_id.into(), deletions.into());
+        }
+    }
+
+    /// Look up the mask of a text, marking it as used by the current display list.
+    fn text_mask(&mut self, mask: &TextMask) -> Option<WebRenderImageKey> {
+        let (key, last_used) = self.text_masks.get_mut(mask)?;
+        *last_used = self.display_list_count;
+        Some(*key)
+    }
+
+    /// Delete the least recently used text masks over the limit. The previous display list is
+    /// on screen until the current one replaces it, so this keeps the masks of both.
+    fn finish_text_masks(&mut self) {
+        // Every mask costs something besides its pixels.
+        let bytes_of = |mask: &TextMask| mask.width as usize * mask.height as usize + 1024;
+        let current = self.display_list_count;
+        self.display_list_count += 1;
+        let mut bytes: usize = self.text_masks.keys().map(bytes_of).sum();
+        if bytes <= MAX_TEXT_MASK_BYTES {
+            return;
+        }
+        let mut unused: Vec<_> = self
+            .text_masks
+            .iter()
+            .filter(|(_, (_, last_used))| last_used + 1 < current)
+            .map(|(mask, (_, last_used))| (*last_used, mask.clone()))
+            .collect();
+        unused.sort_unstable_by_key(|(last_used, _)| *last_used);
+        let mut deletions = Vec::new();
+        for (_, mask) in unused {
+            if bytes <= MAX_TEXT_MASK_BYTES {
+                break;
+            }
+            if let Some((key, _)) = self.text_masks.remove(&mask) {
+                bytes -= bytes_of(&mask);
+                deletions.push(ImageUpdate::DeleteImage(key));
             }
         }
         if !deletions.is_empty() {
@@ -1223,6 +1274,8 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
                 alpha_masks: Default::default(),
                 polygon_masks: Default::default(),
                 polygon_mask_order: Default::default(),
+                text_masks: Default::default(),
+                display_list_count: 0,
                 svg_rasterization_task_store: SvgRasterizationTaskStore::default(),
             })),
             svg_generations: Arc::new(Mutex::new(FxHashMap::default())),
@@ -1836,6 +1889,36 @@ impl ImageCache for ImageCacheImpl {
         Some(key)
     }
 
+    fn text_mask_key(
+        &self,
+        mask: &TextMask,
+        rasterize: &dyn Fn() -> Vec<u8>,
+    ) -> Option<WebRenderImageKey> {
+        if let Some(key) = self.store.lock().text_mask(mask) {
+            return Some(key);
+        }
+        let alpha = rasterize();
+        let mut store = self.store.lock();
+        let key = store
+            .paint_api
+            .generate_image_key_blocking(store.webview_id)?;
+        let descriptor = ImageDescriptor::new(
+            mask.width as i32,
+            mask.height as i32,
+            WebRenderImageFormat::R8,
+            ImageDescriptorFlags::empty(),
+        );
+        let data = SerializableImageData::Raw(GenericSharedMemory::from_vec(alpha));
+        store.paint_api.add_image(key, descriptor, data, false);
+        let last_used = store.display_list_count;
+        store.text_masks.insert(mask.clone(), (key, last_used));
+        Some(key)
+    }
+
+    fn finish_masks(&self) {
+        self.store.lock().finish_text_masks();
+    }
+
     fn get_broken_image_icon(&self) -> Option<Arc<RasterImage>> {
         let store = self.store.lock();
         store
@@ -1897,6 +1980,7 @@ impl ImageCacheStore {
                 self.alpha_masks
                     .values()
                     .chain(self.polygon_masks.values())
+                    .chain(self.text_masks.values().map(|(mask_key, _)| mask_key))
                     .map(|mask_key| ImageUpdate::DeleteImage(*mask_key)),
             )
             .chain(
@@ -1923,6 +2007,7 @@ impl ImageCacheStore {
         self.alpha_masks = Default::default();
         self.polygon_masks = Default::default();
         self.polygon_mask_order = Default::default();
+        self.text_masks = Default::default();
 
         let _ = self.broken_image_icon_image.take();
     }

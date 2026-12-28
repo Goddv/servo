@@ -123,6 +123,10 @@ pub fn set(preferences: Preferences) {
         preferences.layout_css_svg_properties_enabled
     );
     stylo_static_prefs::set_pref!(
+        "layout.css.background-clip.text.enabled",
+        preferences.layout_css_background_clip_text_enabled
+    );
+    stylo_static_prefs::set_pref!(
         "layout.css.webkit-text-fill-color.enabled",
         preferences.layout_css_webkit_text_fill_color_enabled
     );
@@ -397,6 +401,8 @@ pub struct Preferences {
     /// Enable the CSS masking properties: `mask-image` and the `mask` shorthand, with their
     /// `-webkit-` aliases. The first mask layer is painted.
     pub layout_css_masking_enabled: bool,
+    // feature: background-clip: text | | Web/CSS/Reference/Properties/background-clip
+    pub layout_css_background_clip_text_enabled: bool,
     // feature: CSS Multicol | #22397 | Web/CSS/Guides/Multicol_layout
     pub layout_css_columns_enabled: bool,
     pub layout_css_container_queries_enabled: bool,
@@ -671,6 +677,7 @@ impl Preferences {
             layout_css_anchor_positioning_enabled: false,
             layout_css_aspect_ratio_enabled: false,
             layout_css_backdrop_filter_enabled: false,
+            layout_css_background_clip_text_enabled: false,
             layout_css_columns_enabled: false,
             layout_css_masking_enabled: false,
             layout_css_container_queries_enabled: false,

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use app_units::Au;
-use fonts::ShapedTextSlice;
+use fonts::{FontRef, ShapedTextSlice};
 use malloc_size_of_derive::MallocSizeOf;
 use servo_arc::Arc as ServoArc;
 use servo_base::id::AtomicOptionScrollTreeNodeId;
@@ -28,6 +28,7 @@ use crate::geom::{LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSize, SyncPh
 pub(crate) struct LineEllipsis {
     #[conditional_malloc_size_of]
     pub glyphs: Arc<ShapedTextSlice>,
+    pub font: FontRef,
     pub font_key: FontInstanceKey,
     pub baseline: PhysicalPoint<Au>,
     pub retained_edge: Au,

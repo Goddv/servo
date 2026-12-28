@@ -27,6 +27,9 @@ pub(super) struct BackgroundLayer {
     pub tile_spacing: units::LayoutSize,
     pub repeat: bool,
     pub blend_mode: BackgroundBlendMode,
+    /// The clip for the stacking context of a layer with `background-clip: text`, unless
+    /// all layers share one.
+    pub text_clip: Option<ClipChainId>,
 }
 
 #[derive(Debug)]
@@ -48,6 +51,33 @@ pub(super) struct BackgroundPainter<'a> {
 }
 
 impl<'a> BackgroundPainter<'a> {
+    /// Whether `background-clip: text` applies to a layer. It does not on the canvas.
+    fn clips_to_text(&self, layer_index: usize) -> bool {
+        self.painting_area_override.is_none() &&
+            get_cyclic(&self.style.get_background().background_clip.0, layer_index) ==
+                &Clip::Text
+    }
+
+    /// Whether `background-clip: text` applies to all layers, which then share a stacking
+    /// context that is clipped to the text.
+    pub(super) fn clips_all_layers_to_text(&self) -> bool {
+        (0..self.style.get_background().background_image.0.len())
+            .all(|layer_index| self.clips_to_text(layer_index))
+    }
+
+    /// The clip for a stacking context around a layer with `background-clip: text`, if the
+    /// layers do not share one. WebRender cannot clip to an image without a stacking context.
+    pub(super) fn text_clip_of_layer(
+        &self,
+        fragment_builder: &'a super::BuilderForBoxFragment,
+        builder: &mut DisplayListBuilder,
+        state: &TraversalState,
+        layer_index: usize,
+    ) -> Option<ClipChainId> {
+        (self.clips_to_text(layer_index) && !self.clips_all_layers_to_text())
+            .then(|| fragment_builder.text_clip(builder, state))
+    }
+
     /// Get the painting area for this background, which is the actual rectangle in the
     /// current coordinate system that the background will be painted.
     pub(super) fn painting_area(
@@ -109,7 +139,9 @@ impl<'a> BackgroundPainter<'a> {
             Clip::BorderBox => {
                 fragment_builder.border_edge_clip(builder, state, force_clip_creation)
             },
-            Clip::BorderArea | Clip::Text | Clip::BorderAreaText => {
+            // The clip is on the stacking context of the layer.
+            Clip::Text => None,
+            Clip::BorderArea | Clip::BorderAreaText => {
                 unreachable!("Should be disabled behind a pref")
             },
         }
@@ -218,6 +250,7 @@ pub(super) fn layout_layer(
     let tile_spacing = units::LayoutSize::new(result_x.tile_spacing, result_y.tile_spacing);
 
     let blend_mode = *get_cyclic(&b.background_blend_mode.0, layer_index);
+    let text_clip = painter.text_clip_of_layer(fragment_builder, builder, state, layer_index);
     Some(BackgroundLayer {
         common,
         bounds,
@@ -225,6 +258,7 @@ pub(super) fn layout_layer(
         tile_spacing,
         repeat: result_x.repeat || result_y.repeat,
         blend_mode,
+        text_clip,
     })
 }
 

@@ -1870,6 +1870,7 @@ impl LayoutThread {
             self.device(),
             iframe_sizes,
             image_resolver.clone(),
+            &self.font_context,
             reflow_request.highlighted_dom_node,
             &self.debug,
             paint_timing_handler,

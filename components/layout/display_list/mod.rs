@@ -9,10 +9,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 
 use app_units::{AU_PER_PX, Au};
-use clip::{Clip, ClipPolygon};
 pub(crate) use clip::ClipId;
+use clip::{Clip, ClipPolygon, StackingContextTreeClipStore};
 use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Vector2D};
-use fonts::{FontMetrics, ShapedTextSlice, TypographicMode};
+use fonts::{FontContext, FontMetrics, ShapedTextSlice, TypographicMode};
 use gradient::WebRenderGradient;
 use layout_api::{IFrameSize, IFrameSizes, ReflowStatistics};
 use net_traits::image_cache::PolygonMask;
@@ -38,7 +38,7 @@ use style::properties::longhands::visibility::computed_value::T as Visibility;
 use style::properties::style_structs::Border;
 use style::values::computed::basic_shape::ClipPath as ComputedClipPath;
 use style::values::computed::{
-    BorderImageSideWidth, BorderImageWidth, BorderStyle, LengthPercentage,
+    BorderImageSideWidth, BorderImageWidth, BorderStyle, Image, LengthPercentage,
     NonNegativeLengthOrNumber, NumberOrPercentage, OutlineStyle,
 };
 use style::values::generics::NonNegative;
@@ -84,6 +84,7 @@ mod paint_timing_handler;
 mod paint_traversal;
 mod painted_region;
 mod stacking_context;
+mod text_clip;
 
 pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
 pub(crate) use paint_timing_handler::{
@@ -185,8 +186,14 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// display list.
     clip_map: Vec<ClipChainId>,
 
+    /// The clips made during `StackingContextTree` construction.
+    clip_store: &'a StackingContextTreeClipStore,
+
     /// An [`ImageResolver`] to use during display list construction.
     image_resolver: Arc<ImageResolver>,
+
+    /// The [`FontContext`] of the `Document`, which draws the masks of `background-clip: text`.
+    font_context: &'a FontContext,
 
     /// The device pixel ratio used for this `Document`'s display list.
     device_pixel_ratio: Scale<f32, StyloCSSPixel, StyloDevicePixel>,
@@ -273,6 +280,7 @@ impl DisplayListBuilder<'_> {
         device: &Device,
         iframe_sizes: &mut IFrameSizes,
         image_resolver: Arc<ImageResolver>,
+        font_context: &FontContext,
         highlighted_dom_node: Option<OpaqueNode>,
         debug: &DiagnosticsLogging,
         paint_timing_handler: &mut PaintTimingHandler,
@@ -316,7 +324,9 @@ impl DisplayListBuilder<'_> {
             inspector_highlight: highlighted_dom_node.map(InspectorHighlight::for_node),
             paint_body_background: true,
             clip_map: Default::default(),
+            clip_store: &stacking_context_tree.clip_store,
             image_resolver,
+            font_context,
             device_pixel_ratio: device.device_pixel_ratio(),
             paint_timing_handler,
             reflow_statistics,
@@ -355,6 +365,7 @@ impl DisplayListBuilder<'_> {
 
         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut builder);
         builder.paint_dom_inspector_highlight();
+        builder.image_resolver.image_cache.finish_masks();
 
         webrender_display_list_builder.end().1
     }
@@ -1475,42 +1486,7 @@ impl Fragment {
         let rect = fragment.base.rect().translate(state.origin.to_vector());
         let orientation = fragment.orientation;
 
-        // This is the calculation of the baseline of the entire `TextRun`. In vertical typographic
-        // mode this baseline is *always* the central baseline.
-        let mut text_run_baseline_origin = orientation.line_left_and_line_over_corner(&rect) +
-            orientation.line_under_offset_to_physical(metrics.ascent);
-        let inline_size = if orientation == TypesetOrientation::Horizontal {
-            rect.width()
-        } else {
-            rect.height()
-        };
-        let text_run_baseline = Box2D::from_points([
-            text_run_baseline_origin,
-            text_run_baseline_origin + orientation.line_right_advance_to_physical(inline_size),
-        ]);
-
-        // The baseline for this fragment might be different from the baseline of the entire
-        // `TextRun`. If the line was laid out in a vertical writing mode with `text-orientation:
-        // mixed` and this fragment contains glyphs rotated sideways clockwise, we need to move the
-        // baseline to the alphabetic baseline.
-        //
-        // This *only* happens when:
-        //  - The writing mode is either `vertical-rl` / `vertical-lr`.
-        //  - The text is composed of characters with a rotated vertical orientation Unicode
-        //    property (e.g. Latin text).
-        //
-        // `sideways-rl` / `sideways-lr` *always* use the baseline from the horizontal typographic
-        // mode so they do not need adjustment even if `text-orientation` is `mixed`.
-        //
-        // `fragment_baseline` is used to position glyphs and `text_run_baseline` is used to
-        // position text decorations which should be continuous across the entire `TextRun`. That is
-        // why this code does not adjust `text_run_baseline`.
-        if orientation == TypesetOrientation::VerticalSidewaysRight &&
-            typographic_mode == TypographicMode::Vertical
-        {
-            text_run_baseline_origin +=
-                Vector2D::new(fragment.font.vertical_baselines().alphabetic, Au::zero());
-        };
+        let (glyph_origin, text_run_baseline) = fragment.baselines(state.origin);
 
         let parent_style = fragment.style();
         if parent_style.participates_in_hit_testing(fragment.base.flags) {
@@ -1530,7 +1506,7 @@ impl Fragment {
                 collect_glyphs(
                     &mut builder.glyph_buffer,
                     shaped_text_slice,
-                    text_run_baseline_origin,
+                    glyph_origin,
                     orientation,
                     fragment.justification_adjustment,
                 )
@@ -1816,6 +1792,7 @@ struct BuilderForBoxFragment<'a> {
     border_edge_clip_chain_id: RefCell<Option<ClipChainId>>,
     padding_edge_clip_chain_id: RefCell<Option<ClipChainId>>,
     content_edge_clip_chain_id: RefCell<Option<ClipChainId>>,
+    text_clip_chain_id: OnceCell<ClipChainId>,
 }
 
 impl<'a> BuilderForBoxFragment<'a> {
@@ -1837,6 +1814,7 @@ impl<'a> BuilderForBoxFragment<'a> {
             border_edge_clip_chain_id: RefCell::new(None),
             padding_edge_clip_chain_id: RefCell::new(None),
             content_edge_clip_chain_id: RefCell::new(None),
+            text_clip_chain_id: OnceCell::new(),
         }
     }
 
@@ -1930,6 +1908,18 @@ impl<'a> BuilderForBoxFragment<'a> {
         maybe_clip
     }
 
+    fn text_clip(&self, builder: &mut DisplayListBuilder, state: &TraversalState) -> ClipChainId {
+        *self.text_clip_chain_id.get_or_init(|| {
+            text_clip::define_text_clip_chain(
+                builder,
+                self.fragment,
+                state,
+                self.border_rect,
+                self.border_radius(),
+            )
+        })
+    }
+
     fn build(&mut self, builder: &mut DisplayListBuilder, state: &TraversalState) {
         if self
             .fragment
@@ -1977,6 +1967,41 @@ impl<'a> BuilderForBoxFragment<'a> {
     ) {
         let b = painter.style.get_background();
         let background_color = painter.style.resolve_color(&b.background_color);
+        let clips_to_text = painter.clips_all_layers_to_text();
+        let blends = b
+            .background_blend_mode
+            .0
+            .iter()
+            .take(b.background_image.0.len())
+            .any(|blend_mode| *blend_mode != BackgroundBlendMode::Normal);
+        let needs_stacking_context = clips_to_text || blends;
+        if needs_stacking_context {
+            let has_image = b
+                .background_image
+                .0
+                .iter()
+                .any(|image| *image != Image::None);
+            if background_color.alpha == 0.0 && !has_image {
+                return;
+            }
+            let text_clip = clips_to_text.then(|| self.text_clip(builder, state));
+            // <https://drafts.csswg.org/compositing-2/#background-blend-mode>
+            // > Each background layer must blend with the element's background layer that is
+            // > below it and the element's background color.
+            let flags = if blends {
+                StackingContextFlags::IS_BLEND_CONTAINER
+            } else {
+                Default::default()
+            };
+            self.push_background_stacking_context(
+                builder,
+                state,
+                text_clip,
+                BackgroundBlendMode::Normal,
+                flags,
+            );
+        }
+
         if background_color.alpha > 0.0 {
             // https://drafts.csswg.org/css-backgrounds/#background-color
             // “The background color is clipped according to the background-clip
@@ -1984,9 +2009,22 @@ impl<'a> BuilderForBoxFragment<'a> {
             let layer_index = b.background_image.0.len() - 1;
             let bounds = painter.painting_area(self, builder, layer_index);
             let common = painter.common_properties(self, builder, state, layer_index, bounds);
+            let text_clip = painter.text_clip_of_layer(self, builder, state, layer_index);
+            if text_clip.is_some() {
+                self.push_background_stacking_context(
+                    builder,
+                    state,
+                    text_clip,
+                    BackgroundBlendMode::Normal,
+                    Default::default(),
+                );
+            }
             builder
                 .wr()
                 .push_rect(&common, bounds, rgba(background_color));
+            if text_clip.is_some() {
+                builder.wr().pop_stacking_context();
+            }
 
             // From <https://www.w3.org/TR/paint-timing/#sec-terminology>:
             // First paint ... includes non-default background paint and the enclosing box of an iframe.
@@ -1997,6 +2035,32 @@ impl<'a> BuilderForBoxFragment<'a> {
         }
 
         self.build_background_image(builder, state, painter);
+        if needs_stacking_context {
+            builder.wr().pop_stacking_context();
+        }
+    }
+
+    fn push_background_stacking_context(
+        &self,
+        builder: &mut DisplayListBuilder,
+        state: &TraversalState,
+        clip_chain_id: Option<ClipChainId>,
+        blend_mode: BackgroundBlendMode,
+        flags: StackingContextFlags,
+    ) {
+        let spatial_id = builder.spatial_id(state.spatial_id);
+        builder.wr().push_stacking_context(
+            spatial_id,
+            PrimitiveFlags::default(),
+            clip_chain_id,
+            TransformStyle::Flat,
+            blend_mode.to_webrender(),
+            &[],
+            &[],
+            RasterSpace::Screen,
+            flags,
+            None,
+        );
     }
 
     fn build_backdrop_filter(&mut self, builder: &mut DisplayListBuilder, state: &TraversalState) {
@@ -2087,40 +2151,6 @@ impl<'a> BuilderForBoxFragment<'a> {
     ) {
         let style = painter.style;
         let b = style.get_background();
-        let need_blend_container = b
-            .background_blend_mode
-            .0
-            .iter()
-            .take(b.background_image.0.len())
-            .any(|background_blend_mode| background_blend_mode != &BackgroundBlendMode::Normal);
-
-        let push_stacking_context = |builder: &mut DisplayListBuilder,
-                                     blend_mode: BackgroundBlendMode,
-                                     flags: StackingContextFlags|
-         -> bool {
-            let spatial_id = builder.spatial_id(state.spatial_id);
-            builder.wr().push_stacking_context(
-                spatial_id,
-                PrimitiveFlags::default(),
-                None,
-                TransformStyle::Flat,
-                blend_mode.to_webrender(),
-                &[],
-                &[],
-                RasterSpace::Screen,
-                flags,
-                None,
-            );
-            true
-        };
-
-        if need_blend_container {
-            push_stacking_context(
-                builder,
-                BackgroundBlendMode::Normal,
-                StackingContextFlags::IS_BLEND_CONTAINER,
-            );
-        }
 
         let node = self.fragment.base.tag.map(|tag| tag.node);
         // Reverse because the property is top layer first, we want to paint bottom layer first.
@@ -2137,9 +2167,16 @@ impl<'a> BuilderForBoxFragment<'a> {
                         continue;
                     };
 
-                    let needs_blending = layer.blend_mode != BackgroundBlendMode::Normal;
-                    if needs_blending {
-                        push_stacking_context(builder, layer.blend_mode, Default::default());
+                    let needs_stacking_context = layer.blend_mode != BackgroundBlendMode::Normal ||
+                        layer.text_clip.is_some();
+                    if needs_stacking_context {
+                        self.push_background_stacking_context(
+                            builder,
+                            state,
+                            layer.text_clip,
+                            layer.blend_mode,
+                            Default::default(),
+                        );
                     }
 
                     match resolved_image {
@@ -2181,7 +2218,7 @@ impl<'a> BuilderForBoxFragment<'a> {
                         _ => {},
                     }
 
-                    if needs_blending {
+                    if needs_stacking_context {
                         builder.wr().pop_stacking_context();
                     }
 
@@ -2215,9 +2252,17 @@ impl<'a> BuilderForBoxFragment<'a> {
                     };
 
                     if let Some(layer) = layer {
-                        let needs_blending = layer.blend_mode != BackgroundBlendMode::Normal;
-                        if needs_blending {
-                            push_stacking_context(builder, layer.blend_mode, Default::default());
+                        let needs_stacking_context = layer.blend_mode !=
+                            BackgroundBlendMode::Normal ||
+                            layer.text_clip.is_some();
+                        if needs_stacking_context {
+                            self.push_background_stacking_context(
+                                builder,
+                                state,
+                                layer.text_clip,
+                                layer.blend_mode,
+                                Default::default(),
+                            );
                         }
 
                         if layer.repeat {
@@ -2242,7 +2287,7 @@ impl<'a> BuilderForBoxFragment<'a> {
                             )
                         }
 
-                        if needs_blending {
+                        if needs_stacking_context {
                             builder.wr().pop_stacking_context();
                         }
 
@@ -2282,10 +2327,6 @@ impl<'a> BuilderForBoxFragment<'a> {
                     }
                 },
             }
-        }
-
-        if need_blend_container {
-            builder.wr().pop_stacking_context();
         }
     }
 
@@ -2964,7 +3005,87 @@ impl BaseFragment {
     }
 }
 
+/// The appearance of a line of a text decoration on a [`TextFragment`].
+struct ResolvedTextDecoration {
+    color: AbsoluteColor,
+    style: ComputedTextDecorationStyle,
+    /// The distance from the baseline, positive toward the line-under side.
+    block_offset: Au,
+    thickness: Au,
+}
+
+impl ResolvedTextDecoration {
+    fn block_range(&self) -> Range<Au> {
+        self.block_offset..self.block_offset + self.thickness
+    }
+
+    /// The range of the second line of a `double` decoration.
+    fn second_block_range(&self, line: TextDecorationLine, dppx: f32) -> Range<Au> {
+        let gap = Au::from_f32_px(self.thickness.scale_by(0.5).to_nearest_pixel(dppx).max(1.0));
+        if line == TextDecorationLine::OVERLINE {
+            let end = self.block_offset - gap;
+            end - self.thickness..end
+        } else {
+            let start = self.block_offset + self.thickness + gap;
+            start..start + self.thickness
+        }
+    }
+}
+
 impl TextFragment {
+    /// The origin of the glyphs of this fragment and the baseline of its `TextRun`, given the
+    /// origin of the containing block.
+    fn baselines(
+        &self,
+        containing_block_origin: PhysicalPoint<Au>,
+    ) -> (PhysicalPoint<Au>, Box2D<Au, StyloCSSPixel>) {
+        let typographic_mode = self.style().typographic_mode();
+        let metrics = self.font.metrics(typographic_mode);
+        let rect = self
+            .base
+            .rect()
+            .translate(containing_block_origin.to_vector());
+        let orientation = self.orientation;
+
+        // This is the calculation of the baseline of the entire `TextRun`. In vertical typographic
+        // mode this baseline is *always* the central baseline.
+        let mut text_run_baseline_origin = orientation.line_left_and_line_over_corner(&rect) +
+            orientation.line_under_offset_to_physical(metrics.ascent);
+        let inline_size = if orientation == TypesetOrientation::Horizontal {
+            rect.width()
+        } else {
+            rect.height()
+        };
+        let text_run_baseline = Box2D::from_points([
+            text_run_baseline_origin,
+            text_run_baseline_origin + orientation.line_right_advance_to_physical(inline_size),
+        ]);
+
+        // The baseline for this fragment might be different from the baseline of the entire
+        // `TextRun`. If the line was laid out in a vertical writing mode with `text-orientation:
+        // mixed` and this fragment contains glyphs rotated sideways clockwise, we need to move the
+        // baseline to the alphabetic baseline.
+        //
+        // This *only* happens when:
+        //  - The writing mode is either `vertical-rl` / `vertical-lr`.
+        //  - The text is composed of characters with a rotated vertical orientation Unicode
+        //    property (e.g. Latin text).
+        //
+        // `sideways-rl` / `sideways-lr` *always* use the baseline from the horizontal typographic
+        // mode so they do not need adjustment even if `text-orientation` is `mixed`.
+        //
+        // `fragment_baseline` is used to position glyphs and `text_run_baseline` is used to
+        // position text decorations which should be continuous across the entire `TextRun`. That is
+        // why this code does not adjust `text_run_baseline`.
+        if orientation == TypesetOrientation::VerticalSidewaysRight &&
+            typographic_mode == TypographicMode::Vertical
+        {
+            text_run_baseline_origin +=
+                Vector2D::new(self.font.vertical_baselines().alphabetic, Au::zero());
+        };
+        (text_run_baseline_origin, text_run_baseline)
+    }
+
     fn inline_advance_of_selection_offset(&self, selection_character_offset: Utf32CodeUnits) -> Au {
         let Some(shaped_text_slice) = &self.shaped_text_slice else {
             return Au::zero();
@@ -3092,22 +3213,16 @@ impl TextFragment {
             .push_rect_with_animation(&common, caret_rect, property_binding);
     }
 
-    fn build_text_decoration_line(
-        &self,
-        state: &TraversalState,
-        builder: &mut DisplayListBuilder,
-        baseline: &Box2D<Au, StyloCSSPixel>,
-        font_metrics: &FontMetrics,
+    /// The lines of the given kind that `text_decorations` put on this fragment.
+    fn resolve_text_decorations<'b>(
+        &'b self,
+        text_decorations: &'b FragmentTextDecorations,
         text_decoration_line: TextDecorationLine,
-    ) {
-        if state.text_decorations.0.is_empty() {
-            return;
-        }
-
-        let style = self.style();
-        let font_size = style.get_font().font_size;
-        let dppx = builder.device_pixel_ratio.get();
-        let resolve_thickness = |thickness: &TextDecorationThickness| -> Au {
+        font_metrics: &'b FontMetrics,
+        dppx: f32,
+    ) -> impl Iterator<Item = ResolvedTextDecoration> + 'b {
+        let font_size = self.style().get_font().font_size;
+        let resolve_thickness = move |thickness: &TextDecorationThickness| -> Au {
             let resolved = match thickness {
                 TextDecorationThickness::LengthPercentage(length_percentage) => {
                     length_percentage.resolve(font_size.computed_size.0).px()
@@ -3130,13 +3245,13 @@ impl TextFragment {
             }
         };
 
-        for text_decoration in state.text_decorations.0.iter() {
+        let decorations = text_decorations.0.iter();
+        decorations.filter_map(move |text_decoration| {
             if !text_decoration.line.contains(text_decoration_line) {
-                continue;
+                return None;
             }
 
-            let (color, text_decoration_style, block_offset, thickness) = match text_decoration_line
-            {
+            let (color, style, block_offset, thickness) = match text_decoration_line {
                 // <https://drafts.csswg.org/css-text-decor-4/#valdef-text-decoration-line-underline>
                 TextDecorationLine::UNDERLINE => (
                     text_decoration.color,
@@ -3188,9 +3303,41 @@ impl TextFragment {
                 ),
                 _ => unreachable!("Got unexpected text decoration line"),
             };
-            if text_decoration_style == ComputedTextDecorationStyle::None {
-                continue;
-            }
+            (style != ComputedTextDecorationStyle::None).then_some(ResolvedTextDecoration {
+                color,
+                style,
+                block_offset,
+                thickness,
+            })
+        })
+    }
+
+    fn build_text_decoration_line(
+        &self,
+        state: &TraversalState,
+        builder: &mut DisplayListBuilder,
+        baseline: &Box2D<Au, StyloCSSPixel>,
+        font_metrics: &FontMetrics,
+        text_decoration_line: TextDecorationLine,
+    ) {
+        if state.text_decorations.0.is_empty() {
+            return;
+        }
+
+        let style = self.style();
+        let dppx = builder.device_pixel_ratio.get();
+        for decoration in self.resolve_text_decorations(
+            &state.text_decorations,
+            text_decoration_line,
+            font_metrics,
+            dppx,
+        ) {
+            let ResolvedTextDecoration {
+                color,
+                style: text_decoration_style,
+                block_offset,
+                thickness,
+            } = decoration;
 
             let wavy_line_thickness = thickness.to_f32_px().ceil();
             let block_range = if text_decoration_style == ComputedTextDecorationStyle::Wavy {
@@ -3198,7 +3345,7 @@ impl TextFragment {
                 block_offset - extra_thickness_for_wavy..
                     block_offset + thickness + extra_thickness_for_wavy
             } else {
-                block_offset..block_offset + thickness
+                decoration.block_range()
             };
             let mut line_rect = self
                 .rect_relative_to_baseline(baseline, block_range)
@@ -3240,21 +3387,11 @@ impl TextFragment {
             );
 
             if text_decoration_style == ComputedTextDecorationStyle::Double {
-                let gap = Au::from_f32_px(
-                    thickness
-                        .scale_by(0.5)
-                        .to_nearest_pixel(builder.device_pixel_ratio.get())
-                        .max(1.0),
-                );
-                let block_range = if text_decoration_line == TextDecorationLine::OVERLINE {
-                    let end = block_offset - gap;
-                    end - thickness..end
-                } else {
-                    let start = block_offset + thickness + gap;
-                    start..start + thickness
-                };
                 let line_rect = self
-                    .rect_relative_to_baseline(baseline, block_range)
+                    .rect_relative_to_baseline(
+                        baseline,
+                        decoration.second_block_range(text_decoration_line, dppx),
+                    )
                     .to_webrender();
 
                 let common_properties = builder.common_properties(state, line_rect, &style);

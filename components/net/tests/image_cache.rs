@@ -2,7 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
@@ -12,14 +14,14 @@ use net::image_cache::ImageCacheFactoryImpl;
 use net_traits::image_cache::{
     FontResolver, ImageCache, ImageCacheFactory, ImageCacheResponseMessage, ImageCacheResult,
     ImageLoadListener, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
-    PendingImageResponse, RasterizationResult, VectorImageNaturalSizes,
+    PendingImageResponse, RasterizationResult, TextMask, VectorImageNaturalSizes,
 };
 use net_traits::request::RequestId;
 use net_traits::{
     FetchMetadata, FetchResponseMsg, FilteredMetadata, Metadata, NetworkError, ResourceFetchTiming,
     ResourceTimingType,
 };
-use paint_api::{CrossProcessPaintApi, PaintMessage};
+use paint_api::{CrossProcessPaintApi, ImageUpdate, PaintMessage};
 use pixels::DefaultImageCodec;
 // For dummy Font Resolver
 use resvg::usvg::Font;
@@ -1100,4 +1102,72 @@ fn test_changed_svg_keeps_last_rasterization() {
 
     cache.evict_rasterized_image(&svg_id);
     assert_eq!(last_width(), None);
+}
+
+#[test]
+/// Text masks are reused, and only those that are no longer on screen are deleted.
+fn test_text_masks() {
+    let (sender, deleted) = unbounded();
+    let next_key = AtomicU32::new(0);
+    let paint_api =
+        CrossProcessPaintApi::dummy_with_callback(Some(Box::new(move |msg| match msg {
+            PaintMessage::GenerateImageKey(_, reply) => {
+                let key = next_key.fetch_add(1, Ordering::Relaxed);
+                let _ = reply.send(ImageKey::new(webrender_api::IdNamespace(42), key));
+            },
+            PaintMessage::UpdateImages(_, updates) => {
+                for update in updates {
+                    if let ImageUpdate::DeleteImage(key) = update {
+                        let _ = sender.send(key);
+                    }
+                }
+            },
+            _ => {},
+        })));
+    let cache = ImageCacheFactoryImpl::new(
+        Arc::new(DefaultImageCodec::default()),
+        ResourceBytes::from_vec(vec![]),
+    )
+    .create(
+        TEST_WEBVIEW_ID,
+        TEST_PIPELINE_ID,
+        &paint_api,
+        Arc::new(DummyFontResolver::new()),
+    );
+
+    // Two of these masks exceed what the cache keeps for later.
+    let rasterized = Cell::new(0);
+    let key_of = |width| {
+        let mask = TextMask {
+            width,
+            height: 5000,
+            runs: vec![],
+            lines: vec![],
+        };
+        cache
+            .text_mask_key(&mask, &|| {
+                rasterized.set(rasterized.get() + 1);
+                vec![0; width as usize * 5000]
+            })
+            .unwrap()
+    };
+
+    let first = key_of(4000);
+    assert_eq!(key_of(4000), first);
+    assert_eq!(rasterized.get(), 1);
+    let second = key_of(4001);
+    assert_ne!(second, first);
+    cache.finish_masks();
+
+    // The first mask is on screen until this display list replaces the previous one.
+    assert_eq!(key_of(4001), second);
+    cache.finish_masks();
+    assert!(deleted.recv_timeout(Duration::from_millis(200)).is_err());
+
+    assert_eq!(key_of(4001), second);
+    cache.finish_masks();
+    assert_eq!(deleted.recv_timeout(Duration::from_secs(5)), Ok(first));
+
+    assert_ne!(key_of(4000), first);
+    assert_eq!(rasterized.get(), 3);
 }

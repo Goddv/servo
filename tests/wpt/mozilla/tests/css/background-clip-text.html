@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>A background clipped to text looks like text of its color</title>
+<link rel="help" href="https://drafts.csswg.org/css-backgrounds-4/#valdef-background-clip-text">
+<link rel="match" href="background-clip-text-ref.html">
+<!-- A glyph of the turned text may round to the next pixel. -->
+<meta name="fuzzy" content="maxDifference=0-255; totalPixels=0-40">
+<link rel="stylesheet" href="support/background-clip-text.css">
+<style>
+  .clip { color: transparent; background: green; background-clip: text; }
+</style>
+<body>
+<div id="page"></div>
+<script src="support/background-clip-text.js"></script>

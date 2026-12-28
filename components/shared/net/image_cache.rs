@@ -15,8 +15,8 @@ use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_url::{ImmutableOrigin, ServoUrl};
 use uuid::Uuid;
-use webrender_api::ImageKey;
 use webrender_api::units::DeviceIntSize;
+use webrender_api::{FontInstanceKey, ImageKey};
 
 use crate::FetchResponseMsg;
 use crate::request::CorsSettings;
@@ -198,6 +198,45 @@ impl PolygonMask {
     }
 }
 
+/// The text that the alpha mask image of a `background-clip: text` shows. Its lengths are in
+/// the image's pixels, so that equal texts compare and hash equal and their mask can be reused.
+#[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
+pub struct TextMask {
+    pub width: u32,
+    pub height: u32,
+    pub runs: Vec<TextMaskRun>,
+    /// The lines of text decorations.
+    pub lines: Vec<TextMaskRect>,
+}
+
+/// Glyphs of one font in a [`TextMask`].
+#[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
+pub struct TextMaskRun {
+    pub font: FontInstanceKey,
+    /// The linear part of the transform from the text's layout pixels to those of the image,
+    /// by rows, in units of [`TextMask::PRECISION`].
+    pub transform: [i32; 4],
+    /// The index of each glyph and the position of its origin, in units of
+    /// [`TextMask::PRECISION`].
+    pub glyphs: Vec<(u32, i32, i32)>,
+    /// The part of the image that the glyphs may cover.
+    pub clip: TextMaskRect,
+}
+
+/// A rectangle of whole pixels in a [`TextMask`].
+#[derive(Clone, Copy, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
+pub struct TextMaskRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl TextMask {
+    /// The number of steps in a pixel or in a unit of scale.
+    pub const PRECISION: f32 = 1024.;
+}
+
 /// The unique id for an image that has previously been requested.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
 pub struct PendingImageId(pub u64);
@@ -331,6 +370,14 @@ pub trait ImageCache: Sync + Send {
     /// masks are kept and reused; older ones are deleted. Returns `None` if no image
     /// could be made.
     fn polygon_mask_key(&self, mask: &PolygonMask) -> Option<ImageKey>;
+
+    /// Get the key of an alpha image that shows the given text. The image is made with the
+    /// bytes that `rasterize` returns, one per pixel, unless there is one already.
+    fn text_mask_key(&self, mask: &TextMask, rasterize: &dyn Fn() -> Vec<u8>) -> Option<ImageKey>;
+
+    /// Delete the least recently used masks if there are too many. This is called when a
+    /// display list is done, and keeps all the masks that it and the previous one use.
+    fn finish_masks(&self);
 
     /// Synchronously get the broken image icon for this [`ImageCache`]. This will
     /// allocate space for this icon and upload it to WebRender.

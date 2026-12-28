@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Layers, gradients and table backgrounds with background-clip: text</title>
+<link rel="help" href="https://drafts.csswg.org/css-backgrounds-4/#valdef-background-clip-text">
+<link rel="match" href="background-clip-text-layers-ref.html">
+<style>
+  @font-face { font-family: Ahem; src: url(/fonts/Ahem.ttf); }
+  body { margin: 0; }
+  div, td { font: 50px/1 Ahem; color: transparent; }
+  div { width: 200px; height: 50px; margin-bottom: 10px; }
+  table { border-spacing: 0; }
+  td { padding: 10px; }
+</style>
+<!-- Every layer has its own clip, and the color has that of the last. -->
+<div style="background: linear-gradient(green, green) text, yellow border-box">X X</div>
+<div style="background: linear-gradient(to right, green 50px, blue 50px) text">XX</div>
+<div style="background: linear-gradient(green, green) text fixed">X</div>
+<!-- Absolutely positioned text and text without any ink do not show the background. -->
+<div style="background: green text; position: relative">X<span style="position: absolute; left: 100px">X</span></div>
+<div style="background: red text">&nbsp;</div>
+<div style="background: red text"></div>
+<!-- Opacity of a descendant does not apply to the background. -->
+<div style="background: green text"><span style="opacity: 0.5">X</span></div>
+<table><tr style="background: green text"><td>X</td><td>X</td></tr></table>
