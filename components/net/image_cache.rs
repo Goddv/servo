@@ -192,6 +192,8 @@ fn svg_natural_sizes(
 /// `preserveAspectRatio` controls.
 #[derive(Clone, Copy, MallocSizeOf)]
 struct SvgViewBox {
+    x: f32,
+    y: f32,
     width: f32,
     height: f32,
     /// How much of the free space is on the left and at the top, from 0 to 1. This is `None`
@@ -212,7 +214,7 @@ impl SvgViewBox {
             .filter(|number| !number.is_empty())
             .map(|number| number.parse::<f32>().ok());
         let mut next_number = || numbers.next().flatten();
-        let (_x, _y) = (next_number()?, next_number()?);
+        let (x, y) = (next_number()?, next_number()?);
         let (width, height) = (next_number()?, next_number()?);
         if !(width > 0.0 && height > 0.0 && numbers.next().is_none()) {
             return None;
@@ -230,6 +232,8 @@ impl SvgViewBox {
                     .is_some_and(|(name, _)| name.trim() == "background-color")
             });
         Some(Self {
+            x,
+            y,
             width,
             height,
             alignment,
@@ -300,8 +304,12 @@ fn svg_transform(
 /// Paint the `background-color` of the root element on all of `pixmap`, before the document
 /// itself is rendered with `transform`. `usvg` makes the background a path at the start of the
 /// document, but one that only covers the `viewBox`.
+///
+/// `usvg` adds no such path for a color that it does not support, like `none` or `light-dark()`.
+/// The first path is a part of the contents then, so this leaves paths of another shape alone.
 fn paint_svg_background(
     tree: &usvg::Tree,
+    view_box: SvgViewBox,
     transform: tiny_skia::Transform,
     pixmap: &mut tiny_skia::Pixmap,
 ) {
@@ -311,6 +319,12 @@ fn paint_svg_background(
     let Some(usvg::Node::Path(path)) = root.children().first() else {
         return;
     };
+    let is_background =
+        tiny_skia::Rect::from_xywh(view_box.x, view_box.y, view_box.width, view_box.height)
+            .is_some_and(|area| *path.data() == tiny_skia::PathBuilder::from_rect(area));
+    if !is_background {
+        return;
+    }
     let Some((fill, usvg::Paint::Color(color))) = path.fill().map(|fill| (fill, fill.paint()))
     else {
         return;
@@ -1519,11 +1533,11 @@ impl ImageCache for ImageCacheImpl {
             // doesn't use internal global state that could become invalid after the panic.
             SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
             let resvg_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                if vector_image
+                if let Some(view_box) = vector_image
                     .view_box
-                    .is_some_and(|view_box| view_box.has_background_color)
+                    .filter(|view_box| view_box.has_background_color)
                 {
-                    paint_svg_background(&vector_image.svg_tree, transform, &mut pixmap);
+                    paint_svg_background(&vector_image.svg_tree, view_box, transform, &mut pixmap);
                 }
                 resvg::render(&vector_image.svg_tree, transform, &mut pixmap.as_mut());
 

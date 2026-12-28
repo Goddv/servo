@@ -978,6 +978,8 @@ fn test_svg_preserve_aspect_ratio() {
     };
 
     let view_box = r#"viewBox="5 5 30 20""#;
+    // One where the contents only paint a part of the `viewBox`.
+    let larger_view_box = r#"viewBox="5 5 60 20""#;
     let aligned = |value| format!(r#"{view_box} preserveAspectRatio="{value}""#);
     for (root_attributes, size, expected) in [
         (view_box.to_owned(), (60, 60), (0, 10, 60, 50)),
@@ -993,6 +995,22 @@ fn test_svg_preserve_aspect_ratio() {
             format!(r#"{view_box} style="fill: red; background-color: green""#),
             (60, 60),
             (0, 0, 60, 60),
+        ),
+        // Without a color that `usvg` supports, the contents are not taken for a background.
+        (
+            format!(r#"{larger_view_box} style="background-color: none""#),
+            (60, 60),
+            (0, 20, 30, 40),
+        ),
+        (
+            format!(r#"{larger_view_box} style="background-color: light-dark(#fff, #121212)""#),
+            (60, 60),
+            (0, 20, 30, 40),
+        ),
+        (
+            format!(r#"{larger_view_box} style="background-color: transparent""#),
+            (60, 60),
+            (0, 20, 30, 40),
         ),
         // The size that the document has itself does not matter.
         (
