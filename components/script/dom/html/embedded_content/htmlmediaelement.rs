@@ -3185,16 +3185,38 @@ impl HTMLMediaElement {
         }
     }
 
-    fn send_media_session_event(&self, cx: &mut JSContext, event: MediaSessionEvent) {
+    fn send_media_session_event(&self, cx: &mut JSContext, mut event: MediaSessionEvent) {
         let global = self.global();
         let media_session = global.as_window().Navigator(cx).MediaSession(cx);
 
-        if let MediaSessionEvent::PlaybackStateChange(state) = &event &&
-            !media_session.update_playback(self, state)
-        {
-            return;
+        if let MediaSessionEvent::PlaybackStateChange(state) = &mut event {
+            let Some(document_state) = media_session.update_playback(self, *state) else {
+                return;
+            };
+            *state = document_state;
         }
         media_session.send_event(event);
+    }
+
+    /// Whether this element can be heard while it plays.
+    pub(crate) fn is_audible(&self) -> bool {
+        !self.is_muted() &&
+            self.volume.get() > 0. &&
+            // Media sources and streams can get audio at any time.
+            (self.attached_media_source.get().is_some() ||
+                matches!(*self.src_object.borrow(), Some(SrcObject::MediaStream(_))) ||
+                self.audio_tracks_list
+                    .get()
+                    .is_some_and(|tracks| tracks.len() > 0))
+    }
+
+    /// Report the playback state again, now that the element may have become audible or silent.
+    fn audibility_changed(&self, cx: &mut JSContext) {
+        let global = self.global();
+        let media_session = global.as_window().Navigator(cx).MediaSession(cx);
+        if let Some(state) = media_session.playing_state() {
+            media_session.send_event(MediaSessionEvent::PlaybackStateChange(state));
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-resource>
@@ -3410,7 +3432,7 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-muted>
-    fn SetMuted(&self, _cx: &mut JSContext, value: bool) {
+    fn SetMuted(&self, cx: &mut JSContext, value: bool) {
         // > The muted setter steps are to set the muted state of this to the given value.
         // https://html.spec.whatwg.org/multipage/#set-the-muted-state
         let idl_value_changed = self.Muted() != value;
@@ -3428,6 +3450,7 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
         {
             warn!("Could not set mute state: {error:?}");
         }
+        self.audibility_changed(cx);
 
         // Step 3. If element is not allowed to play,
         // then run the internal pause steps for element.
@@ -3768,7 +3791,7 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-volume>
-    fn SetVolume(&self, _cx: &mut JSContext, value: Finite<f64>) -> ErrorResult {
+    fn SetVolume(&self, cx: &mut JSContext, value: Finite<f64>) -> ErrorResult {
         // If the new value is outside the range 0.0 to 1.0 inclusive, then, on setting, an
         // "IndexSizeError" DOMException must be thrown instead.
         let minimum_volume = 0.0;
@@ -3790,6 +3813,7 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
         {
             warn!("Could not set the volume: {error:?}");
         }
+        self.audibility_changed(cx);
 
         // The user agent must queue a media element task given the media element to fire an event
         // named volumechange at the media element.

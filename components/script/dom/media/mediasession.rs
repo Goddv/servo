@@ -71,9 +71,20 @@ impl MediaSession {
         reflect_dom_object(cx, Box::new(MediaSession::new_inherited()), window)
     }
 
-    /// Return whether this player's change applies to the whole document.
+    /// The state of the document while any of its players plays.
+    pub(crate) fn playing_state(&self) -> Option<PlayerState> {
+        let playing = self.playing.borrow();
+        let elements = playing.iter().filter_map(MediaElementWeakRef::root);
+        PlayerState::of_playing(elements.map(|element| element.is_audible()))
+    }
+
+    /// Return the state of the whole document, if this player's change applies to it.
     /// A player may report Paused during preroll without ever having played.
-    pub(crate) fn update_playback(&self, element: &HTMLMediaElement, state: &PlayerState) -> bool {
+    pub(crate) fn update_playback(
+        &self,
+        element: &HTMLMediaElement,
+        state: PlayerState,
+    ) -> Option<PlayerState> {
         let mut playing = self.playing.borrow_mut();
         let mut was_playing = false;
         playing.retain(|entry| {
@@ -86,26 +97,26 @@ impl MediaSession {
             }
             true
         });
-        if matches!(state, PlayerState::Playing) {
+        if state == PlayerState::Playing {
             playing.push(MediaElementWeakRef::new(element));
             *self.paused.borrow_mut() = None;
-            return true;
         }
-        if !playing.is_empty() {
-            return false;
+        drop(playing);
+        if let Some(playing_state) = self.playing_state() {
+            return (was_playing || state == PlayerState::Playing).then_some(playing_state);
         }
 
         let mut paused = self.paused.borrow_mut();
-        if was_playing && matches!(state, PlayerState::Paused) {
+        if was_playing && state == PlayerState::Paused {
             *paused = Some(MediaElementWeakRef::new(element));
-            return true;
+            return Some(state);
         }
         let last = paused.as_ref().and_then(MediaElementWeakRef::root);
-        if matches!(state, PlayerState::None_) && last.as_deref() == Some(element) {
+        if state == PlayerState::None_ && last.as_deref() == Some(element) {
             *paused = None;
-            return true;
+            return Some(state);
         }
-        was_playing
+        was_playing.then_some(state)
     }
 
     pub(crate) fn handle_action(
