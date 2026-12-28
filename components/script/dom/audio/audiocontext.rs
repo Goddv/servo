@@ -19,6 +19,7 @@ use script_bindings::codegen::GenericBindings::MediaStreamTrackAudioSourceNodeBi
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use script_bindings::trace::RootedTraceableBox;
 use servo_base::id::PipelineId;
+use servo_media::MediaInstance;
 use servo_media::audio::context::{LatencyCategory, ProcessingState, RealTimeAudioContextOptions};
 
 use crate::conversions::Convert;
@@ -103,6 +104,10 @@ impl AudioContext {
         let pipeline_id = window.pipeline_id();
         let context = AudioContext::new_inherited(options, pipeline_id)?;
         let context = reflect_dom_object_with_proto(cx, Box::new(context), window, proto);
+        if window.webview_state().muted.get() {
+            let audio = context.context.audio_context_impl();
+            let _ = audio.lock().unwrap().mute(true);
+        }
         context.resume(cx.no_gc());
         window.Document().register_audio_context(context.upcast());
         Ok(context)

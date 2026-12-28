@@ -273,16 +273,19 @@ impl AudioRenderThread {
     }
 
     fn process(&mut self) -> Chunk {
-        if self.muted {
-            return Chunk::explicit_silence();
-        }
-
         let info = BlockInfo {
             sample_rate: self.sample_rate,
             frame: self.current_frame,
             time: self.current_time,
         };
-        self.graph.process(&info)
+        // Muting must keep scheduled sources and analysers running, and must
+        // never change the result of an offline render.
+        let output = self.graph.process(&info);
+        if self.muted && matches!(self.sink, Sink::RealTime(_)) {
+            Chunk::explicit_silence()
+        } else {
+            output
+        }
     }
 
     fn set_mute(&mut self, val: bool) {

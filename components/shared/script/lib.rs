@@ -76,6 +76,8 @@ pub struct WebViewState {
     /// Whether or not the `WebView` has system focus. More than one `WebView` may have
     /// system focus at one time.
     pub has_system_focus: Cell<bool>,
+    /// Silence output independently of the media controls in each document.
+    pub muted: Cell<bool>,
 }
 
 /// The initial data required to create a new `Pipeline` attached to an existing `ScriptThread`.

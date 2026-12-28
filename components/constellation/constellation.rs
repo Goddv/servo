@@ -829,6 +829,19 @@ where
         self.event_loops.push(Rc::downgrade(event_loop));
     }
 
+    fn broadcast_webview_state(&self, state: script_traits::WebViewState) {
+        for event_loop in self.event_loops() {
+            if let Err(error) =
+                event_loop.send(ScriptThreadMessage::UpdateWebViewState(state.clone()))
+            {
+                warn!(
+                    "Sending to closed event loop ({:?}): {error}",
+                    event_loop.id()
+                );
+            }
+        }
+    }
+
     pub(crate) fn add_event_loop_join_handle(&mut self, join_handle: JoinHandle<()>) {
         self.event_loop_join_handles.push(join_handle);
     }
@@ -1544,6 +1557,14 @@ where
             },
             EmbedderToConstellationMessage::SetWebViewHidden(webview_id, hidden) => {
                 self.set_webview_hidden(webview_id, hidden);
+            },
+            EmbedderToConstellationMessage::SetWebViewMuted(webview_id, muted) => {
+                if let Some(webview) = self.webviews.get_mut(&webview_id)
+                    && webview.set_muted(muted)
+                {
+                    let state = webview.state();
+                    self.broadcast_webview_state(state);
+                }
             },
             EmbedderToConstellationMessage::SetScrollStates(pipeline_id, scroll_states) => {
                 self.handle_set_scroll_states(pipeline_id, scroll_states)
@@ -3690,16 +3711,7 @@ where
         }
 
         let state = webview.state();
-        for event_loop in self.event_loops() {
-            if let Err(error) =
-                event_loop.send(ScriptThreadMessage::UpdateWebViewState(state.clone()))
-            {
-                warn!(
-                    "Sending to closed event loop ({:?}): {error}",
-                    event_loop.id()
-                );
-            }
-        }
+        self.broadcast_webview_state(state);
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -6579,16 +6591,7 @@ where
             return;
         }
         let state = webview.state();
-        for event_loop in self.event_loops() {
-            if let Err(error) =
-                event_loop.send(ScriptThreadMessage::UpdateWebViewState(state.clone()))
-            {
-                warn!(
-                    "Sending to closed event loop ({:?}): {error}",
-                    event_loop.id()
-                );
-            }
-        }
+        self.broadcast_webview_state(state);
     }
 
     // Handle switching from fullscreen mode

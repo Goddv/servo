@@ -585,6 +585,17 @@ impl WebView {
             .expect("BUG: invalid WebView instance");
     }
 
+    /// Silence or restore audio output from this WebView, including child frames.
+    /// This does not pause playback or change the page's own mute settings.
+    pub fn set_muted(&self, muted: bool) {
+        self.servo()
+            .constellation_proxy()
+            .send(EmbedderToConstellationMessage::SetWebViewMuted(
+                self.id(),
+                muted,
+            ))
+    }
+
     /// Notify this [`WebView`] of a change to the system theme (e.g. light or dark mode).
     pub fn notify_theme_change(&self, theme: Theme) {
         self.servo()
