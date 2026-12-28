@@ -71,7 +71,6 @@ pub struct SqliteEngine {
     writer: Option<(u64, Arc<Mutex<Connection>>)>,
     read_pool: Arc<ThreadPool>,
     write_pool: Arc<ThreadPool>,
-    created_db_path: bool,
 }
 
 impl SqliteEngine {
@@ -111,7 +110,6 @@ impl SqliteEngine {
             db_path,
             read_pool: pool.clone(),
             write_pool: pool,
-            created_db_path: created,
         })
     }
 
@@ -155,33 +153,52 @@ impl SqliteEngine {
         Ok(())
     }
 
-    /// Returns whether the physical db was created as part of `new`.
-    pub(crate) fn created_db_path(&self) -> bool {
-        self.created_db_path
+    fn initialized_version(connection: &Connection) -> Result<Option<u64>, Error> {
+        if !connection.table_exists(None, "database")? {
+            return Ok(None);
+        }
+        Self::read_version(connection).optional()
     }
 
     fn init_db(path: &Path, db_info: &IndexedDBDescription) -> Result<Connection, Error> {
-        let connection = Connection::open(path)?;
-        if connection.table_exists(None, "database")? {
-            // Database already exists, no need to initialize
+        let mut connection = Connection::open(path)?;
+        if Self::initialized_version(&connection)?.is_some() {
             return Ok(connection);
         }
         info!("Initializing indexeddb database at {:?}", path);
         for stmt in DB_INIT_PRAGMAS {
-            // FIXME(arihant2math): this fails occasionally
             let _ = connection.execute(stmt, ());
         }
-        create::create_tables(&connection)?;
-        // From https://w3c.github.io/IndexedDB/#database-version:
-        // "When a database is first created, its version is 0 (zero)."
-        connection.execute(
-            "INSERT INTO database (name, origin, version) VALUES (?, ?, ?)",
-            params![
-                db_info.name.to_owned(),
-                db_info.origin.ascii_serialization().into_owned(),
-                i64::from_ne_bytes(0_u64.to_ne_bytes())
-            ],
-        )?;
+
+        // The registry can outlive a crash during first open. Publish the entire
+        // schema and its version-zero row together, including on a retry.
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if Self::initialized_version(&tx)?.is_none() {
+            create::create_tables(&tx)?;
+            // Older builds created each table separately. Complete an empty
+            // prefix only. An aborted first upgrade can delete the whole file,
+            // so never treat orphaned records as an uncommitted creation.
+            let occupied: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM object_store
+                     UNION ALL SELECT 1 FROM object_store_index
+                     UNION ALL SELECT 1 FROM object_data
+                     UNION ALL SELECT 1 FROM index_data
+                     UNION ALL SELECT 1 FROM unique_index_data
+                     UNION ALL SELECT 1 FROM sqlite_schema WHERE type = 'table'
+                       AND name NOT IN ('database','object_store','object_store_index',
+                                        'object_data','index_data','unique_index_data','sqlite_sequence'))",
+                [],
+                |row| row.get(0),
+            )?;
+            if occupied {
+                return Err(Error::InvalidQuery);
+            }
+            tx.execute(
+                "INSERT INTO database (name, origin, version) VALUES (?, ?, 0)",
+                params![db_info.name, db_info.origin.ascii_serialization().as_ref()],
+            )?;
+        }
+        tx.commit()?;
         Ok(connection)
     }
 
@@ -942,9 +959,24 @@ impl SqliteEngine {
         {
             return Ok(0);
         }
-        let connection =
-            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        Self::read_version(&connection)
+        let result = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|connection| Self::initialized_version(&connection));
+        match result {
+            // An interrupted creation has no committed version. A corrupt file
+            // must not hide other databases or prevent an explicit delete.
+            // Never turn transient failures (busy, permissions, I/O) into deletes.
+            Ok(version) => Ok(version.unwrap_or(0)),
+            Err(err)
+                if matches!(
+                    err.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+                ) =>
+            {
+                log::warn!("Ignoring corrupt IndexedDB version metadata");
+                Ok(0)
+            },
+            Err(err) => Err(err),
+        }
     }
 
     fn read_version(connection: &Connection) -> Result<u64, Error> {
@@ -975,12 +1007,11 @@ fn get_db_status(connection: &Connection, op: i32) -> Result<i32, i32> {
 }
 
 impl MallocSizeOf for SqliteEngine {
-    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+    fn size_of(&self, _ops: &mut MallocSizeOfOps) -> usize {
         // 48 KB (3.3.1 at https://sqlite.org/malloc.html)
         const DEFAULT_LOOKASIDE_SIZE: usize = 48 * 1024;
-        self.created_db_path.size_of(ops) +
-            DEFAULT_LOOKASIDE_SIZE +
-            get_db_status(
+        DEFAULT_LOOKASIDE_SIZE
+            + get_db_status(
                 &self.connection,
                 rusqlite::ffi::SQLITE_DBSTATUS_CACHE_USED_SHARED,
             )
@@ -1156,6 +1187,77 @@ mod tests {
         db.set_version(7).unwrap();
         drop(db);
         assert_eq!(SqliteEngine::persisted_version(&path).unwrap(), 7);
+    }
+
+    #[test]
+    fn interrupted_schema_creation_is_retryable() {
+        let (_directory, path, _, _proxy, _handle) = create_db("interrupted".into());
+        let info = IndexedDBDescription {
+            name: "interrupted".into(),
+            origin: test_origin(),
+        };
+        let file = path.join("indexeddb.sqlite");
+        let conn = rusqlite::Connection::open(&file).unwrap();
+        assert_eq!(SqliteEngine::persisted_version(&path).unwrap(), 0);
+        conn.execute_batch("CREATE TABLE database(name TEXT, origin TEXT, version INTEGER)")
+            .unwrap();
+        drop(conn);
+        assert_eq!(SqliteEngine::persisted_version(&path).unwrap(), 0);
+        let db = SqliteEngine::new(path.clone(), false, &info, get_pool()).unwrap();
+        assert_eq!(db.version().unwrap(), 0);
+        db.set_version(3).unwrap();
+        drop(db);
+        assert_eq!(SqliteEngine::persisted_version(&path).unwrap(), 3);
+    }
+
+    #[test]
+    fn failed_first_open_rolls_back_new_tables() {
+        let (_directory, path, _, _proxy, _handle) = create_db("conflict".into());
+        let info = IndexedDBDescription {
+            name: "conflict".into(),
+            origin: test_origin(),
+        };
+        let file = path.join("indexeddb.sqlite");
+        let conn = rusqlite::Connection::open(&file).unwrap();
+        conn.execute_batch("CREATE TABLE unrelated (id INTEGER)")
+            .unwrap();
+        assert!(SqliteEngine::init_db(&file, &info).is_err());
+        assert!(!conn.table_exists(None, "database").unwrap());
+        assert!(!conn.table_exists(None, "object_store").unwrap());
+        assert!(conn.table_exists(None, "unrelated").unwrap());
+    }
+
+    #[test]
+    fn missing_metadata_never_reinitializes_populated_stores() {
+        let (_directory, path, _, _proxy, _handle) = create_db("orphaned".into());
+        let info = IndexedDBDescription {
+            name: "orphaned".into(),
+            origin: test_origin(),
+        };
+        let file = path.join("indexeddb.sqlite");
+        let conn = SqliteEngine::init_db(&file, &info).unwrap();
+        conn.execute_batch("INSERT INTO object_store(name) VALUES ('keep'); DELETE FROM database;")
+            .unwrap();
+        drop(conn);
+        assert!(SqliteEngine::init_db(&file, &info).is_err());
+        let conn = rusqlite::Connection::open(&file).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT name FROM object_store", [], |row| row
+                .get::<_, String>(0))
+                .unwrap(),
+            "keep"
+        );
+        assert_eq!(SqliteEngine::initialized_version(&conn).unwrap(), None);
+    }
+
+    #[test]
+    fn corrupt_files_do_not_block_listing_or_get_overwritten() {
+        let (_directory, path, _, _proxy, _handle) = create_db("corrupt".into());
+        let file = path.join("indexeddb.sqlite");
+        let content = [0x33; 4096];
+        std::fs::write(&file, content).unwrap();
+        assert_eq!(SqliteEngine::persisted_version(&path).unwrap(), 0);
+        assert_eq!(std::fs::read(&file).unwrap(), content);
     }
 
     #[test]

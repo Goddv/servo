@@ -1582,14 +1582,9 @@ impl IndexedDBManager {
             );
         };
 
-        let requested_version = *version;
-
         // Step 4: Let db be the database named name in origin, or null otherwise.
         let db_version = match self.databases.entry(key.clone()) {
             Entry::Vacant(e) => {
-                // Step 5: If version is undefined, let version be 1 if db is null, or db’s version otherwise.
-                // Note: done below with the zero as first tuple item.
-
                 // https://www.w3.org/TR/IndexedDB/#open-a-database-connection
                 // Step 6: If db is null, let db be a new database
                 // with name name, version 0 (zero), and with no object stores.
@@ -1609,6 +1604,7 @@ impl IndexedDBManager {
                     }) {
                         debug!("Script exit during indexeddb database open {:?}", e);
                     }
+                    *processed = true;
                     return;
                 };
                 let (path, created) = match response {
@@ -1621,6 +1617,7 @@ impl IndexedDBManager {
                         }) {
                             debug!("Script exit during indexeddb database open {:?}", e);
                         }
+                        *processed = true;
                         return;
                     },
                 };
@@ -1640,7 +1637,6 @@ impl IndexedDBManager {
                         return;
                     },
                 };
-                let created_db_path = engine.created_db_path();
                 let db = IndexedDBEnvironment::new(engine, self.manager_sender.clone());
                 let db_version = match db.version() {
                     Ok(version) => version,
@@ -1656,12 +1652,6 @@ impl IndexedDBManager {
                         *processed = true;
                         return;
                     },
-                };
-
-                *version = if created_db_path {
-                    Some(requested_version.unwrap_or(1))
-                } else {
-                    Some(requested_version.unwrap_or(db_version))
                 };
 
                 e.insert(db);
@@ -1683,18 +1673,13 @@ impl IndexedDBManager {
                         return;
                     },
                 };
-                // Step 5: If version is undefined, let version be 1 if db is null, or db’s version otherwise.
-                *version = Some(requested_version.unwrap_or(db_version));
                 db_version
             },
         };
 
-        let Some(version) = *version else {
-            return debug_assert!(
-                false,
-                "An upgrade version should have been determined by now."
-            );
-        };
+        // Step 5: A directory may survive an interrupted first open. The
+        // committed version determines whether an initial upgrade is needed.
+        let version = *version.get_or_insert(db_version.max(1));
 
         // Step 7: If db’s version is greater than version,
         // return a newly created "VersionError" DOMException

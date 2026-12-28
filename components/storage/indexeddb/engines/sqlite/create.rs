@@ -7,7 +7,7 @@
 
 pub(crate) fn create_tables(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
     const DATABASE: &str = r#"
-create table database (
+CREATE TABLE IF NOT EXISTS database (
     name    varchar          not null
         primary key,
     origin  varchar          not null,
@@ -16,7 +16,7 @@ create table database (
     conn.execute(DATABASE, [])?;
 
     const OBJECT_STORE: &str = r#"
-create table object_store (
+CREATE TABLE IF NOT EXISTS object_store (
     id             integer               not null
         primary key autoincrement,
     name           varchar               not null
@@ -27,7 +27,7 @@ create table object_store (
     conn.execute(OBJECT_STORE, [])?;
 
     const OBJECT_DATA: &str = r#"
-create table object_data (
+CREATE TABLE IF NOT EXISTS object_data (
     object_store_id integer not null
         references object_store,
     key             blob    not null,
@@ -38,7 +38,7 @@ create table object_data (
     conn.execute(OBJECT_DATA, [])?;
 
     const OBJECT_STORE_INDEX: &str = r#"
-create table object_store_index (
+CREATE TABLE IF NOT EXISTS object_store_index (
     id                integer        not null
     primary key autoincrement,
     object_store_id   integer        not null
@@ -52,7 +52,7 @@ create table object_store_index (
     conn.execute(OBJECT_STORE_INDEX, [])?;
 
     const INDEX_DATA: &str = r#"
-CREATE TABLE index_data (
+CREATE TABLE IF NOT EXISTS index_data (
     index_id INTEGER NOT NULL,
     value BLOB NOT NULL,
     object_data_key BLOB NOT NULL,
@@ -66,7 +66,7 @@ CREATE TABLE index_data (
     conn.execute(INDEX_DATA, [])?;
 
     const UNIQUE_INDEX_DATA: &str = r#"
-CREATE TABLE unique_index_data (
+CREATE TABLE IF NOT EXISTS unique_index_data (
     index_id INTEGER NOT NULL,
     value BLOB NOT NULL,
     object_store_id INTEGER NOT NULL,
