@@ -193,7 +193,7 @@ use crate::browsingcontext::{
     NewBrowsingContextInfo,
 };
 use crate::constellation_webview::{ConstellationWebView, OngoingHistoryTraversalRequest};
-use crate::event_loop::EventLoop;
+use crate::event_loop::{EventLoop, EventLoopJoinHandle};
 use crate::pipeline::Pipeline;
 use crate::serviceworker::ServiceWorkerUnprivilegedContent;
 use crate::session_history::{NeedsToReload, SessionHistoryChange, SessionHistoryDiff};
@@ -263,27 +263,6 @@ pub(crate) struct BrowsingContextGroup {
     /// share an event loop, since they can use `document.domain`
     /// to become same-origin, at which point they can share DOM objects.
     event_loops: HashMap<Host, Weak<EventLoop>>,
-
-    /// The set of all WebGPU channels in this BrowsingContextGroup.
-    #[cfg(feature = "webgpu")]
-    webgpus: HashMap<Host, WebGPU>,
-}
-
-impl Drop for BrowsingContextGroup {
-    fn drop(&mut self) {
-        #[cfg(feature = "webgpu")]
-        for webgpu in self.webgpus.values() {
-            // Request that the WebGPU exit, but do not wait for it to do so. We are explicitly
-            // avoiding a synchronous wait here in the middle of Constellation operation. If
-            // it becomes necessary in the future these receivers could be waited on asynchronously
-            // via polling.
-            if let Some((sender, _)) = generic_channel::oneshot() &&
-                let Err(error) = webgpu.exit(sender)
-            {
-                warn!("Failed to request WebGPU exit: {error}.");
-            }
-        }
-    }
 }
 
 struct WorkerAnimationFrameProvider {
@@ -554,7 +533,7 @@ pub struct Constellation<STF, SWF> {
 
     /// A vector of [`JoinHandle`]s used to ensure full termination of threaded [`EventLoop`]s
     /// which are runnning in the same process.
-    event_loop_join_handles: Vec<JoinHandle<()>>,
+    event_loop_join_handles: Vec<EventLoopJoinHandle>,
 
     /// A list of URLs that can access privileged internal APIs.
     pub(crate) privileged_urls: Vec<ServoUrl>,
@@ -849,13 +828,13 @@ where
         }
     }
 
-    pub(crate) fn add_event_loop_join_handle(&mut self, join_handle: JoinHandle<()>) {
+    pub(crate) fn add_event_loop_join_handle(&mut self, join_handle: EventLoopJoinHandle) {
         self.event_loop_join_handles.push(join_handle);
     }
 
     fn clean_up_finished_script_event_loops(&mut self) {
         self.event_loop_join_handles
-            .retain(|join_handle| !join_handle.is_finished());
+            .retain(|join_handle| !join_handle.thread.is_finished());
         self.event_loops
             .retain(|event_loop| event_loop.upgrade().is_some());
     }
@@ -2598,41 +2577,33 @@ where
     ) -> Option<WebGPU> {
         use webgpu::start_webgpu_thread;
 
-        let Some(browsing_context_group) = self.browsing_context_group_for_webview_id(&webview_id)
-        else {
-            warn!("WebView ({webview_id:?}) not found when handling WebGPU request");
-            return None;
-        };
-        let Some(source_pipeline) = self.pipelines.get(&source_pipeline_id) else {
-            warn!("{source_pipeline_id}: ScriptMsg from closed pipeline");
-            return None;
-        };
-        let Some(host) = registered_domain_name(&source_pipeline.url) else {
-            warn!("Invalid host url");
-            return None;
-        };
+        self.browsing_context_group_for_webview_id(&webview_id)?;
+        let pipeline = self.pipelines.get(&source_pipeline_id)?;
+        registered_domain_name(&pipeline.url)?;
 
-        let mut browsing_context_group = browsing_context_group.borrow_mut();
-        match browsing_context_group.webgpus.entry(host) {
-            Entry::Vacant(v) => start_webgpu_thread(
-                self.paint_proxy.cross_process_paint_api.clone(),
-                self.webrender_wgpu
-                    .webrender_external_image_id_manager
-                    .clone(),
-                self.webrender_wgpu.wgpu_image_map.clone(),
-            )
-            .map(|webgpu| {
-                let msg = ScriptThreadMessage::SetWebGPUPort(webgpu.1);
-                if let Err(e) = source_pipeline.event_loop.send(msg) {
-                    warn!(
-                        "{}: Failed to send SetWebGPUPort to pipeline ({:?})",
-                        source_pipeline_id, e
-                    );
-                }
-                v.insert(webgpu.0).clone()
-            }),
-            Entry::Occupied(o) => Some(o.get().clone()),
+        // Each script event loop has its own identity hub and one reply port.
+        // Two same-host documents can use independent loops, for example when
+        // a sandboxed preview sits beside the page that created it.
+        let event_loop = &pipeline.event_loop;
+        let mut channel = event_loop.webgpu.channel.borrow_mut();
+        if let Some(webgpu) = channel.as_ref() {
+            return Some(webgpu.clone());
         }
+        let (webgpu, receiver) = start_webgpu_thread(
+            self.paint_proxy.cross_process_paint_api.clone(),
+            self.webrender_wgpu
+                .webrender_external_image_id_manager
+                .clone(),
+            self.webrender_wgpu.wgpu_image_map.clone(),
+        )?;
+        *channel = Some(webgpu.clone());
+        if let Err(error) = event_loop.send(ScriptThreadMessage::SetWebGPUPort(receiver)) {
+            warn!("{source_pipeline_id}: Failed to send SetWebGPUPort: {error:?}");
+            drop(channel);
+            event_loop.webgpu.exit();
+            return None;
+        }
+        Some(webgpu)
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -3273,7 +3244,7 @@ where
         debug!("Handling shutdown.");
 
         for join_handle in self.event_loop_join_handles.drain(..) {
-            if join_handle.join().is_err() {
+            if join_handle.thread.join().is_err() {
                 error!("Failed to join on a script-thread.");
             }
         }
@@ -3423,19 +3394,9 @@ where
         #[cfg(feature = "webgpu")]
         {
             let receivers: Vec<_> = self
-                .webviews
-                .values()
-                .flat_map(|webview| {
-                    // This `take` is necessary as it ensures that WebViews that
-                    // share a BrowsingContextGroup don't have their WebGPU
-                    // entries processed more than once.
-                    std::mem::take(&mut webview.browsing_context_group().borrow_mut().webgpus)
-                })
-                .filter_map(|(_, webgpu)| {
-                    let (sender, receiver) =
-                        generic_channel::oneshot().expect("Failed to create IPC channel!");
-                    webgpu.exit(sender).is_ok().then_some(receiver)
-                })
+                .event_loops()
+                .into_iter()
+                .filter_map(|event_loop| event_loop.webgpu.exit())
                 .collect();
 
             for receiver in receivers {

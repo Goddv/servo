@@ -28,10 +28,44 @@ use servo_constellation_traits::ServiceWorkerManagerFactory;
 
 use crate::Constellation;
 
+/// Keep the graphics worker alive through the script thread's finalizers.
+/// Holding the EventLoop itself here would prevent ExitScriptThread.
+pub(crate) struct EventLoopJoinHandle {
+    pub(crate) thread: std::thread::JoinHandle<()>,
+    #[cfg(feature = "webgpu")]
+    _webgpu: Rc<EventLoopWebGPU>,
+}
+
+#[cfg(feature = "webgpu")]
+#[derive(Default)]
+pub(crate) struct EventLoopWebGPU {
+    pub(crate) channel: std::cell::RefCell<Option<webgpu_traits::WebGPU>>,
+}
+
+#[cfg(feature = "webgpu")]
+impl EventLoopWebGPU {
+    pub(crate) fn exit(&self) -> Option<servo_base::generic_channel::GenericOneshotReceiver<()>> {
+        let webgpu = self.channel.take()?;
+        let (sender, receiver) = servo_base::generic_channel::oneshot()?;
+        webgpu.exit(sender).ok().map(|_| receiver)
+    }
+}
+
+#[cfg(feature = "webgpu")]
+impl Drop for EventLoopWebGPU {
+    fn drop(&mut self) {
+        // Never block the constellation waiting for an individual worker.
+        let _ = self.exit();
+    }
+}
+
 /// <https://html.spec.whatwg.org/multipage/#event-loop>
 pub struct EventLoop {
     script_chan: GenericSender<ScriptThreadMessage>,
     id: ScriptEventLoopId,
+    /// Lazily started, shared only by callers using this loop's resource IDs.
+    #[cfg(feature = "webgpu")]
+    pub(crate) webgpu: Rc<EventLoopWebGPU>,
     is_private: bool,
     /// When running in another process, this is an `IpcSender` to the BackgroundHangMonitor
     /// on the other side of the process boundary. When running in the same process, the
@@ -139,11 +173,19 @@ impl EventLoop {
             },
             background_hang_monitor_register,
         );
-        constellation.add_event_loop_join_handle(join_handle);
+        #[cfg(feature = "webgpu")]
+        let webgpu = Rc::new(EventLoopWebGPU::default());
+        constellation.add_event_loop_join_handle(EventLoopJoinHandle {
+            thread: join_handle,
+            #[cfg(feature = "webgpu")]
+            _webgpu: webgpu.clone(),
+        });
 
         Self {
             script_chan,
             id,
+            #[cfg(feature = "webgpu")]
+            webgpu,
             is_private,
             background_hang_monitor_sender: None,
             dont_send_or_sync: PhantomData,
@@ -184,6 +226,8 @@ impl EventLoop {
         Ok(Self {
             script_chan,
             id,
+            #[cfg(feature = "webgpu")]
+            webgpu: Default::default(),
             is_private,
             background_hang_monitor_sender: Some(background_hand_monitor_sender),
             dont_send_or_sync: PhantomData,

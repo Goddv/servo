@@ -72,14 +72,17 @@ where
         let global = self.global_from_reflector();
         // 1. Let promise be a new promise.
         let promise = D::Promise::new_in_realm(cx);
-        let callback = promise.callback_promise_dom_manipulation_task_source(self);
+        let hub = global.global_wgpu_id_hub();
+        if !hub.has_script_port {
+            promise.resolve_native(cx, &None::<GPUAdapter<D>>);
+            return promise;
+        }
 
         let power_preference = match options.powerPreference {
             Some(GPUPowerPreference::Low_power) => PowerPreference::LowPower,
             Some(GPUPowerPreference::High_performance) => PowerPreference::HighPerformance,
             None => PowerPreference::default(),
         };
-        let ids = global.global_wgpu_id_hub().create_adapter_id();
 
         // 3. Issue the initialization steps on the Device timeline of this
 
@@ -102,6 +105,8 @@ where
                 return promise;
             },
         }
+        let callback = promise.callback_promise_dom_manipulation_task_source(self);
+        let ids = hub.create_adapter_id();
         let script_to_constellation_chan = global.script_to_constellation_chan();
         if script_to_constellation_chan
             .send(ScriptToConstellationMessage::RequestAdapter(

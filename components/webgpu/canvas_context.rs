@@ -511,17 +511,17 @@ impl crate::WGPU {
                 configuration.clone(),
                 move |result| {
                     let mut webgpu_contexts = wgpu_image_map.lock().unwrap();
-                    let context_data = webgpu_contexts.get_mut(&context_id).unwrap();
-                    sender
-                        .send(
-                            result
-                                .as_ref()
-                                .ok()
-                                .and_then(|mb| mb.snapshot())
-                                .map(|snapshot| snapshot.to_shared())
-                                .unwrap_or_else(|| SharedSnapshot::cleared(configuration.size)),
-                        )
-                        .unwrap();
+                    let Some(context_data) = webgpu_contexts.get_mut(&context_id) else {
+                        return;
+                    };
+                    sender.send_or_ignore(
+                        result
+                            .as_ref()
+                            .ok()
+                            .and_then(|mb| mb.snapshot())
+                            .map(|snapshot| snapshot.to_shared())
+                            .unwrap_or_else(|| SharedSnapshot::cleared(configuration.size)),
+                    );
                     match result {
                         Ok(mapped_buffer) => {
                             context_data.replace_presentation(PresentationStagingBuffer::new(
@@ -608,7 +608,9 @@ impl crate::WGPU {
             configuration.clone(),
             move |result| {
                 let mut webgpu_contexts = wgpu_image_map.lock().unwrap();
-                let context_data = webgpu_contexts.get_mut(&context_id).unwrap();
+                let Some(context_data) = webgpu_contexts.get_mut(&context_id) else {
+                    return;
+                };
                 match result {
                     Ok(mapped_buffer) => context_data
                         .replace_presentation(PresentationStagingBuffer::new(epoch, mapped_buffer)),

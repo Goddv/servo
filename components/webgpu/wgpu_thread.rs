@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use log::{info, warn};
 use paint_api::{CrossProcessPaintApi, WebRenderExternalImageIdManager, WebRenderImageHandlerType};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::generic_channel::{GenericReceiver, GenericSender, GenericSharedMemory};
 use servo_base::id::PipelineId;
 use servo_config::pref;
@@ -109,7 +109,16 @@ impl WGPU {
         }
     }
 
+    fn release_context(&mut self, context_id: WebGPUContextId) {
+        self.destroy_context(context_id);
+        self.webrender_external_image_id_manager
+            .remove(&ExternalImageId(context_id.0));
+    }
+
     pub(crate) fn run(&mut self) {
+        // The image map is shared by all workers. A terminated script
+        // process may never send DestroyContext for its remaining canvases.
+        let mut contexts = FxHashSet::default();
         loop {
             if let Ok(msg) = self.receiver.recv() {
                 log::trace!("recv: {msg:?}");
@@ -336,6 +345,7 @@ impl WGPU {
                         };
 
                         self.create_context(context_id, size);
+                        contexts.insert(context_id);
                     },
                     WebGPURequest::Present {
                         context_id,
@@ -377,9 +387,9 @@ impl WGPU {
                         }
                     },
                     WebGPURequest::DestroyContext { context_id } => {
-                        self.destroy_context(context_id);
-                        self.webrender_external_image_id_manager
-                            .remove(&ExternalImageId(context_id.0));
+                        if contexts.remove(&context_id) {
+                            self.release_context(context_id);
+                        }
                     },
                     WebGPURequest::CreateTexture {
                         device_id,
@@ -413,9 +423,10 @@ impl WGPU {
                         global.texture_destroy(texture_id);
                     },
                     WebGPURequest::Exit(sender) => {
-                        if let Err(e) = sender.send(()) {
-                            warn!("Failed to send response to WebGPURequest::Exit ({})", e)
+                        for id in contexts.drain() {
+                            self.release_context(id);
                         }
+                        sender.send_or_ignore(());
                         break;
                     },
                     WebGPURequest::DropCommandEncoder(id) => {
@@ -1029,8 +1040,7 @@ impl WGPU {
                 }
             }
         }
-        if let Err(e) = self.script_sender.send(WebGPUMsg::Exit) {
-            warn!("Failed to send WebGPUMsg::Exit to script ({})", e);
-        }
+        // The owning script thread may already have joined.
+        self.script_sender.send_or_ignore(WebGPUMsg::Exit);
     }
 }

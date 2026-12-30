@@ -958,7 +958,7 @@ impl ScriptThread {
         };
 
         #[cfg(feature = "webgpu")]
-        let gpu_id_hub = Arc::new(IdentityHub::default());
+        let gpu_id_hub = Arc::new(IdentityHub::for_script_thread());
 
         #[cfg(feature = "devtools")]
         let devtools_client_to_script_thread_sender = if pref!(devtools_server_enabled) {

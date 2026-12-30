@@ -9,6 +9,9 @@ use webgpu_traits::markers::*;
 
 #[derive(Debug)]
 pub struct IdentityHub {
+    /// Dedicated workers inherit the script thread's hub. Independent
+    /// worker managers have no matching WebGPU reply port.
+    pub(crate) has_script_port: bool,
     adapters: Mutex<IdentityManager<Adapter>>,
     devices: Mutex<IdentityManager<Device>>,
     queues: Mutex<IdentityManager<Queue>>,
@@ -35,6 +38,7 @@ pub struct IdentityHub {
 impl Default for IdentityHub {
     fn default() -> Self {
         IdentityHub {
+            has_script_port: false,
             adapters: Mutex::new(IdentityManager::new()),
             devices: Mutex::new(IdentityManager::new()),
             queues: Mutex::new(IdentityManager::new()),
@@ -61,6 +65,13 @@ impl Default for IdentityHub {
 }
 
 impl IdentityHub {
+    pub fn for_script_thread() -> Self {
+        Self {
+            has_script_port: true,
+            ..Self::default()
+        }
+    }
+
     pub fn create_device_id(&self) -> DeviceId {
         self.devices.lock().process()
     }
