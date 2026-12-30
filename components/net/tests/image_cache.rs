@@ -63,7 +63,18 @@ impl resvg::usvg::FontResolver for DummyFontResolver {
     }
 }
 
+fn test_image_cache_factory() -> ImageCacheFactoryImpl {
+    ImageCacheFactoryImpl::new(
+        Arc::new(DefaultImageCodec::default()),
+        ResourceBytes::from_vec(vec![]),
+    )
+}
+
 fn create_test_image_cache() -> (Arc<dyn ImageCache>, Receiver<PipelineId>) {
+    create_cache_from(&test_image_cache_factory())
+}
+
+fn create_cache_from(factory: &ImageCacheFactoryImpl) -> (Arc<dyn ImageCache>, Receiver<PipelineId>) {
     let (sender, receiver) = unbounded();
     let paint_api = CrossProcessPaintApi::dummy_with_callback(Some(Box::new(move |msg| {
         if let PaintMessage::GenerateImageKeysForPipeline(_, pipeline_id) = msg {
@@ -71,9 +82,6 @@ fn create_test_image_cache() -> (Arc<dyn ImageCache>, Receiver<PipelineId>) {
         }
     })));
     let dummy_resolver = Arc::new(DummyFontResolver::new());
-    let image_decoder = Arc::new(DefaultImageCodec::default());
-
-    let factory = ImageCacheFactoryImpl::new(image_decoder, ResourceBytes::from_vec(vec![]));
     let cache = factory.create(
         TEST_WEBVIEW_ID,
         TEST_PIPELINE_ID,
@@ -519,6 +527,86 @@ fn test_multiple_listeners_same_image() {
             Err(_) => {},
         }
     }
+}
+
+#[test]
+fn raster_buffers_are_shared_only_while_live_and_identical() {
+    fn load(
+        factory: &ImageCacheFactoryImpl,
+        origin: servo_url::ImmutableOrigin,
+        opaque: bool,
+        picture: &resvg::tiny_skia::Pixmap,
+        key: u32,
+    ) -> Arc<pixels::RasterImage> {
+        let (cache, keys) = create_cache_from(factory);
+        let url = ServoUrl::parse("https://example.com/image.png").unwrap();
+        let ImageCacheResult::ReadyForRequest(id) =
+            cache.get_cached_image_status(url.clone(), &origin, None)
+        else {
+            panic!("Each document must fetch its own image");
+        };
+        let (sender, receiver) = unbounded();
+        cache.add_listener(create_test_listener(id, sender));
+        let metadata = if opaque {
+            create_test_metadata(Some(mime::IMAGE_PNG))
+        } else {
+            FetchMetadata::Unfiltered(Metadata::default(url))
+        };
+        cache.notify_pending_response(
+            id,
+            FetchResponseMsg::ProcessResponse(create_request_id(), Ok(metadata)),
+        );
+        cache.notify_pending_response(
+            id,
+            FetchResponseMsg::ProcessResponseChunk(
+                create_request_id(),
+                picture.encode_png().unwrap().into(),
+            ),
+        );
+        cache.notify_pending_response(
+            id,
+            FetchResponseMsg::ProcessResponseEOF(create_request_id(), Ok(()), create_timing()),
+        );
+        let timeout = Duration::from_secs(5);
+        keys.recv_timeout(timeout).unwrap();
+        cache.dispatch_fill_key_cache_with_batch_of_keys(vec![ImageKey::new(
+            webrender_api::IdNamespace(42),
+            key,
+        )]);
+        loop {
+            match receiver.recv_timeout(timeout).unwrap() {
+                ImageResponse::Loaded(image, _) => {
+                    cache.clear();
+                    return image.as_raster_image().unwrap();
+                },
+                ImageResponse::MetadataLoaded(_) => {},
+                ImageResponse::FailedToLoadOrDecode => panic!("PNG decode failed"),
+            }
+        }
+    }
+
+    let factory = test_image_cache_factory();
+    let mut picture = resvg::tiny_skia::Pixmap::new(192, 192).unwrap();
+    picture.fill(resvg::tiny_skia::Color::WHITE);
+    let first = load(&factory, mock_origin(), false, &picture, 1);
+    let second = load(&factory, mock_origin(), false, &picture, 2);
+    assert_ne!(first.id, second.id);
+    assert!(Arc::ptr_eq(&first.bytes, &second.bytes));
+
+    let other = ServoUrl::parse("https://other.example").unwrap().origin();
+    let cross_origin = load(&factory, other, false, &picture, 3);
+    let opaque = load(&factory, mock_origin(), true, &picture, 4);
+    let isolated = load(&test_image_cache_factory(), mock_origin(), false, &picture, 5);
+    for independent in [cross_origin, opaque, isolated] {
+        assert!(!Arc::ptr_eq(&first.bytes, &independent.bytes));
+    }
+
+    picture.data_mut()[0] = 0;
+    let changed = load(&factory, mock_origin(), false, &picture, 6);
+    assert_ne!(first.bytes, changed.bytes);
+    let weak = Arc::downgrade(&changed.bytes);
+    drop(changed);
+    assert!(weak.upgrade().is_none());
 }
 
 #[test]

@@ -563,6 +563,8 @@ pub struct Constellation<STF, SWF> {
     /// single-process mode. In multi-process mode, each process will create its own
     /// [`ImageCacheFactoryImpl`].
     pub(crate) image_cache_factory: Arc<ImageCacheFactoryImpl>,
+    /// Private event loops must not consult the regular raster pixel pool.
+    pub(crate) private_image_cache_factory: Arc<ImageCacheFactoryImpl>,
 
     /// A map from `UserContentManagerId` to the `UserContents` for that manager.
     /// Multiple `WebView`s can share the same `UserContentManager` and any mutations
@@ -800,6 +802,10 @@ where
                     async_runtime: state.async_runtime,
                     event_loop_join_handles: Default::default(),
                     privileged_urls: state.privileged_urls,
+                    private_image_cache_factory: Arc::new(ImageCacheFactoryImpl::new(
+                        state.image_codec.clone(),
+                        broken_image_icon_data.clone(),
+                    )),
                     image_cache_factory: Arc::new(ImageCacheFactoryImpl::new(
                         state.image_codec.clone(),
                         broken_image_icon_data,

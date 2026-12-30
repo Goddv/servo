@@ -132,7 +132,11 @@ impl EventLoop {
         let join_handle = STF::create(
             initial_script_state,
             constellation.layout_factory.clone(),
-            constellation.image_cache_factory.clone(),
+            if is_private {
+                constellation.private_image_cache_factory.clone()
+            } else {
+                constellation.image_cache_factory.clone()
+            },
             background_hang_monitor_register,
         );
         constellation.add_event_loop_join_handle(join_handle);

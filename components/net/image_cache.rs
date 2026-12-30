@@ -6,8 +6,9 @@ use std::cell::{Cell, OnceCell};
 use std::cmp::min;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::{mem, thread_local};
 
 use embedder_traits::resources::ResourceBytes;
@@ -32,6 +33,7 @@ use pixels::{
 };
 use profile_traits::mem::{Report, ReportKind};
 use profile_traits::path;
+use quick_cache::unsync::Cache;
 use resvg::tiny_skia;
 use resvg::usvg::{self, roxmltree};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1222,7 +1224,49 @@ impl ImageCacheStore {
     }
 }
 
+/// Deduplicate large, readable raster buffers between documents without sharing a
+/// fetch, decoder, WebRender key, animation state or access decision. A weak entry
+/// cannot keep the pixels alive after the last document and renderer let go.
+struct RasterPixelPool {
+    urls: RandomState,
+    buffers: Mutex<Cache<(ImmutableOrigin, u64), Weak<Vec<u8>>>>,
+}
+
+impl RasterPixelPool {
+    fn new() -> Self {
+        Self {
+            urls: RandomState::new(),
+            buffers: Mutex::new(Cache::new(1024)),
+        }
+    }
+
+    fn share(&self, (url, origin, cors): ImageKey, image: &mut RasterImage) {
+        if image.cors_status != CorsStatus::Safe || image.bytes.len() < 64 * 1024 {
+            return;
+        }
+        // Do not retain URLs (in particular, multi-megabyte data URLs). The
+        // fingerprint only selects a candidate within the requesting origin.
+        let key = (origin, self.urls.hash_one((url, cors)));
+        let candidate = {
+            let mut buffers = self.buffers.lock();
+            let Some(candidate) = buffers.get(&key).and_then(Weak::upgrade) else {
+                buffers.insert(key, Arc::downgrade(&image.bytes));
+                return;
+            };
+            candidate
+        };
+        // A URL may serve different content. Compare every byte on the decoder
+        // thread, outside both the document cache and the shared index locks.
+        if candidate == image.bytes {
+            image.bytes = candidate;
+        } else {
+            self.buffers.lock().insert(key, Arc::downgrade(&image.bytes));
+        }
+    }
+}
+
 pub struct ImageCacheFactoryImpl {
+    raster_pixels: Arc<RasterPixelPool>,
     /// The data to use for the broken image icon used when images cannot load.
     broken_image_icon_data: Arc<ResourceBytes>,
     /// Thread pool for image decoding
@@ -1236,6 +1280,7 @@ impl ImageCacheFactoryImpl {
         debug!("Creating new ImageCacheFactoryImpl");
 
         Self {
+            raster_pixels: Arc::new(RasterPixelPool::new()),
             broken_image_icon_data: Arc::new(broken_image_icon_data),
             thread_pool: ThreadPool::global(),
             image_decoder,
@@ -1283,12 +1328,14 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
             thread_pool: self.thread_pool.clone(),
             usvg_options: Arc::new(opt),
             usvg_font_resolver: font_resolver,
+            raster_pixels: self.raster_pixels.clone(),
             image_codec: self.image_decoder.clone(),
         })
     }
 }
 
 pub struct ImageCacheImpl {
+    raster_pixels: Arc<RasterPixelPool>,
     /// Per-[`ImageCache`] data.
     store: Arc<Mutex<ImageCacheStore>>,
     /// Maps an SVGElement uuid to the images in the store that were made from it, one for
@@ -1770,7 +1817,7 @@ impl ImageCache for ImageCacheImpl {
                 debug!("Received EOF for {:?}", key);
                 match result {
                     Ok(_) => {
-                        let (bytes, cors_status, content_type) = {
+                        let (bytes, cors_status, content_type, image_key) = {
                             let mut store = self.store.lock();
                             if let Some(pending_load) = store.pending_loads.get_by_key_mut(&id) {
                                 pending_load.result = Some(Ok(()));
@@ -1782,6 +1829,11 @@ impl ImageCache for ImageCacheImpl {
                                     pending_load.bytes.mark_complete(),
                                     pending_load.cors_status,
                                     pending_load.content_type.clone(),
+                                    (
+                                        pending_load.url.clone(),
+                                        pending_load.load_origin.clone(),
+                                        pending_load.cors_setting,
+                                    ),
                                 )
                             } else {
                                 debug!("Pending load for id {:?} already evicted from cache", id);
@@ -1793,8 +1845,9 @@ impl ImageCache for ImageCacheImpl {
                         let usvg_options = self.usvg_options.clone();
                         let image_decoder = self.image_codec.clone();
                         let font_resolver = self.usvg_font_resolver.clone();
+                        let raster_pixels = self.raster_pixels.clone();
                         self.thread_pool.spawn(move || {
-                            let msg = decode_bytes_sync(
+                            let mut msg = decode_bytes_sync(
                                 image_decoder.as_ref(),
                                 key,
                                 &bytes,
@@ -1803,6 +1856,9 @@ impl ImageCache for ImageCacheImpl {
                                 usvg_options,
                                 font_resolver,
                             );
+                            if let Some(RasterOrVectorImage::Raster(image)) = &mut msg.image {
+                                raster_pixels.share(image_key, image);
+                            }
                             local_store.lock().handle_decoder(msg);
                         });
                     },
