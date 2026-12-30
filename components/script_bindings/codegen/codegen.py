@@ -8373,7 +8373,8 @@ class CGDictionary(CGThing):
         self, dictionary: IDLDictionary, descriptorProvider: DescriptorProvider, config: Configuration
     ) -> None:
         self.dictionary = dictionary
-        derivesList = config.getDictConfig(dictionary.identifier.name).get("derives", [])
+        dictionary_config = config.getDictConfig(dictionary.identifier.name)
+        derivesList = dictionary_config.get("derives", [])
         self.manualImpls = list(filter(lambda t: traitRequiresManualImpl(t, self.dictionary), derivesList))
         self.derives = list(filter(lambda t: not traitRequiresManualImpl(t, self.dictionary), derivesList))
         if all(
@@ -8401,6 +8402,17 @@ class CGDictionary(CGThing):
             )
             for member in dictionary.members
         ]
+
+        # Dictionary values outlive the borrowed JS string used for direct
+        # method parameters. Opt in only when exact UTF-16 code units matter.
+        code_units = set(dictionary_config.get("code_units", []))
+        for member, info in self.memberInfo:
+            if member.identifier.name in code_units:
+                assert member.type.tag() == IDLType.Tags.domstring and not member.type.nullable()
+                assert member.defaultValue is None
+                info.declType = CGGeneric("crate::str::CodeUnits<std::sync::Arc<[u16]>>")
+                code_units.remove(member.identifier.name)
+        assert not code_units, f"Unknown code_units members in {dictionary.identifier.name}: {code_units}"
 
         self.parentNeedsToBeTraced = self.dictionary.parent and type_needs_tracing(self.dictionary.parent)
 

@@ -155,6 +155,15 @@ pub type CacheName = Arc<[u16]>;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum CacheStorageThreadMessage {
+    /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
+    Match {
+        origin: ImmutableOrigin,
+        cache_name: Option<CacheName>,
+        request: Box<RequestBuilder>,
+        options: CacheQueryOptions,
+        client: Box<RequestClient>,
+        callback: GenericCallback<CacheOperationResponse>,
+    },
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
     HasCache {
         cache_name: CacheName,

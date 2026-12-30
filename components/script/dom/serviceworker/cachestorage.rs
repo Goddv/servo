@@ -15,6 +15,8 @@ use storage_traits::cache_storage::{CacheStorageThreadMessage, CacheStorageThrea
 use storage_traits::client_storage::{StorageIdentifier, StorageProxyMap, StorageType};
 
 use crate::dom::bindings::codegen::Bindings::CacheStorageBinding::CacheStorageMethods;
+use crate::dom::bindings::codegen::GenericBindings::CacheStorageBinding::MultiCacheQueryOptions;
+use crate::dom::bindings::codegen::UnionTypes::RequestOrUSVString;
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
@@ -238,6 +240,54 @@ fn relevant_name_to_cache_map(
 }
 
 impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
+    /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
+    fn Match(
+        &self,
+        cx: &mut JSContext,
+        request: RequestOrUSVString,
+        options: &MultiCacheQueryOptions,
+    ) -> RootedPromise {
+        let global = self.global();
+        let promise = Promise::new(cx, &global);
+        let request = match Cache::query_request(cx, &global, request) {
+            Ok(request) => request,
+            Err(error) => {
+                promise.reject_error(cx, error);
+                return promise;
+            },
+        };
+        let Some(origin) = global.obtain_storage_key() else {
+            promise.reject_error(cx, Error::Security(Some(STORAGE_KEY_ERROR.to_owned())));
+            return promise;
+        };
+        // Use the per-query callback, separate from the queue for name operations.
+        let callback = match Cache::response_callback(&promise, Some(&global)) {
+            Ok(callback) => callback,
+            Err(error) => {
+                promise.reject_error(cx, error);
+                return promise;
+            },
+        };
+        if global
+            .storage_threads()
+            .send(CacheStorageThreadMessage::Match {
+                origin,
+                cache_name: options.cacheName.as_ref().map(|name| name.0.clone()),
+                request,
+                options: Cache::query_options(&options.parent),
+                client: Box::new(global.request_client(None)),
+                callback,
+            })
+            .is_err()
+        {
+            promise.reject_error(
+                cx,
+                Error::Operation(Some("Could not run the parallel steps.".to_owned())),
+            );
+        }
+        promise
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
     fn Has(&self, cx: &mut JSContext, cache_name: BorrowedDOMString<'_>) -> RootedPromise {
         let global = self.global();

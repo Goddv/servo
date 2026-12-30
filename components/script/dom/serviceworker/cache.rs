@@ -420,8 +420,28 @@ impl Cache {
         )
     }
 
+    pub(super) fn query_request(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        input: RequestOrUSVString,
+    ) -> Fallible<Box<RequestBuilder>> {
+        let request = match input {
+            RequestOrUSVString::Request(request) => request,
+            input => Request::constructor(cx, global, None, input, &RequestInit::empty(), None)?,
+        };
+        Ok(Box::new(request.for_cache(cx)))
+    }
+
+    pub(super) fn query_options(options: &CacheQueryOptions) -> StorageQueryOptions {
+        StorageQueryOptions {
+            ignore_method: options.ignoreMethod,
+            ignore_search: options.ignoreSearch,
+            ignore_vary: options.ignoreVary,
+        }
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#cache-interface>
-    fn response_callback(
+    pub(super) fn response_callback(
         promise: &RootedPromise,
         match_realm: Option<&GlobalScope>,
     ) -> Fallible<GenericCallback<CacheOperationResponse>> {

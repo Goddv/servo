@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::sync::Arc;
 use std::{ffi, ptr, slice};
 
 use js::context::JSContext;
@@ -34,7 +35,7 @@ use crate::js::JS_GetProperty;
 use crate::num::Finite;
 use crate::reflector::{DomObject, Reflector};
 use crate::root::{Dom, DomRoot};
-use crate::str::{ByteString, CodeUnits, DOMString, USVString};
+use crate::str::{BorrowedDOMString, ByteString, CodeUnits, DOMString, USVString, to_js_string};
 use crate::trace::RootedTraceableBox;
 use crate::utils::{DOMClass, DOMJSClass};
 
@@ -109,6 +110,25 @@ impl FromJSValConvertible for USVString {
         Ok(ConversionResult::Success(USVString(unsafe {
             jsstr_to_string(cx, jsstr)
         })))
+    }
+}
+
+/// <https://webidl.spec.whatwg.org/#js-DOMString>
+impl FromJSValConvertible for CodeUnits<Arc<[u16]>> {
+    type Config = StringificationBehavior;
+
+    fn from_jsval(
+        cx: &mut JSContext,
+        value: HandleValue,
+        null_behavior: StringificationBehavior,
+    ) -> Result<ConversionResult<Self>, ()> {
+        if null_behavior == StringificationBehavior::Empty && value.get().is_null() {
+            return Ok(ConversionResult::Success(CodeUnits(Arc::default())));
+        }
+        rooted!(&in(cx) let mut string = ptr::null_mut::<js::jsapi::JSString>());
+        to_js_string(cx, value, &mut string.handle_mut()).map_err(|_| ())?;
+        let name = BorrowedDOMString::from_js_string(string.handle());
+        Ok(ConversionResult::Success(CodeUnits(name.to_code_units(cx))))
     }
 }
 
