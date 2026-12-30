@@ -837,8 +837,8 @@ impl GStreamerPlayer {
         // Handle `media-info-updated` signal.
         let weak_inner = Arc::downgrade(inner);
         let observer = self.observer.clone();
-        signal_adapter.connect_media_info_updated(move |_, info| {
-            let Ok(metadata) = metadata_from_media_info(info) else {
+        signal_adapter.connect_media_info_updated(move |adapter, info| {
+            let Ok(mut metadata) = metadata_from_media_info(info) else {
                 return;
             };
 
@@ -846,6 +846,28 @@ impl GStreamerPlayer {
                 return;
             };
             let mut inner = inner_clone.lock().unwrap();
+
+            // On initial preroll GstPlay can publish media info before it queries
+            // playbin for the duration. Ask playbin once before exposing that snapshot.
+            // A failed query still allows unknown-length streams to start immediately.
+            if inner.last_metadata.is_none() &&
+                inner.stream_type == StreamType::Seekable &&
+                !metadata.is_live &&
+                metadata.duration.is_none()
+            {
+                // A synchronous pipeline query can call back into the player.
+                drop(inner);
+                metadata.duration = adapter
+                    .play()
+                    .pipeline()
+                    .query_duration::<gstreamer::ClockTime>()
+                    .map(|duration| time::Duration::from_nanos(duration.nseconds()));
+                inner = inner_clone.lock().unwrap();
+                if inner.last_metadata.is_some() {
+                    // A newer snapshot arrived while the lock was released.
+                    return;
+                }
+            }
 
             if inner.last_metadata.as_ref() == Some(&metadata) {
                 return;
