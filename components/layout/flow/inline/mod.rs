@@ -1766,7 +1766,7 @@ impl InlineFormattingContextLayout<'_> {
 
     fn defer_forced_line_break_at_character_offset(
         &mut self,
-        caret_placeholder: &Option<CaretPlaceholder>,
+        caret_placeholder: Option<CaretPlaceholder>,
     ) {
         // If the current portion of the unbreakable segment does not fit on the current line
         // we need to put it on a new line *before* actually triggering the hard line break.
@@ -1780,7 +1780,7 @@ impl InlineFormattingContextLayout<'_> {
 
         // Defer the actual line break until we've cleared all ending inline boxes.
         self.force_line_break_before_new_content = true;
-        self.caret_placeholder = caret_placeholder.clone();
+        self.caret_placeholder = caret_placeholder;
 
         // In quirks mode, the line-height isn't automatically added to the line. If we consider a
         // forced line break a kind of preserved white space, quirks mode requires that we add the

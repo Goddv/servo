@@ -11,6 +11,7 @@ use atomic_refcell::{AtomicRef, AtomicRefCell};
 use layout_api::LayoutDamage;
 use malloc_size_of_derive::MallocSizeOf;
 use servo_arc::Arc as ServoArc;
+use smallvec::SmallVec;
 use style::computed_values::position::T as Position;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
@@ -60,7 +61,8 @@ pub(crate) struct LayoutBoxBase {
     /// This is used as a heuristic to know when to perform parallel layout.
     subtree_size: AtomicUsize,
 
-    pub fragments: AtomicRefCell<Vec<Fragment>>,
+    /// Keep a single fragment inline. Wrapped boxes spill into a growable buffer.
+    pub fragments: AtomicRefCell<SmallVec<[Fragment; 1]>>,
     pub parent_box: Option<WeakLayoutBox>,
 }
 
@@ -123,7 +125,7 @@ impl LayoutBoxBase {
         result
     }
 
-    pub(crate) fn fragments(&self) -> AtomicRef<'_, Vec<Fragment>> {
+    pub(crate) fn fragments(&self) -> AtomicRef<'_, SmallVec<[Fragment; 1]>> {
         self.fragments.borrow()
     }
 
@@ -132,7 +134,7 @@ impl LayoutBoxBase {
     }
 
     pub(crate) fn set_fragment(&self, fragment: Fragment) {
-        *self.fragments.borrow_mut() = vec![fragment];
+        *self.fragments.borrow_mut() = SmallVec::from_buf([fragment]);
     }
 
     pub(crate) fn clear_fragments(&self) {

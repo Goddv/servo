@@ -340,7 +340,8 @@ pub(crate) struct CaretPlaceholder {
 #[derive(Debug, MallocSizeOf)]
 pub(crate) enum TextRunItem {
     /// A hard line break i.e. a "\n" as other types line breaks are normalized to "\n".
-    LineBreak(Option<CaretPlaceholder>),
+    /// Only the index after the newline varies. Reuse the owning run for the caret.
+    LineBreak(Utf32CodeUnits),
     /// A preserved tab character that should advance the line to a tab stop.
     Tab {
         bidi_level: Level,
@@ -468,8 +469,8 @@ pub(crate) struct TextRun {
 
     /// The [`TextRunItem`]s of this text run. This is produced by segmenting the incoming text
     /// by things such as font and script as well as separating out hard line breaks.
-    /// segments, and shaped.
-    pub items: Vec<TextRunItem>,
+    /// Most runs use a single font and script and fit inline.
+    pub items: SmallVec<[TextRunItem; 1]>,
 }
 
 impl TextRun {
@@ -539,7 +540,7 @@ impl TextRun {
         formatting_context_text: &str,
         bidi_levels: &BidiLevels,
         parent_style: &ServoArc<ComputedValues>,
-    ) -> Vec<TextRunItem> {
+    ) -> SmallVec<[TextRunItem; 1]> {
         let font_style = parent_style.clone_font();
         let language = font_style._x_lang.0.clone();
         let language_override = Some(font_style.font_language_override)
@@ -573,9 +574,9 @@ impl TextRun {
         let text_rendering = inherited_text_style.text_rendering;
 
         let mut current: Option<TextRunSegment> = None;
-        let mut results = Vec::new();
+        let mut results = SmallVec::new();
         let finish_current_segment =
-            |current: &mut Option<TextRunSegment>, results: &mut Vec<TextRunItem>| {
+            |current: &mut Option<TextRunSegment>, results: &mut SmallVec<[TextRunItem; 1]>| {
                 if let Some(current) = current.take() {
                     results.push(TextRunItem::TextSegment(Box::new(current)));
                 }
@@ -597,16 +598,9 @@ impl TextRun {
 
             if character == '\n' {
                 finish_current_segment(&mut current, &mut results);
-                let needs_caret_placeholder = self.run_data.needs_caret_placeholder;
-                results.push(TextRunItem::LineBreak(needs_caret_placeholder.then(|| {
-                    CaretPlaceholder {
-                        run_data: self.run_data.clone(),
-                        base_fragment_info: self.base_fragment_info,
-                        // The placeholder that is placed after a newline is for the index after that newline.
-                        // The newline itself is at the end of the previous line.
-                        character_index: Utf32CodeUnits((relative_character_index + 1) as u32),
-                    }
-                })));
+                results.push(TextRunItem::LineBreak(Utf32CodeUnits(
+                    (relative_character_index + 1) as u32,
+                )));
                 continue;
             }
 
@@ -744,8 +738,16 @@ impl TextRun {
                 // If this whitespace forces a line break, queue up a hard line break the next time we
                 // see any content. We don't line break immediately, because we'd like to finish processing
                 // any ongoing inline boxes before ending the line.
-                TextRunItem::LineBreak(caret_placeholder) => {
-                    ifc.defer_forced_line_break_at_character_offset(caret_placeholder);
+                TextRunItem::LineBreak(index) => {
+                    let caret = self
+                        .run_data
+                        .needs_caret_placeholder
+                        .then(|| CaretPlaceholder {
+                            run_data: self.run_data.clone(),
+                            base_fragment_info: self.base_fragment_info,
+                            character_index: *index,
+                        });
+                    ifc.defer_forced_line_break_at_character_offset(caret);
                 },
                 TextRunItem::Tab {
                     bidi_level,
