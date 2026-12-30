@@ -49,6 +49,7 @@ use crate::dom::bindings::codegen::Bindings::HTMLMediaElementBinding::{
 };
 use crate::dom::bindings::codegen::Bindings::MediaErrorBinding::MediaErrorConstants::*;
 use crate::dom::bindings::codegen::Bindings::MediaErrorBinding::MediaErrorMethods;
+use crate::dom::bindings::codegen::Bindings::MediaSourceBinding::MediaSourceMethods;
 use crate::dom::bindings::codegen::Bindings::NavigatorBinding::Navigator_Binding::NavigatorMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::TextTrackBinding::{
@@ -2776,11 +2777,20 @@ impl HTMLMediaElement {
         // in principle infinite), update the duration attribute to the value positive Infinity.
         // Note: The user agent will queue a media element task given the media element to fire an
         // event named durationchange at the element at this point.
-        self.duration.set(
-            metadata
-                .duration
-                .map_or(f64::INFINITY, |duration| duration.as_secs_f64()),
-        );
+        // The page can set a MediaSource duration before the player learns it.
+        // Consult the attached source only for a missing initial duration. Later
+        // changes still arrive through the player's duration notifications.
+        let duration = metadata
+            .duration
+            .map(|duration| duration.as_secs_f64())
+            .or_else(|| {
+                self.attached_media_source
+                    .get()
+                    .map(|source| source.Duration())
+                    .filter(|duration| duration.is_finite())
+            })
+            .unwrap_or(f64::INFINITY);
+        self.duration.set(duration);
         self.queue_media_element_task_to_fire_event(atom!("durationchange"));
 
         // Step 5. For video elements, set the videoWidth and videoHeight attributes, and queue a
