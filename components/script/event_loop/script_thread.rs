@@ -347,6 +347,9 @@ pub struct ScriptThread {
     #[no_trace]
     timer_scheduler: RefCell<TimerScheduler>,
 
+    /// Coalesce discarded top-level documents on this event loop.
+    collection_after_exit: Cell<bool>,
+
     /// A proxy to the `SystemFontService` to use for accessing system font lists.
     #[no_trace]
     system_font_service: Arc<SystemFontServiceProxy>,
@@ -1011,6 +1014,7 @@ impl ScriptThread {
                     background_hang_monitor,
                     closing,
                     timer_scheduler: Default::default(),
+                    collection_after_exit: Cell::new(false),
                     js_runtime: Rc::new(runtime),
                     mutation_observers: Default::default(),
                     system_font_service: SystemFontServiceProxy::new(&state.system_font_service),
@@ -3373,6 +3377,28 @@ impl ScriptThread {
         document.send_title_to_embedder();
     }
 
+    // SpiderMonkey's heap thresholds do not account for most of a document's
+    // native allocations. Once the exit task and its roots are gone, ask only
+    // this event loop to collect. A timer per batch bounds work on fast redirects
+    // and goes away with the script thread. No window is kept alive by the timer.
+    fn schedule_collection_after_exit(&self) {
+        if self.collection_after_exit.replace(true) {
+            return;
+        }
+        self.schedule_timer(TimerEventRequest {
+            duration: Duration::from_secs(2),
+            callback: Box::new(|| {
+                with_script_thread(|thread| {
+                    thread.collection_after_exit.set(false);
+                    let _ = thread
+                        .senders
+                        .constellation_sender
+                        .send(ScriptThreadMessage::TriggerGarbageCollection);
+                });
+            }),
+        });
+    }
+
     /// Handles a request to exit a pipeline and shut down layout.
     fn handle_exit_pipeline_msg(
         &self,
@@ -3387,6 +3413,10 @@ impl ScriptThread {
         // to prevent any further incoming networking messages from being handled.
         let document = self.documents.borrow_mut().remove(pipeline_id);
         if let Some(document) = document {
+            if document.window().is_top_level() {
+                self.schedule_collection_after_exit();
+            }
+
             // We should never have a pipeline that's still an incomplete load, but also has a Document.
             debug_assert!(
                 !self
