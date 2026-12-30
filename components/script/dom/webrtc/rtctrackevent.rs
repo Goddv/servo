@@ -2,8 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use crate::dom::bindings::frozenarray::CachedFrozenArray;
+use crate::dom::mediastream::MediaStream;
 use dom_struct::dom_struct;
-use js::rust::HandleObject;
+use js::rust::{HandleObject, MutableHandleValue};
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use stylo_atoms::Atom;
 
@@ -21,13 +23,17 @@ use crate::dom::window::Window;
 pub(crate) struct RTCTrackEvent {
     event: Event,
     track: Dom<MediaStreamTrack>,
+    streams: Vec<Dom<MediaStream>>,
+    frozen_streams: CachedFrozenArray,
 }
 
 impl RTCTrackEvent {
-    fn new_inherited(track: &MediaStreamTrack) -> RTCTrackEvent {
+    fn new_inherited(track: &MediaStreamTrack, streams: &[Dom<MediaStream>]) -> RTCTrackEvent {
         RTCTrackEvent {
             event: Event::new_inherited(),
             track: Dom::from_ref(track),
+            streams: streams.to_vec(),
+            frozen_streams: CachedFrozenArray::new(),
         }
     }
 
@@ -38,8 +44,18 @@ impl RTCTrackEvent {
         bubbles: bool,
         cancelable: bool,
         track: &MediaStreamTrack,
+        stream: &MediaStream,
     ) -> DomRoot<RTCTrackEvent> {
-        Self::new_with_proto(cx, window, None, type_, bubbles, cancelable, track)
+        Self::new_with_proto(
+            cx,
+            window,
+            None,
+            type_,
+            bubbles,
+            cancelable,
+            track,
+            &[Dom::from_ref(stream)],
+        )
     }
 
     fn new_with_proto(
@@ -50,10 +66,11 @@ impl RTCTrackEvent {
         bubbles: bool,
         cancelable: bool,
         track: &MediaStreamTrack,
+        streams: &[Dom<MediaStream>],
     ) -> DomRoot<RTCTrackEvent> {
         let trackevent = reflect_dom_object_with_proto(
             cx,
-            Box::new(RTCTrackEvent::new_inherited(track)),
+            Box::new(RTCTrackEvent::new_inherited(track, streams)),
             window,
             proto,
         );
@@ -82,10 +99,19 @@ impl RTCTrackEventMethods<crate::DomTypeHolder> for RTCTrackEvent {
             init.parent.bubbles,
             init.parent.cancelable,
             &init.track,
+            &init.streams,
         ))
     }
 
     /// <https://w3c.github.io/webrtc-pc/#dom-rtctrackevent-track>
+    fn Streams(&self, cx: &mut js::context::JSContext, retval: MutableHandleValue) {
+        self.frozen_streams.get_or_init(
+            cx,
+            || self.streams.iter().map(Dom::as_rooted).collect(),
+            retval,
+        );
+    }
+
     fn Track(&self) -> DomRoot<MediaStreamTrack> {
         DomRoot::from_ref(&*self.track)
     }

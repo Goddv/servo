@@ -14,6 +14,7 @@ use std::io::{Write, stderr, stdout};
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use accesskit::Action;
@@ -185,6 +186,7 @@ use crate::dom::performanceresourcetiming::InitiatorType;
 use crate::dom::promise::RootedPromise;
 use crate::dom::reporting::reportingendpoint::{ReportingEndpoint, SendReportsToEndpoints};
 use crate::dom::reporting::reportingobserver::ReportingObserver;
+use crate::dom::media::mediastreamtrack::MediaStreamTrack;
 use crate::dom::rtcpeerconnection::RTCPeerConnection;
 use crate::dom::scrolling_box::ScrollAxisState;
 use crate::dom::selection::Selection;
@@ -403,6 +405,10 @@ pub(crate) struct Window {
 
     /// Stop peer workers on teardown, without retaining closed peers.
     peer_connections: DOMTracker<RTCPeerConnection>,
+    capture_tracks: DOMTracker<MediaStreamTrack>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "shared cancellation flag"]
+    pending_capture: DomRefCell<Option<Arc<AtomicBool>>>,
 
     /// All the MediaQueryLists we need to update
     media_query_lists: DOMTracker<MediaQueryList>,
@@ -600,7 +606,55 @@ impl Window {
         self.peer_connections.track(peer);
     }
 
+    pub(crate) fn track_capture(&self, track: &MediaStreamTrack) {
+        self.capture_tracks.track(track);
+    }
+
+    pub(crate) fn capture_ended(&self, id: servo_media::streams::MediaStreamId) {
+        self.capture_tracks.for_each(|track| {
+            if track.id() == id {
+                track.end_by_browser();
+            }
+        });
+    }
+
+    pub(crate) fn capture_devices(&self) -> (bool, bool) {
+        use servo_media::streams::MediaStreamType;
+
+        let mut camera = false;
+        let mut microphone = false;
+        self.capture_tracks.for_each(|track| {
+            if !track.is_ended() {
+                match track.ty() {
+                    MediaStreamType::Video => camera = true,
+                    MediaStreamType::Audio => microphone = true,
+                }
+            }
+        });
+        (camera, microphone)
+    }
+
+    pub(crate) fn capture_cancellation(&self) -> Arc<AtomicBool> {
+        self.pending_capture
+            .borrow_mut()
+            .get_or_insert_with(Default::default)
+            .clone()
+    }
+
+    fn cancel_pending_capture(&self) {
+        if let Some(cancelled) = self.pending_capture.borrow_mut().take() {
+            cancelled.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn stop_capture(&self) {
+        self.cancel_pending_capture();
+        self.capture_tracks.for_each(|track| track.end_by_browser());
+    }
+
     fn clear_js_runtime_common(&self) {
+        self.cancel_pending_capture();
+        self.capture_tracks.for_each(|track| track.stop());
         self.peer_connections.for_each(|peer| peer.stop_on_discard());
         self.stop_geolocation_watches();
         self.as_global_scope()
@@ -3891,6 +3945,10 @@ impl Window {
     }
 
     pub(crate) fn suspend(&self, cx: &mut JSContext) {
+        // Navigation can keep an inactive document alive for history.
+        // Background tabs are throttled separately and keep their calls.
+        self.stop_capture();
+
         // Suspend timer events.
         self.as_global_scope().suspend();
 
@@ -4496,6 +4554,8 @@ impl Window {
             devtools_markers: Default::default(),
             error_reporter,
             peer_connections: DOMTracker::new(),
+            capture_tracks: DOMTracker::new(),
+            pending_capture: DomRefCell::new(None),
             media_query_lists: DOMTracker::new(),
             #[cfg(feature = "bluetooth")]
             test_runner: Default::default(),

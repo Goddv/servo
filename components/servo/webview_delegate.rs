@@ -1005,6 +1005,9 @@ pub trait WebViewDelegate {
     /// Notifies the embedder about media session events
     /// (i.e. when there is metadata for the active media session, playback state changes...).
     fn notify_media_session_event(&self, _webview: WebView, _event: MediaSessionEvent) {}
+
+    /// A local input track started or stopped in this WebView.
+    fn notify_capture_changed(&self, _webview: WebView) {}
     /// A notification that the [`WebView`] has entered or exited fullscreen mode. This is an
     /// opportunity for the embedder to transition the containing window into or out of fullscreen
     /// mode and to show or hide extra UI elements. Regardless of how the notification is handled,

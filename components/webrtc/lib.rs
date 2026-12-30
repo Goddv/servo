@@ -6,7 +6,7 @@ use servo_media_streams::registry::MediaStreamId;
 use servo_media_webrtc::datachannel::{DataChannelId, DataChannelInit, DataChannelMessage};
 use servo_media_webrtc::thread::InternalEvent;
 use servo_media_webrtc::{
-    BundlePolicy, IceCandidate, SdpType, SessionDescription, WebRtcController,
+    IceCandidate, IceConfig, SdpType, SessionDescription, WebRtcController,
     WebRtcControllerBackend, WebRtcDataChannelResult, WebRtcError, WebRtcResult, WebRtcSignaller,
 };
 
@@ -20,7 +20,7 @@ pub struct GenericWebRtcController {
 }
 
 impl WebRtcControllerBackend for GenericWebRtcController {
-    fn configure(&mut self, _: &str, _: BundlePolicy) -> WebRtcResult {
+    fn configure(&mut self, _: IceConfig) -> WebRtcResult {
         Ok(())
     }
 

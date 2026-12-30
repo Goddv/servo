@@ -189,7 +189,10 @@ impl AnalysisEngine {
     pub fn push(&mut self, mut block: Block) {
         debug_assert!(block.chan_count() == 1);
         self.advance();
-        if !block.is_silence() {
+        // The circular buffer may still hold samples from a stopped track.
+        if block.is_silence() {
+            self.curent_block_mut().fill(0.0);
+        } else {
             self.curent_block_mut().copy_from_slice(block.data_mut());
         }
         self.fft_computed = false;

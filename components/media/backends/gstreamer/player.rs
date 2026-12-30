@@ -144,6 +144,9 @@ struct PlayerInner {
     #[ignore_malloc_size_of = "External Type"]
     signal_adapter: gstreamer_play::PlaySignalAdapter,
     source: Option<PlayerSource>,
+    context: ClientContextId,
+    #[ignore_malloc_size_of = "External GStreamer pad probe"]
+    render_tap: Option<crate::echo_io::RenderTap>,
     #[ignore_malloc_size_of = "External Type"]
     video_sink: gstreamer_app::AppSink,
     input_size: u64,
@@ -214,6 +217,16 @@ impl PlayerInner {
         self.playback_rate.get()
     }
 
+    fn update_render_gain(&self) {
+        if let Some(tap) = &self.render_tap {
+            tap.set_gain(if self.muted.get() || self.paused.get() {
+                0.
+            } else {
+                self.volume.get()
+            });
+        }
+    }
+
     pub fn play(&mut self) -> Result<(), PlayerError> {
         if !self.paused.get() {
             return Ok(());
@@ -222,11 +235,13 @@ impl PlayerInner {
         self.at_end = false;
         self.paused.set(false);
         self.can_resume.set(false);
+        self.update_render_gain();
         self.player.play();
         Ok(())
     }
 
     pub fn stop(&mut self) -> Result<(), PlayerError> {
+        self.render_tap = None;
         self.player.stop();
         self.at_end = false;
         self.paused.set(true);
@@ -242,6 +257,7 @@ impl PlayerInner {
         }
 
         self.paused.set(true);
+        self.update_render_gain();
         // GstPlay already stopped at EOS. Pausing it now would seek to zero,
         // replacing the last frame and reporting a new position to the page.
         self.can_resume.set(!self.at_end);
@@ -306,6 +322,7 @@ impl PlayerInner {
         }
 
         self.muted.set(muted);
+        self.update_render_gain();
         self.player.set_mute(muted);
         Ok(())
     }
@@ -320,6 +337,7 @@ impl PlayerInner {
         }
 
         self.volume.set(volume);
+        self.update_render_gain();
         self.player.set_volume(volume);
         Ok(())
     }
@@ -402,7 +420,7 @@ impl PlayerInner {
             return Err(PlayerError::SetStreamFailed);
         };
 
-        let stream = get_stream(stream).expect("Media streams registry does not contain such ID");
+        let stream = get_stream(stream).ok_or(PlayerError::SetStreamFailed)?;
         let mut stream = stream.lock().unwrap();
         let Some(stream) = stream.as_mut_any().downcast_mut::<GStreamerMediaStream>() else {
             return Err(PlayerError::SetStreamFailed);
@@ -417,6 +435,10 @@ impl PlayerInner {
         playbin.set_base_time(*BACKEND_BASE_TIME);
         playbin.set_start_time(gstreamer::ClockTime::NONE);
         playbin.use_clock(Some(&clock));
+        if stream.remote_audio() && self.render_tap.is_none() {
+            self.render_tap = crate::echo_io::RenderTap::attach(&playbin, self.context);
+            self.update_render_gain();
+        }
         source
             .set_stream(stream, only_stream)
             .map_err(|_| PlayerError::SetStreamFailed)
@@ -764,6 +786,8 @@ impl GStreamerPlayer {
             signal_adapter: signal_adapter.clone(),
             source: None,
             video_sink,
+            context: self.context_id,
+            render_tap: None,
             input_size: 0,
             seekable: true,
             play_state: gstreamer_play::PlayState::Stopped,

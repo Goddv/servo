@@ -503,6 +503,8 @@ pub struct PipelineRect {
 /// Messages towards the embedder.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum EmbedderMsg {
+    /// A camera (true) or microphone (false) track started or stopped.
+    CaptureChanged(WebViewId, bool, bool),
     /// A status message to be displayed by the browser chrome.
     Status(WebViewId, Option<String>),
     /// Alerts the embedder that the current page has changed its title.

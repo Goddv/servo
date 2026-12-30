@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, sync_channel};
 
 use byte_slice_cast::*;
 use gstreamer::Fraction;
@@ -21,21 +21,32 @@ pub struct GStreamerAudioStreamReader {
 
 impl GStreamerAudioStreamReader {
     pub fn new(stream: MediaStreamId, sample_rate: f32) -> Result<Self, String> {
-        let (tx, rx) = channel();
-        let stream = get_stream(&stream).unwrap();
-        let mut stream = stream.lock().unwrap();
-        let g_stream = stream
-            .as_mut_any()
-            .downcast_mut::<GStreamerMediaStream>()
-            .unwrap();
-        let element = g_stream.src_element();
-        let pipeline = g_stream.pipeline_or_new();
-        drop(stream);
+        // Device callbacks arrive in bursts. Bound the backlog to 16 render
+        // quanta (43 ms at 48 kHz), including while the context is suspended.
+        let (tx, rx) = sync_channel(16);
+        let stream = get_stream(&stream).ok_or("Media stream ended")?;
+        let element = stream
+            .lock()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<GStreamerMediaStream>()
+            .and_then(GStreamerMediaStream::playback_source)
+            .ok_or("Media stream unavailable")?;
+        // Each reader owns its pipeline and mic subscription. Closing a
+        // context must not stop another reader, the preview or an RTP sender.
+        let pipeline = gstreamer::Pipeline::new();
+        pipeline.set_start_time(gstreamer::ClockTime::NONE);
+        pipeline.set_base_time(*super::BACKEND_BASE_TIME);
+        pipeline.use_clock(Some(&gstreamer::SystemClock::obtain()));
         let time_per_block = Fraction::new(FRAMES_PER_BLOCK_USIZE as i32, sample_rate as i32);
 
         // XXXManishearth this is only necessary because of an upstream
         // gstreamer bug. https://github.com/servo/media/pull/362#issuecomment-647947034
+        let resample = gstreamer::ElementFactory::make("audioresample")
+            .build()
+            .map_err(|error| format!("audioresample creation failed: {error:?}"))?;
         let caps = gstreamer_audio::AudioCapsBuilder::new()
+            .rate(sample_rate as i32)
             .layout(gstreamer_audio::AudioLayout::Interleaved)
             .build();
         let capsfilter0 = gstreamer::ElementFactory::make("capsfilter")
@@ -45,6 +56,7 @@ impl GStreamerAudioStreamReader {
 
         let split = gstreamer::ElementFactory::make("audiobuffersplit")
             .property("output-buffer-duration", time_per_block)
+            .property("strict-buffer-size", true)
             .build()
             .map_err(|error| format!("audiobuffersplit creation failed: {error:?}"))?;
         let convert = gstreamer::ElementFactory::make("audioconvert")
@@ -69,9 +81,17 @@ impl GStreamerAudioStreamReader {
             .dynamic_cast::<gstreamer_app::AppSink>()
             .unwrap();
 
-        let elements = [&element, &capsfilter0, &split, &convert, &capsfilter, &sink];
+        let elements = [
+            &element,
+            &resample,
+            &capsfilter0,
+            &split,
+            &convert,
+            &capsfilter,
+            &sink,
+        ];
         pipeline
-            .add_many(&elements[1..])
+            .add_many(elements)
             .map_err(|error| format!("pipeline adding failed: {error:?}"))?;
         gstreamer::Element::link_many(elements)
             .map_err(|error| format!("element linking failed: {error:?}"))?;
@@ -94,8 +114,7 @@ impl GStreamerAudioStreamReader {
                         .as_slice_of::<f32>()
                         .map_err(|_| gstreamer::FlowError::Error)?;
 
-                    let block = Block::for_vec(floatref.into());
-                    tx.send(block).map_err(|_| gstreamer::FlowError::Error)?;
+                    let _ = tx.try_send(Block::for_vec(floatref.into()));
                     Ok(gstreamer::FlowSuccess::Ok)
                 })
                 .build(),
@@ -106,14 +125,22 @@ impl GStreamerAudioStreamReader {
 
 impl AudioStreamReader for GStreamerAudioStreamReader {
     fn pull(&self) -> Block {
-        self.rx.recv().unwrap()
+        // Ended tracks output silence. Never hold the render thread
+        // (including context.close) waiting for a device callback.
+        self.rx.try_recv().unwrap_or_default()
     }
 
     fn start(&self) {
-        self.pipeline.set_state(gstreamer::State::Playing).unwrap();
+        let _ = self.pipeline.set_state(gstreamer::State::Playing);
     }
 
     fn stop(&self) {
-        self.pipeline.set_state(gstreamer::State::Null).unwrap();
+        let _ = self.pipeline.set_state(gstreamer::State::Null);
+    }
+}
+
+impl Drop for GStreamerAudioStreamReader {
+    fn drop(&mut self) {
+        self.stop();
     }
 }

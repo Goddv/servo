@@ -11,7 +11,7 @@ use servo_media_streams::MediaStreamType;
 
 use crate::datachannel::{DataChannelEvent, DataChannelId, DataChannelInit, DataChannelMessage};
 use crate::{
-    BundlePolicy, DescriptionType, IceCandidate, MediaStreamId, SdpType, SessionDescription,
+    DescriptionType, IceCandidate, IceConfig, MediaStreamId, SdpType, SessionDescription,
     WebRtcBackend, WebRtcControllerBackend, WebRtcSignaller,
 };
 
@@ -66,27 +66,17 @@ impl WebRtcController {
 
         t
     }
-    pub fn configure(&self, stun_server: String, policy: BundlePolicy) {
-        let _ = self
-            .sender
-            .send(RtcThreadEvent::ConfigureStun(stun_server, policy));
+    pub fn configure(&self, config: IceConfig) {
+        let _ = self.sender.send(RtcThreadEvent::Configure(config));
     }
-    pub fn set_remote_description(
-        &self,
-        desc: SessionDescription,
-        cb: Completion<()>,
-    ) {
+    pub fn set_remote_description(&self, desc: SessionDescription, cb: Completion<()>) {
         let pending = Pending(Some(cb));
         let _ = self.sender.send(RtcThreadEvent::SetRemoteDescription(
             desc,
             Box::new(move || pending.resolve(())),
         ));
     }
-    pub fn set_local_description(
-        &self,
-        desc: SessionDescription,
-        cb: Completion<()>,
-    ) {
+    pub fn set_local_description(&self, desc: SessionDescription, cb: Completion<()>) {
         let pending = Pending(Some(cb));
         let _ = self.sender.send(RtcThreadEvent::SetLocalDescription(
             desc,
@@ -98,15 +88,19 @@ impl WebRtcController {
     }
     pub fn create_offer(&self, cb: Completion<SessionDescription>) {
         let pending = Pending(Some(cb));
-        let _ = self.sender.send(RtcThreadEvent::CreateOffer(Box::new(move |desc| {
-            pending.resolve(desc);
-        })));
+        let _ = self
+            .sender
+            .send(RtcThreadEvent::CreateOffer(Box::new(move |desc| {
+                pending.resolve(desc);
+            })));
     }
     pub fn create_answer(&self, cb: Completion<SessionDescription>) {
         let pending = Pending(Some(cb));
-        let _ = self.sender.send(RtcThreadEvent::CreateAnswer(Box::new(move |desc| {
-            pending.resolve(desc);
-        })));
+        let _ = self
+            .sender
+            .send(RtcThreadEvent::CreateAnswer(Box::new(move |desc| {
+                pending.resolve(desc);
+            })));
     }
     pub fn add_stream(&self, stream: &MediaStreamId) {
         let _ = self.sender.send(RtcThreadEvent::AddStream(*stream));
@@ -138,7 +132,7 @@ impl WebRtcController {
 }
 
 pub enum RtcThreadEvent {
-    ConfigureStun(String, BundlePolicy),
+    Configure(IceConfig),
     SetRemoteDescription(SessionDescription, Box<dyn FnOnce() + Send + 'static>),
     SetLocalDescription(SessionDescription, Box<dyn FnOnce() + Send + 'static>),
     AddIceCandidate(IceCandidate),
@@ -171,6 +165,7 @@ pub enum InternalEvent {
     UpdateSignalingState,
     UpdateGatheringState,
     UpdateIceConnectionState,
+    UpdateConnectionState,
 }
 
 pub fn handle_rtc_event(
@@ -178,7 +173,14 @@ pub fn handle_rtc_event(
     event: RtcThreadEvent,
 ) -> bool {
     let result = match event {
-        RtcThreadEvent::ConfigureStun(server, policy) => controller.configure(&server, policy),
+        RtcThreadEvent::Configure(config) => {
+            if controller.configure(config).is_err() {
+                // A failed policy must never silently become an unrestricted connection.
+                controller.quit();
+                return false;
+            }
+            Ok(())
+        },
         RtcThreadEvent::SetRemoteDescription(desc, cb) => {
             controller.set_remote_description(desc, cb)
         },

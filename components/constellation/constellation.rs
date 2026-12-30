@@ -1544,6 +1544,11 @@ where
             EmbedderToConstellationMessage::SetWebViewHidden(webview_id, hidden) => {
                 self.set_webview_hidden(webview_id, hidden);
             },
+            EmbedderToConstellationMessage::StopCapture(id) => {
+                for event_loop in self.event_loops() {
+                    let _ = event_loop.send(ScriptThreadMessage::StopCapture(id));
+                }
+            },
             EmbedderToConstellationMessage::SetWebViewMuted(webview_id, muted) => {
                 if let Some(webview) = self.webviews.get_mut(&webview_id)
                     && webview.set_muted(muted)

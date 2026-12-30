@@ -4,21 +4,35 @@
 
 // https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack
 
+enum MediaStreamTrackState { "live", "ended" };
+
 [Exposed=Window]
 interface MediaStreamTrack : EventTarget {
     readonly        attribute DOMString kind;
     readonly        attribute DOMString id;
-    // readonly        attribute DOMString label;
-    //                 attribute boolean enabled;
-    // readonly        attribute boolean muted;
+    readonly        attribute DOMString label;
+                    attribute boolean enabled;
+    readonly        attribute boolean muted;
     //                 attribute EventHandler onmute;
     //                 attribute EventHandler onunmute;
-    // readonly        attribute MediaStreamTrackState readyState;
-    //                 attribute EventHandler onended;
+    readonly        attribute MediaStreamTrackState readyState;
+                    attribute EventHandler onended;
     MediaStreamTrack clone();
-    // void stop();
+    undefined stop();
     // MediaTrackCapabilities getCapabilities();
     // MediaTrackConstraints getConstraints();
-    // MediaTrackSettings getSettings();
+    MediaTrackSettings getSettings();
     // Promise<void> applyConstraints(optional MediaTrackConstraints constraints);
+};
+
+dictionary MediaTrackSettings {
+    unsigned long width;
+    unsigned long height;
+    double aspectRatio;
+    double frameRate;
+    unsigned long sampleRate;
+    boolean echoCancellation;
+    unsigned long sampleSize;
+    unsigned long channelCount;
+    DOMString deviceId;
 };

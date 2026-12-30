@@ -37,7 +37,7 @@ impl<T: Display> From<T> for WebRtcError {
 /// This trait is implemented by backends and should never be used directly by
 /// the client. Use WebRtcController instead
 pub trait WebRtcControllerBackend: Send {
-    fn configure(&mut self, stun_server: &str, policy: BundlePolicy) -> WebRtcResult;
+    fn configure(&mut self, config: IceConfig) -> WebRtcResult;
     fn set_remote_description(
         &mut self,
         _: SessionDescription,
@@ -80,6 +80,7 @@ pub trait WebRtcSignaller: Send {
     fn update_signaling_state(&self, _: SignalingState) {}
     fn update_gathering_state(&self, _: GatheringState) {}
     fn update_ice_connection_state(&self, _: IceConnectionState) {}
+    fn update_connection_state(&self, _: ConnectionState) {}
 
     fn on_data_channel_event(&self, _: DataChannelId, _: DataChannelEvent, _: &WebRtcController) {}
 }
@@ -149,6 +150,23 @@ pub struct IceCandidate {
     pub sdp_mline_index: u32,
     pub candidate: String,
     // XXXManishearth this is missing a bunch
+}
+
+/// Already validated by the DOM. Do not log the authenticated TURN URIs.
+pub struct IceConfig {
+    pub stun: Option<String>,
+    pub turn: Vec<String>,
+    pub relay_only: bool,
+    pub bundle: BundlePolicy,
+}
+
+pub enum ConnectionState {
+    New,
+    Connecting,
+    Connected,
+    Disconnected,
+    Failed,
+    Closed,
 }
 
 /// <https://developer.mozilla.org/en-US/docs/Web/API/RTCPeerConnection#RTCBundlePolicy_enum>

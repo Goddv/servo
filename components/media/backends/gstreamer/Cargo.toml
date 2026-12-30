@@ -45,6 +45,7 @@ servo-media-player = { workspace = true }
 servo-media-streams = { workspace = true }
 servo-media-traits = { workspace = true }
 servo-media-webrtc = { workspace = true }
+sonora = "0.3.0"
 url = { workspace = true }
 webrtc = { workspace = true }
 

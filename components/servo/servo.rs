@@ -772,6 +772,12 @@ impl ServoInner {
                         .request_permission(webview, permission_request);
                 }
             },
+            EmbedderMsg::CaptureChanged(id, video, started) => {
+                if let Some(webview) = self.get_webview_handle(id) {
+                    webview.update_capture(video, started);
+                    webview.delegate().notify_capture_changed(webview);
+                }
+            },
             EmbedderMsg::RequestPermission(
                 webview_id,
                 requested_feature,

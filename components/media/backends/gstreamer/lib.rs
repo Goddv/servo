@@ -7,6 +7,8 @@ pub mod audio_sink;
 pub mod audio_stream_reader;
 mod datachannel;
 mod device_monitor;
+mod echo;
+mod echo_io;
 pub mod media_capture;
 #[cfg(feature = "media-source")]
 mod media_source;
@@ -175,7 +177,7 @@ impl GStreamerBackend {
             .unwrap();
 
         Ok(Box::new(GStreamerBackend {
-            capture_mocking: AtomicBool::new(false),
+            capture_mocking: AtomicBool::new(std::env::var("HEION_TEST_CAPTURE").as_deref() == Ok("1")),
             instances,
             next_instance_id: AtomicUsize::new(0),
             backend_chan: Arc::new(Mutex::new(backend_chan)),
@@ -279,19 +281,19 @@ impl Backend for GStreamerBackend {
     }
 
     fn create_audioinput_stream(&self, set: MediaTrackConstraintSet) -> Option<MediaStreamId> {
-        if self.capture_mocking.load(Ordering::Acquire) {
-            // XXXManishearth we should caps filter this
-            return Some(self.create_audiostream());
-        }
-        media_capture::create_audioinput_stream(set)
+        media_capture::create_input_stream(
+            MediaStreamType::Audio,
+            set,
+            self.capture_mocking.load(Ordering::Acquire),
+        )
     }
 
     fn create_videoinput_stream(&self, set: MediaTrackConstraintSet) -> Option<MediaStreamId> {
-        if self.capture_mocking.load(Ordering::Acquire) {
-            // XXXManishearth we should caps filter this
-            return Some(self.create_videostream());
-        }
-        media_capture::create_videoinput_stream(set)
+        media_capture::create_input_stream(
+            MediaStreamType::Video,
+            set,
+            self.capture_mocking.load(Ordering::Acquire),
+        )
     }
 
     fn can_play_type(&self, media_type: &str) -> SupportsMediaType {

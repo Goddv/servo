@@ -2,14 +2,18 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::sync::{Arc, Mutex, Weak};
+
 use dom_struct::dom_struct;
 use js::rust::HandleObject;
 use script_bindings::cell::{DomRefCell, Ref};
 use script_bindings::reflector::reflect_dom_object_with_proto;
+use servo_media::player::{Player, PlayerError};
 use servo_media::streams::MediaStreamType;
 use servo_media::streams::registry::MediaStreamId;
 
 use crate::dom::bindings::codegen::Bindings::MediaStreamBinding::MediaStreamMethods;
+use crate::dom::bindings::codegen::Bindings::MediaStreamTrackBinding::MediaStreamTrackMethods;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
@@ -22,14 +26,23 @@ use crate::dom::window::Window;
 #[dom_struct]
 pub(crate) struct MediaStream {
     eventtarget: EventTarget,
+    #[no_trace]
+    id: MediaStreamId,
     tracks: DomRefCell<Vec<Dom<MediaStreamTrack>>>,
+    /// A player is specific to one HTMLMediaElement resource load. Do not
+    /// retain either the element or its old player when srcObject changes.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Weak references to external media players"]
+    players: DomRefCell<Vec<Weak<Mutex<dyn Player>>>>,
 }
 
 impl MediaStream {
     pub(crate) fn new_inherited() -> MediaStream {
         MediaStream {
             eventtarget: EventTarget::new_inherited(),
+            id: MediaStreamId::new(),
             tracks: DomRefCell::new(vec![]),
+            players: Default::default(),
         }
     }
 
@@ -64,8 +77,39 @@ impl MediaStream {
         Ref::map(self.tracks.borrow(), |tracks| &**tracks)
     }
 
+    pub(crate) fn attach_player(&self, player: &Arc<Mutex<dyn Player>>) -> Result<(), PlayerError> {
+        let tracks = self.tracks.borrow();
+        let mut live = tracks.iter().filter(|track| !track.is_ended()).peekable();
+        while let Some(track) = live.next() {
+            player
+                .lock()
+                .unwrap()
+                .set_stream(&track.id(), live.peek().is_none())?;
+        }
+        let weak = Arc::downgrade(player);
+        let mut players = self.players.borrow_mut();
+        players.retain(|entry| entry.strong_count() != 0 && !entry.ptr_eq(&weak));
+        players.push(weak);
+        Ok(())
+    }
+
     pub(crate) fn add_track(&self, track: &MediaStreamTrack) {
-        self.tracks.borrow_mut().push(Dom::from_ref(track))
+        self.tracks.borrow_mut().push(Dom::from_ref(track));
+        // WebRTC reports decoded audio and video independently. A page may
+        // assign srcObject on the first track event, or even before it.
+        // Add the late pad to the running player without restarting it.
+        if self.players.borrow().is_empty() || track.is_ended() {
+            return;
+        }
+        self.players.borrow_mut().retain(|entry| {
+            let Some(player) = entry.upgrade() else {
+                return false;
+            };
+            if let Err(error) = player.lock().unwrap().set_stream(&track.id(), true) {
+                log::warn!("Could not attach a new MediaStream track: {error:?}");
+            }
+            true
+        });
     }
 }
 
@@ -105,6 +149,16 @@ impl MediaStreamMethods<crate::DomTypeHolder> for MediaStream {
         Ok(new)
     }
 
+    /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-id>
+    fn Id(&self) -> DOMString {
+        self.id.id().to_string().into()
+    }
+
+    /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-active>
+    fn Active(&self) -> bool {
+        self.tracks.borrow().iter().any(|track| !track.is_ended())
+    }
+
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-gettracks>
     fn GetTracks(&self) -> Vec<DomRoot<MediaStreamTrack>> {
         self.tracks
@@ -139,7 +193,7 @@ impl MediaStreamMethods<crate::DomTypeHolder> for MediaStream {
         self.tracks
             .borrow()
             .iter()
-            .find(|x| x.id().id().to_string() == id)
+            .find(|x| x.Id() == id)
             .map(|x| DomRoot::from_ref(&**x))
     }
 
@@ -160,7 +214,11 @@ impl MediaStreamMethods<crate::DomTypeHolder> for MediaStream {
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-clone>
     fn Clone(&self, cx: &mut js::context::JSContext) -> DomRoot<MediaStream> {
-        self.clone_with_proto(cx, None)
+        let stream = Self::new(cx, &self.global());
+        for track in &*self.tracks.borrow() {
+            stream.add_track(&track.Clone(cx));
+        }
+        stream
     }
 }
 

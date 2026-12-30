@@ -10,21 +10,28 @@ use crate::dom::bindings::codegen::Bindings::RTCRtpSenderBinding::{
     RTCRtcpParameters, RTCRtpParameters, RTCRtpSendParameters, RTCRtpSenderMethods,
 };
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::mediastreamtrack::MediaStreamTrack;
 use crate::dom::{Promise, RootedPromise};
 
 #[dom_struct]
 pub(crate) struct RTCRtpSender {
     reflector_: Reflector,
+    track: MutNullableDom<MediaStreamTrack>,
 }
 
 impl RTCRtpSender {
     fn new_inherited() -> Self {
         Self {
             reflector_: Reflector::new(),
+            track: MutNullableDom::new(None),
         }
+    }
+
+    pub(crate) fn set_track(&self, track: &MediaStreamTrack) {
+        self.track.set(Some(track));
     }
 
     pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<Self> {
@@ -33,6 +40,10 @@ impl RTCRtpSender {
 }
 
 impl RTCRtpSenderMethods<crate::DomTypeHolder> for RTCRtpSender {
+    fn GetTrack(&self) -> Option<DomRoot<MediaStreamTrack>> {
+        self.track.get()
+    }
+
     /// <https://w3c.github.io/webrtc-pc/#dom-rtcrtpsender-getparameters>
     fn GetParameters(&self) -> RTCRtpSendParameters {
         RTCRtpSendParameters {

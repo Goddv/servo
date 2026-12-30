@@ -3,6 +3,7 @@
 [
 // gst-plugins-bad
 "gstwasapi",
+"gstmediafoundation",
 // gst-plugins-rs
 "gstdav1d",
 ]

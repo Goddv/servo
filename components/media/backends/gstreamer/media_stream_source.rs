@@ -13,7 +13,7 @@ use servo_media_player::PlayerError;
 use servo_media_streams::{MediaStream, MediaStreamType};
 use url::Url;
 
-use crate::media_stream::{GStreamerMediaStream, RTP_CAPS_OPUS, RTP_CAPS_VP8};
+use crate::media_stream::GStreamerMediaStream;
 
 // Implementation sub-module of the GObject
 mod imp {
@@ -25,7 +25,7 @@ mod imp {
             "audio_src",
             gstreamer::PadDirection::Src,
             gstreamer::PadPresence::Sometimes,
-            &RTP_CAPS_OPUS,
+            &gstreamer::Caps::builder("audio/x-raw").build(),
         )
         .expect("Could not create audio src pad template")
     });
@@ -35,16 +35,14 @@ mod imp {
             "video_src",
             gstreamer::PadDirection::Src,
             gstreamer::PadPresence::Sometimes,
-            &RTP_CAPS_VP8,
+            &gstreamer::Caps::builder("video/x-raw").build(),
         )
         .expect("Could not create video src pad template")
     });
 
     pub struct ServoMediaStreamSrc {
         cat: gstreamer::DebugCategory,
-        audio_proxysrc: gstreamer::Element,
         audio_srcpad: gstreamer::GhostPad,
-        video_proxysrc: gstreamer::Element,
         video_srcpad: gstreamer::GhostPad,
         flow_combiner: Arc<Mutex<UniqueFlowCombiner>>,
         has_audio_stream: Arc<AtomicBool>,
@@ -52,97 +50,75 @@ mod imp {
     }
 
     impl ServoMediaStreamSrc {
+        fn start_inputs(&self, bin: &gstreamer::Bin) -> Result<(), PlayerError> {
+            bin.no_more_pads();
+            for input in bin.children() {
+                if input.is_locked_state() {
+                    input.set_locked_state(false);
+                }
+            }
+            bin.sync_state_with_parent()
+                .and_then(|_| bin.sync_children_states())
+                .map_err(|_| PlayerError::SetStreamFailed)
+        }
+
         pub fn set_stream(
             &self,
             stream: &mut GStreamerMediaStream,
             src: &gstreamer::Element,
             only_stream: bool,
         ) -> Result<(), PlayerError> {
-            // XXXferjm the current design limits the number of streams to one
-            // per type. This fulfills the basic use case for WebRTC, but we should
-            // implement support for multiple streams per type at some point, which
-            // likely involves encoding and muxing all streams of the same type
-            // in a single stream.
-
-            gstreamer::log!(self.cat, "Setting stream");
-
-            // Append a proxysink to the media stream pipeline.
-            let pipeline = stream.pipeline_or_new();
-            let last_element = stream.encoded().map_err(|_| PlayerError::SetStreamFailed)?;
-            let sink = gstreamer::ElementFactory::make("proxysink")
-                .build()
-                .map_err(|_| PlayerError::SetStreamFailed)?;
-            pipeline
-                .add(&sink)
-                .map_err(|_| PlayerError::SetStreamFailed)?;
-            gstreamer::Element::link_many(&[&last_element, &sink][..])
-                .map_err(|_| PlayerError::SetStreamFailed)?;
-
-            // Create the appropriate proxysrc depending on the stream type
-            // and connect the media stream proxysink to it.
-            self.setup_proxy_src(stream.ty(), &sink, src, only_stream);
-
-            sink.sync_state_with_parent()
-                .map_err(|_| PlayerError::SetStreamFailed)?;
-            pipeline
-                .set_state(gstreamer::State::Playing)
-                .map_err(|_| PlayerError::SetStreamFailed)?;
-
-            Ok(())
-        }
-
-        fn setup_proxy_src(
-            &self,
-            stream_type: MediaStreamType,
-            sink: &gstreamer::Element,
-            src: &gstreamer::Element,
-            only_stream: bool,
-        ) {
-            let (proxysrc, src_pad, no_more_pads) = match stream_type {
-                MediaStreamType::Audio => {
-                    self.has_audio_stream.store(true, Ordering::Relaxed);
-                    (
-                        &self.audio_proxysrc,
-                        &self.audio_srcpad,
-                        self.has_video_stream.load(Ordering::Relaxed),
-                    )
-                },
-                MediaStreamType::Video => {
-                    self.has_video_stream.store(true, Ordering::Relaxed);
-                    (
-                        &self.video_proxysrc,
-                        &self.video_srcpad,
-                        self.has_audio_stream.load(Ordering::Relaxed),
-                    )
-                },
+            // One active input per kind, even if a page supplies more
+            // tracks. Reusing the same ghost pad twice would panic in Gst.
+            let (src_pad, present, other) = match stream.ty() {
+                MediaStreamType::Audio => (
+                    &self.audio_srcpad,
+                    &self.has_audio_stream,
+                    &self.has_video_stream,
+                ),
+                MediaStreamType::Video => (
+                    &self.video_srcpad,
+                    &self.has_video_stream,
+                    &self.has_audio_stream,
+                ),
             };
-            proxysrc.set_property("proxysink", sink);
-
-            // Add proxysrc to bin
-            let bin = src.downcast_ref::<gstreamer::Bin>().unwrap();
-            bin.add(proxysrc)
-                .expect("Could not add proxysrc element to bin");
-
-            let target_pad = proxysrc
-                .static_pad("src")
-                .expect("Could not get proxysrc's static src pad");
-            src_pad
-                .set_target(Some(&target_pad))
-                .expect("Could not set target pad");
-
-            src.add_pad(src_pad)
-                .expect("Could not add source pad to media stream src");
-            src.set_element_flags(gstreamer::ElementFlags::SOURCE);
-
-            let proxy_pad = src_pad.internal().unwrap();
-            src_pad.set_active(true).expect("Could not active pad");
-            self.flow_combiner.lock().unwrap().add_pad(&proxy_pad);
-
-            src.sync_state_with_parent().unwrap();
-
-            if no_more_pads || only_stream {
-                src.no_more_pads();
+            let bin = src
+                .downcast_ref::<gstreamer::Bin>()
+                .ok_or(PlayerError::SetStreamFailed)?;
+            if present.load(Ordering::Acquire) {
+                if only_stream {
+                    self.start_inputs(bin)?;
+                }
+                return Ok(());
             }
+
+            gstreamer::log!(self.cat, "Setting raw stream");
+            let input = stream
+                .playback_source()
+                .ok_or(PlayerError::SetStreamFailed)?;
+            let target = input
+                .static_pad("src")
+                .ok_or(PlayerError::SetStreamFailed)?;
+            // A local preview can have both tracks already. Stop playbin
+            // from prerolling just the first one while we add the other.
+            input.set_locked_state(true);
+            bin.add(&input).map_err(|_| PlayerError::SetStreamFailed)?;
+            src_pad
+                .set_target(Some(&target))
+                .map_err(|_| PlayerError::SetStreamFailed)?;
+            src_pad
+                .set_active(true)
+                .map_err(|_| PlayerError::SetStreamFailed)?;
+            src.add_pad(src_pad)
+                .map_err(|_| PlayerError::SetStreamFailed)?;
+            src.set_element_flags(gstreamer::ElementFlags::SOURCE);
+            let proxy_pad = src_pad.internal().ok_or(PlayerError::SetStreamFailed)?;
+            self.flow_combiner.lock().unwrap().add_pad(&proxy_pad);
+            present.store(true, Ordering::Release);
+            if other.load(Ordering::Acquire) || only_stream {
+                self.start_inputs(bin)?;
+            }
+            Ok(())
         }
     }
 
@@ -166,7 +142,7 @@ mod imp {
             ) -> gstreamer::GhostPad {
                 gstreamer::GhostPad::builder_from_template(pad_template)
                     .name(name)
-                    .chain_function({
+                    .proxy_pad_chain_function({
                         move |pad, parent, buffer| {
                             let chain_result =
                                 gstreamer::ProxyPad::chain_default(pad, parent, buffer);
@@ -183,18 +159,12 @@ mod imp {
                     .build()
             }
 
-            let audio_proxysrc = gstreamer::ElementFactory::make("proxysrc")
-                .build()
-                .expect("Could not create proxysrc element");
             let audio_srcpad = create_ghost_pad_with_template(
                 "audio_src",
                 &AUDIO_SRC_PAD_TEMPLATE,
                 flow_combiner.clone(),
             );
 
-            let video_proxysrc = gstreamer::ElementFactory::make("proxysrc")
-                .build()
-                .expect("Could not create proxysrc element");
             let video_srcpad = create_ghost_pad_with_template(
                 "video_src",
                 &VIDEO_SRC_PAD_TEMPLATE,
@@ -207,9 +177,7 @@ mod imp {
                     gstreamer::DebugColorFlags::empty(),
                     Some("Servo media stream source"),
                 ),
-                audio_proxysrc,
                 audio_srcpad,
-                video_proxysrc,
                 video_srcpad,
                 flow_combiner,
                 has_video_stream: Arc::new(AtomicBool::new(false)),
@@ -298,8 +266,8 @@ mod imp {
         }
 
         fn set_uri(&self, uri: &str) -> Result<(), glib::Error> {
-            if let Ok(uri) = Url::parse(uri) &&
-                uri.scheme() == "mediastream"
+            if let Ok(uri) = Url::parse(uri)
+                && uri.scheme() == "mediastream"
             {
                 return Ok(());
             }

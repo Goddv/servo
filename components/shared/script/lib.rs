@@ -189,6 +189,8 @@ pub enum ScriptThreadMessage {
     Resize(PipelineId, ViewportDetails, WindowSizeType),
     /// Inform the ScriptThread that some aspect of the WebViewState has changed.
     UpdateWebViewState(WebViewState),
+    /// End all local capture tracks, including in child frames.
+    StopCapture(WebViewId),
     /// Notifies script that window has been resized but to not take immediate action.
     ResizeInactive(PipelineId, ViewportDetails),
     /// Window switched from fullscreen mode.

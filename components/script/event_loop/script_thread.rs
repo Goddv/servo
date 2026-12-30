@@ -1869,6 +1869,13 @@ impl ScriptThread {
             ScriptThreadMessage::ResizeInactive(id, new_size) => {
                 self.handle_resize_inactive_msg(id, new_size)
             },
+            ScriptThreadMessage::StopCapture(id) => {
+                for (_, document) in self.documents.borrow().iter() {
+                    if document.webview_id() == id {
+                        document.window().stop_capture();
+                    }
+                }
+            },
             ScriptThreadMessage::UpdateWebViewState(state) => {
                 self.handle_update_webview_state(cx, state);
             },

@@ -15,6 +15,7 @@ use servo_media_streams::registry::{
 use servo_media_streams::{MediaOutput, MediaSocket, MediaStream, MediaStreamType};
 
 use super::BACKEND_BASE_TIME;
+use super::media_capture::CaptureTrack;
 
 pub static RTP_CAPS_OPUS: LazyLock<gstreamer::Caps> = LazyLock::new(|| {
     gstreamer::Caps::builder("application/x-rtp")
@@ -35,6 +36,8 @@ pub struct GStreamerMediaStream {
     type_: MediaStreamType,
     elements: Vec<gstreamer::Element>,
     pipeline: Option<gstreamer::Pipeline>,
+    capture: Option<CaptureTrack>,
+    remote: bool,
 }
 
 impl MediaStream for GStreamerMediaStream {
@@ -50,6 +53,33 @@ impl MediaStream for GStreamerMediaStream {
         self.id = Some(id);
     }
 
+    fn clone_capture(&self) -> Option<MediaStreamId> {
+        Some(Self::create_capture(
+            self.type_,
+            self.capture.as_ref()?.fork(),
+        ))
+    }
+
+    fn capture_settings(&self) -> Option<servo_media_streams::capture::CaptureSettings> {
+        self.capture.as_ref()?.settings()
+    }
+
+    fn on_capture_ended(&mut self, callback: Box<dyn FnOnce() + Send>) {
+        if let Some(track) = &self.capture {
+            track.on_ended(callback);
+        }
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        if let Some(track) = &self.capture {
+            track.set_enabled(enabled);
+        }
+    }
+
+    fn ended(&self) -> bool {
+        self.capture.as_ref().is_some_and(CaptureTrack::ended)
+    }
+
     fn ty(&self) -> MediaStreamType {
         self.type_
     }
@@ -62,7 +92,15 @@ impl GStreamerMediaStream {
             type_,
             elements,
             pipeline: None,
+            capture: None,
+            remote: false,
         }
+    }
+
+    pub(crate) fn create_capture(ty: MediaStreamType, track: CaptureTrack) -> MediaStreamId {
+        let mut stream = Self::new(ty, vec![track.subscribe()]);
+        stream.capture = Some(track);
+        register_stream(Arc::new(Mutex::new(stream)))
     }
 
     pub fn caps(&self) -> &gstreamer::Caps {
@@ -127,14 +165,67 @@ impl GStreamerMediaStream {
         Self::create_video_from(videotestsrc)
     }
 
+    pub(crate) fn create_remote(ty: MediaStreamType, source: gstreamer::Element) -> MediaStreamId {
+        let mut stream = Self::new(ty, vec![source]);
+        stream.remote = true;
+        register_stream(Arc::new(Mutex::new(stream)))
+    }
+
+    pub(crate) fn remote_audio(&self) -> bool {
+        self.remote && self.type_ == MediaStreamType::Audio
+    }
+
+    /// Local previews get their own subscriber. Incoming WebRTC tracks
+    /// already start with decoded samples and need no further codecs.
+    pub(crate) fn playback_source(&self) -> Option<gstreamer::Element> {
+        if let Some(track) = &self.capture {
+            // The outer Servo source is live. GstPlay initially pauses it
+            // until a first sample supplies metadata, so its *inner* appsrc
+            // must allow preroll while PAUSED. WebRTC remains live.
+            let source = track.subscribe();
+            source.set_property("is-live", false);
+            return Some(source);
+        }
+        self.elements
+            .first()
+            .filter(|source| source.parent().is_none())
+            .cloned()
+    }
+
+    /// Local tracks fan out into their own consumer in every sending
+    /// pipeline. A preview must not take ownership of the sender's source.
+    pub fn encoded_for(
+        &mut self,
+        pipeline: &gstreamer::Pipeline,
+    ) -> Result<gstreamer::Element, BoolError> {
+        if let Some(track) = &self.capture {
+            let source = track.subscribe();
+            pipeline.add(&source)?;
+            let encoded = self.encode(pipeline, &source)?;
+            source.sync_state_with_parent()?;
+            return Ok(encoded);
+        }
+        if self.pipeline.is_some() || self.elements.iter().any(|e| e.parent().is_some()) {
+            return Err(glib::bool_error!("This media stream is already attached"));
+        }
+        self.attach_to_pipeline(pipeline);
+        self.encoded()
+    }
+
     /// Attaches encoding adapters to the stream, returning the source element when successful.
     pub fn encoded(&mut self) -> Result<gstreamer::Element, BoolError> {
         let pipeline = self
             .pipeline
             .as_ref()
             .expect("GStreamerMediaStream::encoded() should not be called without a pipeline");
-        let src = self.src_element();
+        self.encode(pipeline, &self.src_element())
+    }
 
+    fn encode(
+        &self,
+        pipeline: &gstreamer::Pipeline,
+        src: &gstreamer::Element,
+    ) -> Result<gstreamer::Element, BoolError> {
         let capsfilter = gstreamer::ElementFactory::make("capsfilter")
             .property("caps", self.caps())
             .build()?;
@@ -142,19 +233,19 @@ impl GStreamerMediaStream {
             MediaStreamType::Video => {
                 let vp8enc = gstreamer::ElementFactory::make("vp8enc")
                     .property("deadline", 1i64)
-                    .property("error-resilient", "default")
+                    .property_from_str("error-resilient", "default")
                     .property("cpu-used", -16i32)
                     .property("lag-in-frames", 0i32)
                     .build()?;
 
                 let rtpvp8pay = gstreamer::ElementFactory::make("rtpvp8pay")
-                    .property("picture-id-mode", "15-bit")
+                    .property_from_str("picture-id-mode", "15-bit")
                     .property("mtu", 1200u32)
                     .build()?;
                 let queue2 = gstreamer::ElementFactory::make("queue").build()?;
 
                 pipeline.add_many([&vp8enc, &rtpvp8pay, &queue2, &capsfilter])?;
-                gstreamer::Element::link_many([&src, &vp8enc, &rtpvp8pay, &queue2, &capsfilter])?;
+                gstreamer::Element::link_many([src, &vp8enc, &rtpvp8pay, &queue2, &capsfilter])?;
                 vp8enc.sync_state_with_parent()?;
                 rtpvp8pay.sync_state_with_parent()?;
                 queue2.sync_state_with_parent()?;
@@ -162,16 +253,21 @@ impl GStreamerMediaStream {
                 Ok(capsfilter)
             },
             MediaStreamType::Audio => {
+                // A site may capture at 44.1 kHz, which Opus cannot encode.
+                // Negotiate on the sender branch so the preview and Web Audio
+                // still receive the rate reported by getSettings().
+                let resample = gstreamer::ElementFactory::make("audioresample").build()?;
                 let opusenc = gstreamer::ElementFactory::make("opusenc").build()?;
                 let rtpopuspay = gstreamer::ElementFactory::make("rtpopuspay")
                     .property("mtu", 1200u32)
                     .build()?;
                 let queue3 = gstreamer::ElementFactory::make("queue").build()?;
-                pipeline.add_many([&opusenc, &rtpopuspay, &queue3, &capsfilter])?;
-                gstreamer::Element::link_many([&src, &opusenc, &rtpopuspay, &queue3, &capsfilter])?;
-                opusenc.sync_state_with_parent()?;
-                rtpopuspay.sync_state_with_parent()?;
-                queue3.sync_state_with_parent()?;
+                let chain = [&resample, &opusenc, &rtpopuspay, &queue3, &capsfilter];
+                pipeline.add_many(chain)?;
+                gstreamer::Element::link_many(std::iter::once(src).chain(chain))?;
+                for element in chain.into_iter().rev() {
+                    element.sync_state_with_parent()?;
+                }
                 Ok(capsfilter)
             },
         }
@@ -234,6 +330,11 @@ impl GStreamerMediaStream {
 
 impl Drop for GStreamerMediaStream {
     fn drop(&mut self) {
+        if self.capture.is_some()
+            && let Some(pipeline) = &self.pipeline
+        {
+            let _ = pipeline.set_state(gstreamer::State::Null);
+        }
         if let Some(ref id) = self.id {
             unregister_stream(id);
         }
@@ -247,7 +348,9 @@ pub struct MediaSink {
 
 impl MediaOutput for MediaSink {
     fn add_stream(&mut self, stream: &MediaStreamId) {
-        let stream = get_stream(stream).expect("Media streams registry does not contain such ID");
+        let Some(stream) = get_stream(stream) else {
+            return;
+        };
         {
             let mut stream = stream.lock().unwrap();
             let stream = stream

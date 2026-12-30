@@ -7,6 +7,9 @@
 "gstnice",
 // gst-plugins-base
 "gstapp",
+"gstaudiotestsrc",
+"gstvideotestsrc",
+"gstvideorate",
 "gstaudioconvert",
 "gstaudioresample",
 "gstgio",

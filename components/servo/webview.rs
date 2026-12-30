@@ -148,6 +148,7 @@ pub(crate) struct WebViewInner {
     back_forward_list_index: usize,
     /// The current opened context menu.
     open_context_menu: Cell<Option<EmbedderControlId>>,
+    capture_counts: [usize; 2],
 }
 
 impl Drop for WebViewInner {
@@ -200,6 +201,7 @@ impl WebView {
             back_forward_list_index: 0,
             user_content_manager: builder.user_content_manager.clone(),
             open_context_menu: Default::default(),
+            capture_counts: [0; 2],
         })));
 
         let viewport_details = webview.viewport_details();
@@ -583,6 +585,27 @@ impl WebView {
             .paint()
             .hide_webview(self.id())
             .expect("BUG: invalid WebView instance");
+    }
+
+    /// Camera and microphone use, including cloned tracks and child frames.
+    pub fn capture_devices(&self) -> (bool, bool) {
+        let [camera, microphone] = self.inner().capture_counts;
+        (camera != 0, microphone != 0)
+    }
+
+    pub(crate) fn update_capture(&self, video: bool, started: bool) {
+        let count = &mut self.inner_mut().capture_counts[usize::from(!video)];
+        *count = if started {
+            count.saturating_add(1)
+        } else {
+            count.saturating_sub(1)
+        };
+    }
+
+    /// End active camera and microphone tracks without changing saved grants.
+    pub fn stop_capture(&self) {
+        self.servo().constellation_proxy()
+            .send(EmbedderToConstellationMessage::StopCapture(self.id()))
     }
 
     /// Silence or restore audio output from this WebView, including child frames.

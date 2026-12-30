@@ -20,9 +20,9 @@ use servo_media::ServoMedia;
 use servo_media::streams::MediaStreamType;
 use servo_media::streams::registry::MediaStreamId;
 use servo_media::webrtc::{
-    DataChannelEvent, DataChannelId, DataChannelInit, DataChannelState, GatheringState,
-    IceCandidate, IceConnectionState, SdpType, SessionDescription, SignalingState,
-    WebRtcController, WebRtcSignaller,
+    BundlePolicy, ConnectionState, DataChannelEvent, DataChannelId, DataChannelInit,
+    DataChannelState, GatheringState, IceCandidate, IceConfig, IceConnectionState, SdpType,
+    SessionDescription, SignalingState, WebRtcController, WebRtcSignaller,
 };
 use servo_url::ServoUrl;
 
@@ -30,10 +30,11 @@ use crate::conversions::Convert;
 use crate::dom::bindings::codegen::Bindings::RTCDataChannelBinding::RTCDataChannelInit;
 use crate::dom::bindings::codegen::Bindings::RTCIceCandidateBinding::RTCIceCandidateInit;
 use crate::dom::bindings::codegen::Bindings::RTCPeerConnectionBinding::{
-    RTCAnswerOptions, RTCConfiguration, RTCIceConnectionState, RTCIceGatheringState,
-    RTCOfferOptions, RTCPeerConnectionMethods, RTCPeerConnectionState, RTCRtpTransceiverInit,
-    RTCSignalingState,
+    RTCAnswerOptions, RTCBundlePolicy, RTCConfiguration, RTCIceConnectionState,
+    RTCIceGatheringState, RTCIceTransportPolicy, RTCOfferOptions, RTCPeerConnectionMethods,
+    RTCPeerConnectionState, RTCRtpTransceiverInit, RTCSignalingState,
 };
+use crate::dom::bindings::codegen::Bindings::RTCRtpSenderBinding::RTCRtpSenderMethods;
 use crate::dom::bindings::codegen::Bindings::RTCSessionDescriptionBinding::{
     RTCSdpType, RTCSessionDescriptionInit,
 };
@@ -55,6 +56,7 @@ use crate::dom::rtcdatachannel::RTCDataChannel;
 use crate::dom::rtcdatachannelevent::RTCDataChannelEvent;
 use crate::dom::rtcicecandidate::RTCIceCandidate;
 use crate::dom::rtcpeerconnectioniceevent::RTCPeerConnectionIceEvent;
+use crate::dom::rtcrtpsender::RTCRtpSender;
 use crate::dom::rtcrtptransceiver::RTCRtpTransceiver;
 use crate::dom::rtcsessiondescription::RTCSessionDescription;
 use crate::dom::rtctrackevent::RTCTrackEvent;
@@ -72,6 +74,7 @@ pub(crate) struct RTCPeerConnection {
     configuration: DomRefCell<Option<RTCConfiguration>>,
     /// <https://w3c.github.io/webrtc-pc/#dfn-isclosed>
     is_closed: Cell<bool>,
+    ice_started: Cell<bool>,
     /// <https://w3c.github.io/webrtc-pc/#dfn-operations>
     operations: DomRefCell<VecDeque<ChainedOperation>>,
     /// <https://w3c.github.io/webrtc-pc/#dfn-updatenegotiationneededflagonemptychain>
@@ -102,6 +105,8 @@ pub(crate) struct RTCPeerConnection {
     offer_answer_generation: Cell<u32>,
     offer_promises: DomRefCell<Vec<TracedPromise>>,
     answer_promises: DomRefCell<Vec<TracedPromise>>,
+    senders: DomRefCell<Vec<Dom<RTCRtpSender>>>,
+    remote_stream: MutNullableDom<MediaStream>,
     data_channels: DomRefCell<FxHashMap<DataChannelId, Dom<RTCDataChannel>>>,
 }
 
@@ -135,6 +140,26 @@ impl WebRtcSignaller for RTCSignaller {
                 let this = this.root();
                 this.update_gathering_state(cx, state);
             }));
+    }
+
+    fn update_connection_state(&self, state: ConnectionState) {
+        let this = self.trusted.clone();
+        self.task_source.queue(task!(update_connection_state: move |cx| {
+            let this = this.root();
+            let state = match state {
+                ConnectionState::New => RTCPeerConnectionState::New,
+                ConnectionState::Connecting => RTCPeerConnectionState::Connecting,
+                ConnectionState::Connected => RTCPeerConnectionState::Connected,
+                ConnectionState::Failed => RTCPeerConnectionState::Failed,
+                ConnectionState::Disconnected => RTCPeerConnectionState::Disconnected,
+                ConnectionState::Closed => RTCPeerConnectionState::Closed,
+            };
+            if !this.is_closed.get() && this.connection_state.replace(state) != state {
+                let event = Event::new(cx, &this.global(), stylo_atoms::Atom::from("connectionstatechange"),
+                    EventBubbles::DoesNotBubble, EventCancelable::NotCancelable);
+                event.fire(cx, this.upcast());
+            }
+        }));
     }
 
     fn update_ice_connection_state(&self, state: IceConnectionState) {
@@ -192,6 +217,7 @@ impl RTCPeerConnection {
             controller: DomRefCell::new(None),
             configuration: DomRefCell::new(None),
             is_closed: Cell::new(false),
+            ice_started: Cell::new(false),
             operations: DomRefCell::new(VecDeque::new()),
             update_negotiation_needed_flag_on_empty_chain: Cell::new(false),
             last_created_offer: DomRefCell::new(TracedDOMString::default()),
@@ -207,6 +233,8 @@ impl RTCPeerConnection {
             offer_answer_generation: Cell::new(0),
             offer_promises: DomRefCell::new(vec![]),
             answer_promises: DomRefCell::new(vec![]),
+            senders: DomRefCell::new(vec![]),
+            remote_stream: MutNullableDom::new(None),
             data_channels: DomRefCell::new(FxHashMap::default()),
         }
     }
@@ -313,8 +341,8 @@ impl RTCPeerConnection {
         // NOTE: The operation moved into [[Operations]] in Step 5. To execute it, we retrieve it
         // back from [[Operations]].
         let operations = self.operations.borrow();
-        if operations.len() == 1 &&
-            let Some(operation) = operations.front().map(|operation| operation.root())
+        if operations.len() == 1
+            && let Some(operation) = operations.front().map(|operation| operation.root())
         {
             operation.execute(cx);
         }
@@ -393,8 +421,8 @@ impl RTCPeerConnection {
             }
 
             // Step 6.3. If urls is empty, throw a "SyntaxError" DOMException.
-            if let USVStringOrUSVStringSequence::USVStringSequence(urls) = urls &&
-                urls.is_empty()
+            if let USVStringOrUSVStringSequence::USVStringSequence(urls) = urls
+                && urls.is_empty()
             {
                 return Err(Error::Syntax(Some(
                     "An ICE server has an empty url list".into(),
@@ -422,30 +450,70 @@ impl RTCPeerConnection {
             }
         }
 
-        // TODO:
-        // Step 7. Set the ICE Agent's ICE transports setting to the value of
-        // configuration.iceTransportPolicy. As defined in [RFC9429] (section 4.1.18.), if the new
-        // ICE transports setting changes the existing setting, no action will be taken until the
-        // next gathering phase. If a script wants this to happen immediately, it should do an ICE
-        // restart.
-        //
-        // Step 8. Set the ICE Agent's prefetched ICE candidate pool size as defined in [RFC9429]
-        // (section 3.5.4. and section 4.1.1.) to the value of configuration.iceCandidatePoolSize.
-        // If the new ICE candidate pool size changes the existing setting, this may result in
-        // immediate gathering of new pooled candidates, or discarding of existing pooled
-        // candidates, as defined in [RFC9429] (section 4.1.18.).
-        //
-        // Step 9. Set the ICE Agent's ICE servers list to iceServers.
-        // As defined in [RFC9429] (section 4.1.18.), if a new list of servers replaces the ICE
-        // Agent's existing ICE servers list, no action will be taken until the next gathering
-        // phase. If a script wants this to happen immediately, it should do an ICE restart.
-        // However, if the ICE candidate pool has a nonzero size, any existing pooled candidates
-        // will be discarded, and new candidates will be gathered from the new servers.
-
+        // A running agent cannot safely replace its relay policy or forget
+        // old TURN credentials without an ICE restart.
+        if self.ice_started.get() {
+            return Err(Error::InvalidModification(Some(
+                "ICE gathering already started".into(),
+            )));
+        }
         // Step 10. Store configuration in the [[Configuration]] internal slot.
         *self.configuration.safe_borrow_mut(cx.no_gc()) = Some(configuration);
 
         Ok(())
+    }
+
+    /// Queue the validated configuration before the first negotiation.
+    /// No server is contacted merely because a page constructed a peer.
+    fn configure_ice(&self) {
+        if self.ice_started.replace(true) {
+            return;
+        }
+        let config = self.GetConfiguration();
+        let mut ice = IceConfig {
+            relay_only: config.iceTransportPolicy == RTCIceTransportPolicy::Relay,
+            bundle: match config.bundlePolicy {
+                RTCBundlePolicy::Balanced => BundlePolicy::Balanced,
+                RTCBundlePolicy::Max_bundle => BundlePolicy::MaxBundle,
+                RTCBundlePolicy::Max_compat => BundlePolicy::MaxCompat,
+            },
+            stun: None,
+            turn: vec![],
+        };
+        if self.global().is_secure_context() {
+            for server in &config.iceServers {
+                let USVStringOrUSVStringSequence::USVStringSequence(urls) = &server.urls else {
+                    continue;
+                };
+                for url in urls {
+                    let Some((scheme, endpoint)) = url.split_once(':') else {
+                        continue;
+                    };
+                    match scheme.to_ascii_lowercase().as_str() {
+                        "stun" if ice.stun.is_none() => {
+                            ice.stun = Some(format!("stun://{endpoint}"));
+                        },
+                        scheme @ ("turn" | "turns") if ice.turn.len() < 16 => {
+                            use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+                            let (Some(user), Some(password)) =
+                                (&server.username, &server.credential)
+                            else {
+                                continue;
+                            };
+                            ice.turn.push(format!(
+                                "{scheme}://{}:{}@{endpoint}",
+                                utf8_percent_encode(&user.str(), NON_ALPHANUMERIC),
+                                utf8_percent_encode(&password.str(), NON_ALPHANUMERIC)
+                            ));
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        if let Some(controller) = self.controller.borrow().as_ref() {
+            controller.configure(ice);
+        }
     }
 
     pub(crate) fn get_webrtc_controller(&self) -> &DomRefCell<Option<WebRtcController>> {
@@ -502,6 +570,10 @@ impl RTCPeerConnection {
             return;
         }
         let track = MediaStreamTrack::new(cx, &self.global(), id, ty);
+        let stream = self
+            .remote_stream
+            .or_init(|| MediaStream::new(cx, &self.global()));
+        stream.add_track(&track);
         let event = RTCTrackEvent::new(
             cx,
             self.global().as_window(),
@@ -509,6 +581,7 @@ impl RTCPeerConnection {
             false,
             false,
             &track,
+            &stream,
         );
         event.upcast::<Event>().fire(cx, self.upcast());
     }
@@ -1023,6 +1096,14 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         candidate: &RTCIceCandidateInit,
     ) -> RootedPromise {
         let p = Promise::new_in_realm(current_realm);
+        if self.is_closed.get() {
+            p.reject_error(current_realm, Error::InvalidState(None));
+            return p;
+        }
+        if candidate.candidate.is_empty() {
+            p.resolve_native(current_realm, &());
+            return p;
+        }
         if candidate.sdpMid.is_none() && candidate.sdpMLineIndex.is_none() {
             p.reject_error(
                 current_realm,
@@ -1071,6 +1152,7 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
 
         // Step 3. Return the result of chaining the result of creating an offer with connection to
         // connection's operations chain.
+        self.configure_ice();
         self.chain_operation(cx, Operation::CreateOffer)
     }
 
@@ -1088,6 +1170,7 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
 
         // Step 3. Return the result of chaining the result of creating an answer with connection to
         // connection's operations chain.
+        self.configure_ice();
         self.chain_operation(cx, Operation::CreateAnswer)
     }
 
@@ -1103,6 +1186,7 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
             return p;
         }
         let this = Trusted::new(self);
+        self.configure_ice();
         let desc: SessionDescription = desc.convert();
         let trusted_promise = TrustedPromise::from(&p);
         let task_source = self
@@ -1178,6 +1262,7 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
             return p;
         }
         let this = Trusted::new(self);
+        self.configure_ice();
         let desc: SessionDescription = desc.convert();
         let trusted_promise = TrustedPromise::from(&p);
         let task_source = self
@@ -1242,14 +1327,44 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
     }
 
     /// <https://w3c.github.io/webrtc-pc/#legacy-interface-extensions>
-    fn AddStream(&self, stream: &MediaStream) {
+    fn AddStream(&self, cx: &mut JSContext, stream: &MediaStream) {
         for track in &*stream.get_tracks() {
-            self.controller
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .add_stream(&track.id());
+            let _ = self.AddTrack(cx, track, &[stream]);
         }
+    }
+
+    fn AddTrack(
+        &self,
+        cx: &mut JSContext,
+        track: &MediaStreamTrack,
+        _streams: &[&MediaStream],
+    ) -> Fallible<DomRoot<RTCRtpSender>> {
+        if self.is_closed.get() || track.is_ended() {
+            return Err(Error::InvalidState(None));
+        }
+        if self
+            .senders
+            .borrow()
+            .iter()
+            .any(|sender| sender.GetTrack().as_deref() == Some(track))
+        {
+            return Err(Error::InvalidAccess(None));
+        }
+        let sender = RTCRtpSender::new(cx, &self.global());
+        sender.set_track(track);
+        self.senders
+            .safe_borrow_mut(cx.no_gc())
+            .push(Dom::from_ref(&*sender));
+        self.controller
+            .borrow()
+            .as_ref()
+            .ok_or(Error::InvalidState(None))?
+            .add_stream(&track.id());
+        Ok(sender)
+    }
+
+    fn GetSenders(&self) -> Vec<DomRoot<RTCRtpSender>> {
+        self.senders.borrow().iter().map(Dom::as_rooted).collect()
     }
 
     /// <https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-icegatheringstate>
@@ -1333,7 +1448,9 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         self.ice_connection_state.set(RTCIceConnectionState::Closed);
 
         // Step 11
-        // (no current support for connection state)
+        self.connection_state.set(RTCPeerConnectionState::Closed);
+        self.senders.safe_borrow_mut(cx.no_gc()).clear();
+        self.remote_stream.set(None);
     }
 
     // <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-onnegotiationneeded>
@@ -1687,7 +1804,11 @@ fn validate_ice_server_url(
     // Step 3. If parsedURL's scheme is not implemented by the user agent, then throw a
     // NotSupportedError.
     //
-    // NOTE: Support all of "stun", "stuns", "tunr" and "turns".
+    if parsed_url.scheme() == "stuns" {
+        return Err(Error::NotSupported(Some(
+            "Secure STUN is unavailable".into(),
+        )));
+    }
 
     // Step 4. Let hostAndPortURL be result of parsing the concatenation of "https://" and
     // parsedURL's path.
@@ -1712,10 +1833,10 @@ fn validate_ice_server_url(
     // to rule out this case.
     //
     // See: https://searchfox.org/firefox-main/rev/cd555a874a30a49ae70d549ccda5f7b3766184b0/dom/media/webrtc/common/IceServerParser.cpp#133-150
-    if host_and_port_url.path() != "/" ||
-        parsed_url.path().contains('\\') ||
-        !host_and_port_url.username().is_empty() ||
-        host_and_port_url.password().is_some()
+    if host_and_port_url.path() != "/"
+        || parsed_url.path().contains('\\')
+        || !host_and_port_url.username().is_empty()
+        || host_and_port_url.password().is_some()
     {
         return Err(Error::Syntax(Some(
             "The hostAndPortURL's path, username, or password is non-null".into(),
@@ -1744,10 +1865,10 @@ fn validate_ice_server_url(
     // NOTE: precis_profiles::OpaqueString assumes the input is a password and thus reject an empty
     // string. We should add an extra condition `username.is_empty()` to allow an empty string for
     // username.
-    if matches!(parsed_url.scheme(), "turn" | "turns") &&
-        (username.is_none_or(|username| {
-            username.len() > 509 ||
-                !(OpaqueString::enforce(username).is_ok() || username.is_empty())
+    if matches!(parsed_url.scheme(), "turn" | "turns")
+        && (username.is_none_or(|username| {
+            username.len() > 509
+                || !(OpaqueString::enforce(username).is_ok() || username.is_empty())
         }) || credential.is_none_or(|credential| !OpaqueString::enforce(credential).is_ok()))
     {
         return Err(Error::InvalidAccess(Some(

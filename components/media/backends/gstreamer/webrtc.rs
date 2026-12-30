@@ -3,19 +3,21 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::{cmp, mem};
 
 use glib;
 use glib::prelude::*;
 use gstreamer;
 use gstreamer::prelude::*;
+use gstreamer_app::{AppSink, AppSinkCallbacks, AppSrc};
 use gstreamer_sdp;
 use gstreamer_webrtc;
 use log::warn;
 use servo_media_streams::MediaStreamType;
-use servo_media_streams::registry::{MediaStreamId, get_stream};
+use servo_media_streams::registry::{MediaStreamId, get_stream, unregister_stream};
 use servo_media_webrtc::datachannel::DataChannelId;
 use servo_media_webrtc::thread::InternalEvent;
 use servo_media_webrtc::{WebRtcController as WebRtcThread, *};
@@ -37,7 +39,161 @@ pub struct MLineInfo {
     payload: i32,
 }
 
+#[derive(Clone, Copy)]
+struct CandidatePolicy {
+    local: bool,
+    relay_only: bool,
+}
+
+impl CandidatePolicy {
+    /// Never publish interface addresses. A relay or server-reflexive
+    /// candidate can also carry a host address as its related endpoint.
+    fn filter(self, candidate: &str) -> Option<String> {
+        let mut fields: Vec<_> = candidate.split_ascii_whitespace().collect();
+        if fields.len() < 8 || fields[6] != "typ" || !fields[0].starts_with("candidate:") {
+            return None;
+        }
+        let address = fields[4].parse::<std::net::IpAddr>().ok()?;
+        match fields[7] {
+            "host" if self.local && address.is_loopback() => {},
+            "relay" if !self.local => {},
+            "srflx" if !self.local && !self.relay_only && public_endpoint(address) => {},
+            _ => return None,
+        }
+        for pair in fields[8..].chunks_exact_mut(2) {
+            match pair[0] {
+                "raddr" => pair[1] = if address.is_ipv4() { "0.0.0.0" } else { "::" },
+                "rport" => pair[1] = "0",
+                _ => {},
+            }
+        }
+        Some(fields.join(" "))
+    }
+}
+
+fn public_endpoint(address: std::net::IpAddr) -> bool {
+    match address.to_canonical() {
+        std::net::IpAddr::V4(ip) => {
+            !ip.is_private()
+                && !ip.is_link_local()
+                && !ip.is_loopback()
+                && !ip.is_multicast()
+                && !ip.is_documentation()
+                && !matches!(
+                    ip.octets(),
+                    [0 | 224..=255, ..] | [100, 64..=127, ..] | [198, 18..=19, ..]
+                )
+        },
+        std::net::IpAddr::V6(ip) => (ip.segments()[0] & 0xe000) == 0x2000,
+    }
+}
+
+// libnice enumerates every interface when given an empty address list.
+// Ask the OS for one default source per family before gathering instead.
+// UDP connect selects a route without sending a datagram. The destinations
+// are documentation addresses, independent of the site's ICE servers.
+fn route_source(destination: IpAddr) -> Option<IpAddr> {
+    let source = if destination.is_ipv4() {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    };
+    let socket = UdpSocket::bind((source, 0)).ok()?;
+    socket.connect((destination, 3478)).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+}
+
+fn ice_sources(config: &IceConfig, route: impl Fn(IpAddr) -> Option<IpAddr>) -> Vec<IpAddr> {
+    let mut local = vec![];
+    for server in config.stun.iter().chain(&config.turn) {
+        let host = url::Url::parse(server).ok();
+        let address = match host.as_ref().and_then(url::Url::host_str) {
+            Some("127.0.0.1" | "localhost") => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Some("[::1]") => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            _ => {
+                return [
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                    IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+                ]
+                .into_iter()
+                .filter_map(route)
+                .collect();
+            },
+        };
+        if !local.contains(&address) {
+            local.push(address);
+        }
+    }
+    if local.is_empty() {
+        local.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+    local
+}
+
+#[cfg(test)]
+mod ice_tests {
+    use super::*;
+
+    #[test]
+    fn loopback_never_asks_for_an_external_route() {
+        let mut config = IceConfig {
+            stun: None,
+            turn: vec![],
+            relay_only: false,
+            bundle: BundlePolicy::MaxBundle,
+        };
+        let local = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        assert_eq!(ice_sources(&config, |_| unreachable!()), local);
+        config.turn.push("turn://test:pass@127.0.0.1:3478".into());
+        config.relay_only = true;
+        assert_eq!(ice_sources(&config, |_| unreachable!()), local);
+    }
+
+    #[test]
+    fn external_ice_uses_only_available_default_routes() {
+        let mut config = IceConfig {
+            stun: Some("stun://server.example".into()),
+            turn: vec![],
+            relay_only: false,
+            bundle: BundlePolicy::MaxBundle,
+        };
+        let v4 = "192.0.2.2".parse::<IpAddr>().unwrap();
+        let v6 = "2001:db8::2".parse::<IpAddr>().unwrap();
+        assert!(ice_sources(&config, |_| None).is_empty());
+        assert_eq!(ice_sources(&config, |ip| ip.is_ipv4().then_some(v4)), [v4]);
+        assert_eq!(ice_sources(&config, |ip| ip.is_ipv6().then_some(v6)), [v6]);
+        config.stun = None;
+        config.turn.push("turn://test:pass@127.0.0.1:3478".into());
+        config.turn.push("turns://test:pass@server.example".into());
+        config.relay_only = true;
+        assert_eq!(
+            ice_sources(&config, |ip| Some(if ip.is_ipv4() { v4 } else { v6 })),
+            [v4, v6]
+        );
+    }
+}
+
+// Own each registry entry as soon as the decoder creates it. A hang-up can
+// discard a queued OnAddStream event before the signalling thread sees it.
+struct RemoteTrack {
+    id: MediaStreamId,
+    source: AppSrc,
+}
+
+impl Drop for RemoteTrack {
+    fn drop(&mut self) {
+        // Setting the decoder to NULL does not send EOS to a separate player
+        // that still has the track attached.
+        let _ = self.source.end_of_stream();
+        unregister_stream(&self.id);
+    }
+}
+
+type RemoteTracks = Mutex<Vec<RemoteTrack>>;
+
 pub struct GStreamerWebRtcController {
+    ice: Option<CandidatePolicy>,
     webrtc: gstreamer::Element,
     pipeline: gstreamer::Pipeline,
     /// We can't trigger a negotiation-needed event until we have streams, or otherwise
@@ -50,6 +206,7 @@ pub struct GStreamerWebRtcController {
     /// All the streams that are actually connected to the webrtcbin (i.e., their presence has already
     /// been negotiated)
     streams: Vec<MediaStreamId>,
+    receivers: Arc<RemoteTracks>,
     /// Disconnected streams that are waiting to be linked. Streams are
     /// only linked when:
     ///
@@ -72,11 +229,6 @@ pub struct GStreamerWebRtcController {
     /// Streams need to be connected to the relevant sink pad, and we figure this out
     /// by keeping track of the caps of each m-line in the SDP.
     remote_mline_info: Vec<MLineInfo>,
-    /// Temporary storage for remote_mline_info until the remote description is applied
-    ///
-    /// Without this, a unluckily timed call to link_stream() may happen before the webrtcbin
-    /// knows the remote description, but while we _think_ it does
-    pending_remote_mline_info: Vec<MLineInfo>,
     /// In case we get multiple remote offers, this lets us keep track of which is the newest
     remote_offer_generation: u32,
     _main_loop: glib::MainLoop,
@@ -142,15 +294,14 @@ impl WebRtcControllerBackend for GStreamerWebRtcController {
     }
 
     fn add_stream(&mut self, stream_id: &MediaStreamId) -> WebRtcResult {
-        let stream =
-            get_stream(stream_id).expect("Media streams registry does not contain such ID");
+        let stream = get_stream(stream_id).ok_or("Media stream ended")?;
         let mut stream = stream.lock().unwrap();
         let stream = stream
             .as_mut_any()
             .downcast_mut::<GStreamerMediaStream>()
             .ok_or("Does not currently support non-gstreamer streams")?;
         self.link_stream(stream_id, stream, false)?;
-        if self.delayed_negotiation && (self.streams.len() > 1 || self.pending_streams.len() > 1) {
+        if self.delayed_negotiation {
             self.delayed_negotiation = false;
             self.signaller.on_negotiation_needed(&self.thread);
         }
@@ -182,19 +333,62 @@ impl WebRtcControllerBackend for GStreamerWebRtcController {
         Ok(())
     }
 
-    fn configure(&mut self, stun_server: &str, policy: BundlePolicy) -> WebRtcResult {
+    fn configure(&mut self, config: IceConfig) -> WebRtcResult {
+        let local = !config.relay_only && config.turn.is_empty() && config.stun.is_none();
+        if self.webrtc.find_property("ice-agent").is_none() {
+            return Err("Missing ICE agent".into());
+        }
+        let agent = self
+            .webrtc
+            .property::<Option<glib::Object>>("ice-agent")
+            .ok_or("Missing ICE agent")?;
+        if agent.find_property("ice-tcp").is_none() {
+            return Err("Cannot restrict ICE transports".into());
+        }
+        agent.set_property("ice-tcp", false);
+        let sources = ice_sources(&config, route_source);
+        if sources.is_empty()
+            || glib::subclass::SignalId::lookup("add-local-ip-address", agent.type_()).is_none()
+        {
+            return Err("Cannot restrict ICE to a local route".into());
+        }
+        for source in sources {
+            if !agent.emit_by_name::<bool>("add-local-ip-address", &[&source.to_string()]) {
+                return Err("Cannot bind ICE to the selected route".into());
+            }
+        }
+        if config.relay_only {
+            self.webrtc
+                .set_property_from_str("ice-transport-policy", "relay");
+        } else if let Some(server) = config.stun {
+            self.webrtc.set_property("stun-server", server);
+        }
+        for uri in config.turn {
+            if !self.webrtc.emit_by_name::<bool>("add-turn-server", &[&uri]) {
+                return Err("Cannot set TURN server".into());
+            }
+        }
+        // webrtcbin has no implementation of balanced. Prefer one transport
+        // for the camera, microphone and data channels when bundling.
+        let bundle = match config.bundle {
+            BundlePolicy::Balanced => BundlePolicy::MaxBundle,
+            policy => policy,
+        };
         self.webrtc
-            .set_property_from_str("stun-server", stun_server);
-        self.webrtc
-            .set_property_from_str("bundle-policy", policy.as_str());
+            .set_property_from_str("bundle-policy", bundle.as_str());
+        self.ice = Some(CandidatePolicy {
+            local,
+            relay_only: config.relay_only,
+        });
         Ok(())
     }
 
     fn internal_event(&mut self, e: thread::InternalEvent) -> WebRtcResult {
         match e {
             InternalEvent::OnNegotiationNeeded => {
-                if self.streams.is_empty() && self.pending_streams.is_empty() &&
-                    self.data_channels.lock().unwrap().is_empty()
+                if self.streams.is_empty()
+                    && self.pending_streams.is_empty()
+                    && self.data_channels.lock().unwrap().is_empty()
                 {
                     // we have no streams
 
@@ -205,8 +399,14 @@ impl WebRtcControllerBackend for GStreamerWebRtcController {
                     self.signaller.on_negotiation_needed(&self.thread);
                 }
             },
-            InternalEvent::OnIceCandidate(candidate) => {
-                self.signaller.on_ice_candidate(&self.thread, candidate);
+            InternalEvent::OnIceCandidate(mut candidate) => {
+                if let Some(value) = self
+                    .ice
+                    .and_then(|policy| policy.filter(&candidate.candidate))
+                {
+                    candidate.candidate = value;
+                    self.signaller.on_ice_candidate(&self.thread, candidate);
+                }
             },
             InternalEvent::OnAddStream(stream, ty) => {
                 self.pipeline.set_state(gstreamer::State::Playing)?;
@@ -226,15 +426,10 @@ impl WebRtcControllerBackend for GStreamerWebRtcController {
                     .on_data_channel_event(channel_id, event, &self.thread);
             },
             InternalEvent::DescriptionAdded(cb, description_type, ty, remote_offer_generation) => {
-                if description_type == DescriptionType::Remote &&
-                    ty == SdpType::Offer &&
-                    remote_offer_generation == self.remote_offer_generation
+                if description_type == DescriptionType::Remote
+                    && ty == SdpType::Offer
+                    && remote_offer_generation == self.remote_offer_generation
                 {
-                    mem::swap(
-                        &mut self.pending_remote_mline_info,
-                        &mut self.remote_mline_info,
-                    );
-                    self.pending_remote_mline_info.clear();
                     self.flush_pending_streams(false)?;
                 }
                 self.pipeline.set_state(gstreamer::State::Playing)?;
@@ -279,6 +474,20 @@ impl WebRtcControllerBackend for GStreamerWebRtcController {
                 };
                 self.signaller.update_gathering_state(state);
             },
+            InternalEvent::UpdateConnectionState => {
+                use gstreamer_webrtc::WebRTCPeerConnectionState as State;
+                self.signaller.update_connection_state(
+                    match self.webrtc.property::<State>("connection-state") {
+                        State::New => ConnectionState::New,
+                        State::Connecting => ConnectionState::Connecting,
+                        State::Connected => ConnectionState::Connected,
+                        State::Disconnected => ConnectionState::Disconnected,
+                        State::Failed => ConnectionState::Failed,
+                        State::Closed => ConnectionState::Closed,
+                        _ => return Ok(()),
+                    },
+                );
+            },
             InternalEvent::UpdateIceConnectionState => {
                 use gstreamer_webrtc::WebRTCICEConnectionState::*;
                 let val = self
@@ -307,7 +516,6 @@ impl WebRtcControllerBackend for GStreamerWebRtcController {
 
     fn quit(&mut self) {
         self.signaller.close();
-
         if let Err(error) = self.pipeline.set_state(gstreamer::State::Null) {
             warn!("Could not stop WebRTC pipeline: {error:?}");
         }
@@ -350,7 +558,12 @@ impl GStreamerWebRtcController {
         let sdp = gstreamer_sdp::SDPMessage::parse_buffer(desc.sdp.as_bytes())?;
         if description_type == DescriptionType::Remote {
             self.remote_offer_generation += 1;
-            self.store_remote_mline_info(&sdp);
+            if desc.type_ == SdpType::Offer {
+                self.store_remote_mline_info(&sdp);
+                // Reserve sending pads before webrtcbin makes the offered
+                // transceivers receive-only. An answer cannot reverse that.
+                self.flush_pending_streams(false)?;
+            }
         }
         let answer = gstreamer_webrtc::WebRTCSessionDescription::new(ty, sdp);
         let thread = self.thread.clone();
@@ -362,7 +575,7 @@ impl GStreamerWebRtcController {
                 _ => {},
             }
             // remote_offer_generation here ensures that DescriptionAdded doesn't
-            // flush pending_remote_mline_info for stale remote offer callbacks
+            // connect new tracks for stale remote offer callbacks
             thread.internal_event(InternalEvent::DescriptionAdded(
                 cb,
                 description_type,
@@ -375,7 +588,7 @@ impl GStreamerWebRtcController {
     }
 
     fn store_remote_mline_info(&mut self, sdp: &gstreamer_sdp::SDPMessage) {
-        self.pending_remote_mline_info.clear();
+        self.remote_mline_info.clear();
         for media in sdp.medias() {
             let mut caps = gstreamer::Caps::new_empty();
             let caps_mut = caps.get_mut().expect("Fresh caps should be uniquely owned");
@@ -388,9 +601,24 @@ impl GStreamerWebRtcController {
                         continue;
                     };
                     if let Some(format_caps) = media.caps_from_media(pt) {
+                        // Select the negotiated PT for our encoder, not the
+                        // first offered codec (often H.264, AV1 or RED).
+                        let Some(name) = format_caps
+                            .structure(0)
+                            .and_then(|caps| caps.get::<String>("encoding-name").ok())
+                        else {
+                            continue;
+                        };
+                        if !matches!(
+                            (media.media(), name.as_str()),
+                            (Some("audio"), "OPUS") | (Some("video"), "VP8")
+                        ) {
+                            continue;
+                        }
                         caps_mut.append(format_caps);
                         payload.get_or_insert(pt);
                         self.pt_counter = cmp::max(self.pt_counter, pt + 1);
+                        break;
                     }
                 }
             }
@@ -404,7 +632,7 @@ impl GStreamerWebRtcController {
             // This info is not current until the promise from set-remote-description is resolved,
             // to avoid any races where we attempt to link streams before the promise resolves we
             // queue this up in a pending buffer
-            self.pending_remote_mline_info.push(MLineInfo {
+            self.remote_mline_info.push(MLineInfo {
                 caps,
                 // XXXManishearth in the (yet unsupported) case of dynamic stream addition and renegotiation
                 // this will need to be checked against the current set of streams
@@ -457,8 +685,7 @@ impl GStreamerWebRtcController {
                 }
                 self.request_pad_counter = idx + 1;
             }
-            stream.attach_to_pipeline(&self.pipeline);
-            let element = stream.encoded().map_err(|_| {
+            let element = stream.encoded_for(&self.pipeline).map_err(|_| {
                 WebRtcError::Backend(String::from("Failed to attach encoding adapters to stream"))
             })?;
             self.remote_mline_info[idx].is_used = true;
@@ -472,8 +699,7 @@ impl GStreamerWebRtcController {
             src.link(&sink)?;
             self.streams.push(*stream_id);
         } else if request_new_pads {
-            stream.attach_to_pipeline(&self.pipeline);
-            let element = stream.encoded().map_err(|_| {
+            let element = stream.encoded_for(&self.pipeline).map_err(|_| {
                 WebRtcError::Backend(String::from("Failed to attach encoding adapters to stream"))
             })?;
             let caps = stream.caps_with_payload(self.pt_counter);
@@ -497,8 +723,7 @@ impl GStreamerWebRtcController {
     fn flush_pending_streams(&mut self, request_new_pads: bool) -> WebRtcResult {
         let pending_streams = std::mem::take(&mut self.pending_streams);
         for stream_id in pending_streams {
-            let stream =
-                get_stream(&stream_id).expect("Media streams registry does not contain such ID");
+            let stream = get_stream(&stream_id).ok_or("Media stream ended")?;
             let mut stream = stream.lock().unwrap();
             let stream = stream
                 .as_mut_any()
@@ -526,13 +751,14 @@ impl GStreamerWebRtcController {
 
         let thread = Arc::new(Mutex::new(self.thread.clone()));
         self.webrtc.connect_pad_added({
+            let receivers = Arc::downgrade(&self.receivers);
             let pipeline_weak = self.pipeline.downgrade();
             move |_element, pad| {
                 let Some(pipe) = pipeline_weak.upgrade() else {
                     warn!("Pipeline already deallocated");
                     return;
                 };
-                process_new_stream(pad, &pipe, thread.clone());
+                process_new_stream(pad, &pipe, thread.clone(), receivers.clone());
             }
         });
 
@@ -555,6 +781,15 @@ impl GStreamerWebRtcController {
                     .lock()
                     .unwrap()
                     .internal_event(InternalEvent::UpdateSignalingState);
+                None
+            });
+        let thread = Mutex::new(self.thread.clone());
+        self.webrtc
+            .connect("notify::connection-state", false, move |_| {
+                thread
+                    .lock()
+                    .unwrap()
+                    .internal_event(InternalEvent::UpdateConnectionState);
                 None
             });
         let thread = Mutex::new(self.thread.clone());
@@ -603,7 +838,10 @@ impl GStreamerWebRtcController {
                     id,
                     DataChannelEvent::NewChannel(options),
                 ));
-                channels.insert(id, GStreamerWebRtcDataChannel::attach(&id, channel, &thread_));
+                channels.insert(
+                    id,
+                    GStreamerWebRtcDataChannel::attach(&id, channel, &thread_),
+                );
                 None
             });
 
@@ -625,32 +863,15 @@ pub fn construct(
         .name("sendrecv")
         .build()
         .map_err(|error| format!("webrtcbin element not found: {error:?}"))?;
-    // Until host candidates can use mDNS, constrain the agent itself.
-    // Filtering JS events alone would still bind sockets on real interfaces.
-    if webrtc.find_property("ice-agent").is_none() {
-        return Err("WebRTC requires a configurable ICE agent".into());
-    }
-    let ice = webrtc
-        .property::<Option<glib::Object>>("ice-agent")
-        .ok_or("Missing ICE agent")?;
-    if ice.find_property("ice-tcp").is_none() ||
-        glib::subclass::SignalId::lookup("add-local-ip-address", ice.type_()).is_none()
-    {
-        return Err("Cannot restrict ICE to local connections".into());
-    }
-    ice.set_property("ice-tcp", false);
-    if !ice.emit_by_name::<bool>("add-local-ip-address", &[&"127.0.0.1"]) {
-        return Err("Cannot bind ICE to loopback".into());
-    }
-
     let mut controller = GStreamerWebRtcController {
         webrtc,
+        ice: None,
         pipeline,
         signaller,
         thread,
         remote_mline_info: vec![],
-        pending_remote_mline_info: vec![],
         streams: vec![],
+        receivers: Arc::default(),
         pending_streams: vec![],
         pt_counter: 96,
         request_pad_counter: 0,
@@ -669,92 +890,155 @@ fn on_offer_or_answer_created(
     reply: &gstreamer::StructureRef,
     cb: Box<dyn FnOnce(SessionDescription) + Send + 'static>,
 ) {
-    let Ok(description) = reply.get::<gstreamer_webrtc::WebRTCSessionDescription>(ty.as_str()) else {
+    let Ok(description) = reply.get::<gstreamer_webrtc::WebRTCSessionDescription>(ty.as_str())
+    else {
         return;
     };
     if let Ok(sdp) = description.sdp().as_text() {
-        cb(SessionDescription { sdp, type_: ty });
-    }
-}
-
-fn on_incoming_stream(
-    pipe: &gstreamer::Pipeline,
-    thread: Arc<Mutex<WebRtcThread>>,
-    pad: &gstreamer::Pad,
-) {
-    let decodebin = gstreamer::ElementFactory::make("decodebin")
-        .build()
-        .unwrap();
-    let caps = pad.query_caps(None);
-    let name = caps
-        .structure(0)
-        .unwrap()
-        .get::<String>("media")
-        .expect("Invalid 'media' field");
-    let decodebin2 = decodebin.clone();
-    decodebin.connect_pad_added({
-        let pipeline_weak = pipe.downgrade();
-        move |_element, pad| {
-            let Some(pipe) = pipeline_weak.upgrade() else {
-                warn!("Pipeline already deallocated");
-                return;
-            };
-            on_incoming_decodebin_stream(pad, &pipe, thread.clone(), &name);
+        // A later offer may contain already gathered host candidates and a
+        // default interface address. Expose candidates only through filtered
+        // trickle ICE, just as on the initial negotiation.
+        let mut public = String::with_capacity(sdp.len());
+        for line in sdp.lines() {
+            if line.starts_with("a=candidate:") || line.starts_with("a=end-of-candidates") {
+                continue;
+            }
+            if line.starts_with("c=") || line.starts_with("o=") || line.starts_with("a=rtcp:") {
+                if let Some((prefix, _)) = line.rsplit_once(" IN IP4 ") {
+                    public.push_str(prefix);
+                    public.push_str(" IN IP4 0.0.0.0");
+                } else if let Some((prefix, _)) = line.rsplit_once(" IN IP6 ") {
+                    public.push_str(prefix);
+                    public.push_str(" IN IP6 ::");
+                } else if line.starts_with("c=IN IP") {
+                    public.push_str(if line.starts_with("c=IN IP6 ") {
+                        "c=IN IP6 ::"
+                    } else {
+                        "c=IN IP4 0.0.0.0"
+                    });
+                } else {
+                    public.push_str(line);
+                }
+            } else {
+                public.push_str(line);
+            }
+            public.push_str("\r\n");
         }
-    });
-    pipe.add(&decodebin).unwrap();
-
-    let decodepad = decodebin.static_pad("sink").unwrap();
-    pad.link(&decodepad).unwrap();
-    decodebin2.sync_state_with_parent().unwrap();
-}
-
-fn on_incoming_decodebin_stream(
-    pad: &gstreamer::Pad,
-    pipe: &gstreamer::Pipeline,
-    thread: Arc<Mutex<WebRtcThread>>,
-    name: &str,
-) {
-    let proxy_sink = gstreamer::ElementFactory::make("proxysink")
-        .build()
-        .unwrap();
-    let proxy_src = gstreamer::ElementFactory::make("proxysrc")
-        .property("proxysink", &proxy_sink)
-        .build()
-        .unwrap();
-    pipe.add(&proxy_sink).unwrap();
-    let sinkpad = proxy_sink.static_pad("sink").unwrap();
-
-    pad.link(&sinkpad).unwrap();
-    proxy_sink.sync_state_with_parent().unwrap();
-
-    let (stream, ty) = if name == "video" {
-        (
-            GStreamerMediaStream::create_video_from(proxy_src),
-            MediaStreamType::Video,
-        )
-    } else {
-        (
-            GStreamerMediaStream::create_audio_from(proxy_src),
-            MediaStreamType::Audio,
-        )
-    };
-    thread
-        .lock()
-        .unwrap()
-        .internal_event(InternalEvent::OnAddStream(stream, ty));
+        cb(SessionDescription {
+            sdp: public,
+            type_: ty,
+        });
+    }
 }
 
 fn process_new_stream(
     pad: &gstreamer::Pad,
     pipe: &gstreamer::Pipeline,
     thread: Arc<Mutex<WebRtcThread>>,
+    receivers: Weak<RemoteTracks>,
 ) {
     if pad.direction() != gstreamer::PadDirection::Src {
-        // Ignore outgoing pad notifications.
         return;
     }
-    on_incoming_stream(pipe, thread, pad)
+    let Ok(decoder) = gstreamer::ElementFactory::make("decodebin").build() else {
+        return;
+    };
+    decoder.connect_pad_added({
+        let pipeline = pipe.downgrade();
+        move |_, pad| {
+            let Some(pipe) = pipeline.upgrade() else {
+                return;
+            };
+            let Some(receivers) = receivers.upgrade() else {
+                return;
+            };
+            if let Err(error) = on_incoming_decodebin_stream(pad, &pipe, &thread, &receivers) {
+                warn!("Could not receive a media track: {error:?}");
+            }
+        }
+    });
+    let Some(sink) = decoder.static_pad("sink") else {
+        return;
+    };
+    if pipe.add(&decoder).is_err()
+        || pad.link(&sink).is_err()
+        || decoder.sync_state_with_parent().is_err()
+    {
+        warn!("Could not attach the WebRTC decoder");
+    }
+}
+
+fn on_incoming_decodebin_stream(
+    pad: &gstreamer::Pad,
+    pipe: &gstreamer::Pipeline,
+    thread: &Mutex<WebRtcThread>,
+    receivers: &RemoteTracks,
+) -> WebRtcResult {
+    // The incoming RTP pad can still have template caps. Only once the
+    // decoder exposes a raw pad can we reliably identify what it carries.
+    let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+    let ty = match caps.structure(0).map(|s| s.name().as_str()) {
+        Some("video/x-raw") => MediaStreamType::Video,
+        Some("audio/x-raw") => MediaStreamType::Audio,
+        _ => return Err("Unsupported remote media".into()),
+    };
+    // Playback and decoding have independent state transitions. Pairing
+    // proxy pads mid-stream can deliver a frame before stream-start or
+    // segment, leaving playbin with audio and a permanently blank picture.
+    // AppSrc emits its own ordered events for the first sample and updates
+    // caps on changes. Both pipelines use BACKEND_BASE_TIME.
+    let source = AppSrc::builder()
+        .format(gstreamer::Format::Time)
+        .block(false)
+        .build();
+    // Allow a short audio burst after packet jitter, but queue only one
+    // video frame. A raw audio buffer can cover more than one sample.
+    let queue_limit = match ty {
+        MediaStreamType::Video => 1,
+        MediaStreamType::Audio => gstreamer_audio::AudioInfo::from_caps(&caps)
+            .map(|info| (u64::from(info.rate()) * u64::from(info.bpf()) / 25).max(1))
+            .unwrap_or(1),
+    };
+    let receiver = source.downgrade();
+    let end = receiver.clone();
+    let callbacks = AppSinkCallbacks::builder()
+        .new_sample(move |sink| {
+            let sample = sink.pull_sample().map_err(|_| gstreamer::FlowError::Eos)?;
+            // Never wait on a page or accumulate stale frames if it has
+            // not attached the track yet, is paused or has gone away.
+            if let Some(source) = receiver.upgrade() &&
+                source.current_state() >= gstreamer::State::Paused &&
+                source.current_level_bytes() < queue_limit
+            {
+                let _ = source.push_sample(&sample);
+            }
+            Ok(gstreamer::FlowSuccess::Ok)
+        })
+        .eos(move |_| {
+            if let Some(source) = end.upgrade() {
+                let _ = source.end_of_stream();
+            }
+        })
+        .build();
+    let sink = AppSink::builder()
+        .sync(false)
+        .async_(false)
+        .enable_last_sample(false)
+        .wait_on_eos(false)
+        .max_buffers(1)
+        .callbacks(callbacks)
+        .build();
+    pipe.add(&sink)?;
+    let sinkpad = sink.static_pad("sink").ok_or("Missing decoded track sink")?;
+    pad.link(&sinkpad)?;
+    sink.sync_state_with_parent()?;
+    let stream = GStreamerMediaStream::create_remote(ty, source.clone().upcast());
+    receivers.lock().unwrap().push(RemoteTrack { id: stream, source });
+    thread
+        .lock()
+        .unwrap()
+        .internal_event(InternalEvent::OnAddStream(stream, ty));
+    Ok(())
 }
 
 fn candidate(values: &[glib::Value]) -> IceCandidate {
