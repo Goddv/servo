@@ -15,6 +15,29 @@ use crate::{
     WebRtcBackend, WebRtcControllerBackend, WebRtcSignaller,
 };
 
+// A backend can reject an operation synchronously, interrupt its promise,
+// or fail to start (for example if a plugin is missing). All three paths
+// drop the callback. Complete the DOM operation exactly once in that case.
+type Completion<T> = Box<dyn FnOnce(Option<T>) + Send + 'static>;
+
+struct Pending<T>(Option<Completion<T>>);
+
+impl<T> Pending<T> {
+    fn resolve(mut self, value: T) {
+        if let Some(cb) = self.0.take() {
+            cb(Some(value));
+        }
+    }
+}
+
+impl<T> Drop for Pending<T> {
+    fn drop(&mut self) {
+        if let Some(cb) = self.0.take() {
+            cb(None);
+        }
+    }
+}
+
 #[derive(Clone, MallocSizeOf)]
 /// Entry point for all client webrtc interactions.
 pub struct WebRtcController {
@@ -27,7 +50,10 @@ impl WebRtcController {
 
         let t = WebRtcController { sender };
 
-        let mut controller = T::construct_webrtc_controller(signaller, t.clone());
+        let Some(mut controller) = T::construct_webrtc_controller(signaller, t.clone()) else {
+            // Dropping the receiver makes subsequent calls fail immediately.
+            return t;
+        };
 
         thread::spawn(move || {
             while let Ok(event) = receiver.recv() {
@@ -48,29 +74,39 @@ impl WebRtcController {
     pub fn set_remote_description(
         &self,
         desc: SessionDescription,
-        cb: Box<dyn FnOnce() + Send + 'static>,
+        cb: Completion<()>,
     ) {
-        let _ = self
-            .sender
-            .send(RtcThreadEvent::SetRemoteDescription(desc, cb));
+        let pending = Pending(Some(cb));
+        let _ = self.sender.send(RtcThreadEvent::SetRemoteDescription(
+            desc,
+            Box::new(move || pending.resolve(())),
+        ));
     }
     pub fn set_local_description(
         &self,
         desc: SessionDescription,
-        cb: Box<dyn FnOnce() + Send + 'static>,
+        cb: Completion<()>,
     ) {
-        let _ = self
-            .sender
-            .send(RtcThreadEvent::SetLocalDescription(desc, cb));
+        let pending = Pending(Some(cb));
+        let _ = self.sender.send(RtcThreadEvent::SetLocalDescription(
+            desc,
+            Box::new(move || pending.resolve(())),
+        ));
     }
     pub fn add_ice_candidate(&self, candidate: IceCandidate) {
         let _ = self.sender.send(RtcThreadEvent::AddIceCandidate(candidate));
     }
-    pub fn create_offer(&self, cb: Box<dyn FnOnce(SessionDescription) + Send + 'static>) {
-        let _ = self.sender.send(RtcThreadEvent::CreateOffer(cb));
+    pub fn create_offer(&self, cb: Completion<SessionDescription>) {
+        let pending = Pending(Some(cb));
+        let _ = self.sender.send(RtcThreadEvent::CreateOffer(Box::new(move |desc| {
+            pending.resolve(desc);
+        })));
     }
-    pub fn create_answer(&self, cb: Box<dyn FnOnce(SessionDescription) + Send + 'static>) {
-        let _ = self.sender.send(RtcThreadEvent::CreateAnswer(cb));
+    pub fn create_answer(&self, cb: Completion<SessionDescription>) {
+        let pending = Pending(Some(cb));
+        let _ = self.sender.send(RtcThreadEvent::CreateAnswer(Box::new(move |desc| {
+            pending.resolve(desc);
+        })));
     }
     pub fn add_stream(&self, stream: &MediaStreamId) {
         let _ = self.sender.send(RtcThreadEvent::AddStream(*stream));

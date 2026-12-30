@@ -185,6 +185,7 @@ use crate::dom::performanceresourcetiming::InitiatorType;
 use crate::dom::promise::RootedPromise;
 use crate::dom::reporting::reportingendpoint::{ReportingEndpoint, SendReportsToEndpoints};
 use crate::dom::reporting::reportingobserver::ReportingObserver;
+use crate::dom::rtcpeerconnection::RTCPeerConnection;
 use crate::dom::scrolling_box::ScrollAxisState;
 use crate::dom::selection::Selection;
 use crate::dom::selection_range::RootedSelectionBoundary;
@@ -400,6 +401,9 @@ pub(crate) struct Window {
 
     error_reporter: CSSErrorReporter,
 
+    /// Stop peer workers on teardown, without retaining closed peers.
+    peer_connections: DOMTracker<RTCPeerConnection>,
+
     /// All the MediaQueryLists we need to update
     media_query_lists: DOMTracker<MediaQueryList>,
 
@@ -592,7 +596,12 @@ impl Window {
         self.exists_mut_observer.set(true);
     }
 
+    pub(crate) fn track_peer_connection(&self, peer: &RTCPeerConnection) {
+        self.peer_connections.track(peer);
+    }
+
     fn clear_js_runtime_common(&self) {
+        self.peer_connections.for_each(|peer| peer.stop_on_discard());
         self.stop_geolocation_watches();
         self.as_global_scope()
             .remove_web_messaging_and_dedicated_workers_infra();
@@ -4486,6 +4495,7 @@ impl Window {
             #[cfg(feature = "devtools")]
             devtools_markers: Default::default(),
             error_reporter,
+            peer_connections: DOMTracker::new(),
             media_query_lists: DOMTracker::new(),
             #[cfg(feature = "bluetooth")]
             test_runner: Default::default(),

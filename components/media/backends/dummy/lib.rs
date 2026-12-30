@@ -246,8 +246,8 @@ impl WebRtcBackend for DummyBackend {
     fn construct_webrtc_controller(
         _: Box<dyn WebRtcSignaller>,
         _: WebRtcController,
-    ) -> Self::Controller {
-        DummyWebRtcController
+    ) -> Option<Self::Controller> {
+        Some(DummyWebRtcController)
     }
 }
 

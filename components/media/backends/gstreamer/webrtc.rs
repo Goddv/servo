@@ -37,11 +37,6 @@ pub struct MLineInfo {
     payload: i32,
 }
 
-enum DataChannelEventTarget {
-    Buffered(Vec<DataChannelEvent>),
-    Created(GStreamerWebRtcDataChannel),
-}
-
 pub struct GStreamerWebRtcController {
     webrtc: gstreamer::Element,
     pipeline: gstreamer::Pipeline,
@@ -85,7 +80,7 @@ pub struct GStreamerWebRtcController {
     /// In case we get multiple remote offers, this lets us keep track of which is the newest
     remote_offer_generation: u32,
     _main_loop: glib::MainLoop,
-    data_channels: Arc<Mutex<HashMap<DataChannelId, DataChannelEventTarget>>>,
+    data_channels: Arc<Mutex<HashMap<DataChannelId, GStreamerWebRtcDataChannel>>>,
     next_data_channel_id: Arc<AtomicUsize>,
 }
 
@@ -121,8 +116,9 @@ impl WebRtcControllerBackend for GStreamerWebRtcController {
         self.flush_pending_streams(true)?;
         self.pipeline.set_state(gstreamer::State::Playing)?;
         let promise = gstreamer::Promise::with_change_func(move |res| {
-            res.map(|s| on_offer_or_answer_created(SdpType::Offer, s.unwrap(), cb))
-                .unwrap();
+            if let Ok(Some(reply)) = res {
+                on_offer_or_answer_created(SdpType::Offer, reply, cb);
+            }
         });
 
         self.webrtc
@@ -135,8 +131,9 @@ impl WebRtcControllerBackend for GStreamerWebRtcController {
         cb: Box<dyn FnOnce(SessionDescription) + Send + 'static>,
     ) -> WebRtcResult {
         let promise = gstreamer::Promise::with_change_func(move |res| {
-            res.map(|s| on_offer_or_answer_created(SdpType::Answer, s.unwrap(), cb))
-                .unwrap();
+            if let Ok(Some(reply)) = res {
+                on_offer_or_answer_created(SdpType::Answer, reply, cb);
+            }
         });
 
         self.webrtc
@@ -162,29 +159,18 @@ impl WebRtcControllerBackend for GStreamerWebRtcController {
 
     fn create_data_channel(&mut self, init: &DataChannelInit) -> WebRtcDataChannelResult {
         let id = self.next_data_channel_id.fetch_add(1, Ordering::Relaxed);
-        match GStreamerWebRtcDataChannel::new(&id, &self.webrtc, &self.thread, init) {
-            Ok(channel) => register_data_channel(self.data_channels.clone(), id, channel),
-            Err(error) => Err(WebRtcError::Backend(error)),
+        let channel = GStreamerWebRtcDataChannel::new(&id, &self.webrtc, &self.thread, init)
+            .map_err(WebRtcError::Backend)?;
+        self.data_channels.lock().unwrap().insert(id, channel);
+        if mem::take(&mut self.delayed_negotiation) {
+            self.signaller.on_negotiation_needed(&self.thread);
         }
+        Ok(id)
     }
 
     fn close_data_channel(&mut self, id: &DataChannelId) -> WebRtcResult {
-        // There is no need to unregister the channel here. It will be unregistered
-        // when the data channel backend triggers the on closed event.
-        let mut data_channels = self.data_channels.lock().unwrap();
-        match data_channels.get(id) {
-            Some(ref channel) => match channel {
-                DataChannelEventTarget::Created(channel) => {
-                    channel.close();
-                    Ok(())
-                },
-                DataChannelEventTarget::Buffered(_) => data_channels
-                    .remove(id)
-                    .ok_or(WebRtcError::Backend("Unknown data channel".to_owned()))
-                    .map(|_| ()),
-            },
-            None => Err(WebRtcError::Backend("Unknown data channel".to_owned())),
-        }
+        self.channel(id)?.close();
+        Ok(())
     }
 
     fn send_data_channel_message(
@@ -192,16 +178,8 @@ impl WebRtcControllerBackend for GStreamerWebRtcController {
         id: &DataChannelId,
         message: &DataChannelMessage,
     ) -> WebRtcResult {
-        match self.data_channels.lock().unwrap().get(id) {
-            Some(ref channel) => match channel {
-                DataChannelEventTarget::Created(channel) => {
-                    channel.send(message);
-                    Ok(())
-                },
-                _ => Ok(()),
-            },
-            None => Err(WebRtcError::Backend("Unknown data channel".to_owned())),
-        }
+        self.channel(id)?.send(message);
+        Ok(())
     }
 
     fn configure(&mut self, stun_server: &str, policy: BundlePolicy) -> WebRtcResult {
@@ -215,7 +193,9 @@ impl WebRtcControllerBackend for GStreamerWebRtcController {
     fn internal_event(&mut self, e: thread::InternalEvent) -> WebRtcResult {
         match e {
             InternalEvent::OnNegotiationNeeded => {
-                if self.streams.is_empty() && self.pending_streams.is_empty() {
+                if self.streams.is_empty() && self.pending_streams.is_empty() &&
+                    self.data_channels.lock().unwrap().is_empty()
+                {
                     // we have no streams
 
                     // If the pipeline starts playing and on-negotiation-needed is present before there are any
@@ -233,26 +213,17 @@ impl WebRtcControllerBackend for GStreamerWebRtcController {
                 self.signaller.on_add_stream(&stream, ty);
             },
             InternalEvent::OnDataChannelEvent(channel_id, event) => {
-                let mut data_channels = self.data_channels.lock().unwrap();
-                match data_channels.get_mut(&channel_id) {
-                    None => {
-                        data_channels
-                            .insert(channel_id, DataChannelEventTarget::Buffered(vec![event]));
-                    },
-                    Some(ref mut channel) => match channel {
-                        &mut &mut DataChannelEventTarget::Buffered(ref mut events) => {
-                            events.push(event);
-                            return Ok(());
-                        },
-                        DataChannelEventTarget::Created(_) => {
-                            if let DataChannelEvent::Close = event {
-                                data_channels.remove(&channel_id);
-                            }
-                            self.signaller
-                                .on_data_channel_event(channel_id, event, &self.thread);
-                        },
-                    },
+                // Late notifications must not recreate a closed channel.
+                let mut channels = self.data_channels.lock().unwrap();
+                if !channels.contains_key(&channel_id) {
+                    return Ok(());
                 }
+                if let DataChannelEvent::Close = event {
+                    channels.remove(&channel_id);
+                }
+                drop(channels);
+                self.signaller
+                    .on_data_channel_event(channel_id, event, &self.thread);
             },
             InternalEvent::DescriptionAdded(cb, description_type, ty, remote_offer_generation) => {
                 if description_type == DescriptionType::Remote &&
@@ -337,11 +308,23 @@ impl WebRtcControllerBackend for GStreamerWebRtcController {
     fn quit(&mut self) {
         self.signaller.close();
 
-        self.pipeline.set_state(gstreamer::State::Null).unwrap();
+        if let Err(error) = self.pipeline.set_state(gstreamer::State::Null) {
+            warn!("Could not stop WebRTC pipeline: {error:?}");
+        }
     }
 }
 
 impl GStreamerWebRtcController {
+    // Drop the lock before invoking GStreamer, which may call us back.
+    fn channel(&self, id: &DataChannelId) -> Result<GStreamerWebRtcDataChannel, WebRtcError> {
+        self.data_channels
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| WebRtcError::Backend("Unknown data channel".to_owned()))
+    }
+
     fn set_description(
         &mut self,
         desc: SessionDescription,
@@ -360,7 +343,11 @@ impl GStreamerWebRtcController {
             DescriptionType::Remote => "set-remote-description",
         };
 
-        let sdp = gstreamer_sdp::SDPMessage::parse_buffer(desc.sdp.as_bytes()).unwrap();
+        // parse_buffer accepts empty input on some GStreamer versions.
+        if desc.sdp.lines().next() != Some("v=0") {
+            return Err("Missing SDP version".into());
+        }
+        let sdp = gstreamer_sdp::SDPMessage::parse_buffer(desc.sdp.as_bytes())?;
         if description_type == DescriptionType::Remote {
             self.remote_offer_generation += 1;
             self.store_remote_mline_info(&sdp);
@@ -368,7 +355,12 @@ impl GStreamerWebRtcController {
         let answer = gstreamer_webrtc::WebRTCSessionDescription::new(ty, sdp);
         let thread = self.thread.clone();
         let remote_offer_generation = self.remote_offer_generation;
-        let promise = gstreamer::Promise::with_change_func(move |_promise| {
+        let promise = gstreamer::Promise::with_change_func(move |result| {
+            match result {
+                Ok(Some(reply)) if reply.has_field("error") => return,
+                Err(_) => return,
+                _ => {},
+            }
             // remote_offer_generation here ensures that DescriptionAdded doesn't
             // flush pending_remote_mline_info for stale remote offer callbacks
             thread.internal_event(InternalEvent::DescriptionAdded(
@@ -387,19 +379,20 @@ impl GStreamerWebRtcController {
         for media in sdp.medias() {
             let mut caps = gstreamer::Caps::new_empty();
             let caps_mut = caps.get_mut().expect("Fresh caps should be uniquely owned");
-            for format in media.formats() {
-                if format == "webrtc-datachannel" {
-                    return;
+            // Data channels do not have RTP payload numbers. Do not let a
+            // malformed media section panic the controller or shift pad indices.
+            let mut payload = None;
+            if matches!(media.media(), Some("audio" | "video")) {
+                for format in media.formats() {
+                    let Ok(pt @ 0..=127) = format.parse::<i32>() else {
+                        continue;
+                    };
+                    if let Some(format_caps) = media.caps_from_media(pt) {
+                        caps_mut.append(format_caps);
+                        payload.get_or_insert(pt);
+                        self.pt_counter = cmp::max(self.pt_counter, pt + 1);
+                    }
                 }
-                let pt = format
-                    .parse()
-                    .expect("Gstreamer provided noninteger format");
-                caps_mut.append(
-                    media
-                        .caps_from_media(pt)
-                        .expect("get_format() did not return a format from the SDP"),
-                );
-                self.pt_counter = cmp::max(self.pt_counter, pt + 1);
             }
             for s in caps_mut.iter_mut() {
                 // the caps are application/x-unknown by default, which will fail
@@ -415,15 +408,8 @@ impl GStreamerWebRtcController {
                 caps,
                 // XXXManishearth in the (yet unsupported) case of dynamic stream addition and renegotiation
                 // this will need to be checked against the current set of streams
-                is_used: false,
-                // XXXManishearth ideally, we keep track of all payloads and have the capability of picking
-                // the appropriate decoder. For this, a bunch of the streams code will have to be moved into
-                // a webrtc-specific abstraction.
-                payload: media
-                    .format(0)
-                    .expect("Gstreamer reported incorrect formats_len()")
-                    .parse()
-                    .expect("Gstreamer provided noninteger format"),
+                is_used: payload.is_none(),
+                payload: payload.unwrap_or_default(),
             });
         }
     }
@@ -600,47 +586,24 @@ impl GStreamerWebRtcController {
                     .expect("Invalid data channel");
                 let id = next_data_channel_id.fetch_add(1, Ordering::Relaxed);
                 let thread_ = thread.lock().unwrap().clone();
-                match GStreamerWebRtcDataChannel::from(&id, channel, &thread_) {
-                    Ok(channel) => {
-                        let mut closed_channel = false;
-                        {
-                            thread_.internal_event(InternalEvent::OnDataChannelEvent(
-                                id,
-                                DataChannelEvent::NewChannel,
-                            ));
-
-                            let mut data_channels = data_channels.lock().unwrap();
-                            if let Some(ref mut channel) = data_channels.get_mut(&id) {
-                                match channel {
-                                    &mut &mut DataChannelEventTarget::Buffered(ref mut events) => {
-                                        for event in events.drain(0..) {
-                                            if let DataChannelEvent::Close = event {
-                                                closed_channel = true
-                                            }
-                                            thread_.internal_event(
-                                                InternalEvent::OnDataChannelEvent(id, event),
-                                            );
-                                        }
-                                    },
-                                    _ => debug_assert!(
-                                        false,
-                                        "Trying to register a data channel with an existing ID"
-                                    ),
-                                }
-                            }
-                            data_channels.remove(&id);
-                        }
-                        if !closed_channel &&
-                            register_data_channel(data_channels.clone(), id, channel).is_err()
-                        {
-                            warn!("Could not register data channel {:?}", id);
-                            return None;
-                        }
-                    },
-                    Err(error) => {
-                        warn!("Could not create data channel {:?}", error);
-                    },
-                }
+                let options = DataChannelInit {
+                    label: channel.label().unwrap_or_default().to_string(),
+                    protocol: channel.protocol().unwrap_or_default().to_string(),
+                    ordered: channel.is_ordered(),
+                    negotiated: channel.is_negotiated(),
+                    id: channel.id().try_into().ok(),
+                    max_retransmits: channel.max_retransmits().try_into().ok(),
+                    max_packet_life_time: channel.max_packet_lifetime().try_into().ok(),
+                };
+                // Queue the announcement before connecting any callbacks. The
+                // controller takes this same lock before delivering an event,
+                // so the channel is registered before its first message.
+                let mut channels = data_channels.lock().unwrap();
+                thread_.internal_event(InternalEvent::OnDataChannelEvent(
+                    id,
+                    DataChannelEvent::NewChannel(options),
+                ));
+                channels.insert(id, GStreamerWebRtcDataChannel::attach(&id, channel, &thread_));
                 None
             });
 
@@ -662,6 +625,24 @@ pub fn construct(
         .name("sendrecv")
         .build()
         .map_err(|error| format!("webrtcbin element not found: {error:?}"))?;
+    // Until host candidates can use mDNS, constrain the agent itself.
+    // Filtering JS events alone would still bind sockets on real interfaces.
+    if webrtc.find_property("ice-agent").is_none() {
+        return Err("WebRTC requires a configurable ICE agent".into());
+    }
+    let ice = webrtc
+        .property::<Option<glib::Object>>("ice-agent")
+        .ok_or("Missing ICE agent")?;
+    if ice.find_property("ice-tcp").is_none() ||
+        glib::subclass::SignalId::lookup("add-local-ip-address", ice.type_()).is_none()
+    {
+        return Err("Cannot restrict ICE to local connections".into());
+    }
+    ice.set_property("ice-tcp", false);
+    if !ice.emit_by_name::<bool>("add-local-ip-address", &[&"127.0.0.1"]) {
+        return Err("Cannot bind ICE to loopback".into());
+    }
+
     let mut controller = GStreamerWebRtcController {
         webrtc,
         pipeline,
@@ -688,27 +669,12 @@ fn on_offer_or_answer_created(
     reply: &gstreamer::StructureRef,
     cb: Box<dyn FnOnce(SessionDescription) + Send + 'static>,
 ) {
-    debug_assert!(ty == SdpType::Offer || ty == SdpType::Answer);
-    let reply = reply
-        .value(ty.as_str())
-        .unwrap()
-        .get::<gstreamer_webrtc::WebRTCSessionDescription>()
-        .expect("Invalid argument");
-
-    let type_ = match reply.type_() {
-        gstreamer_webrtc::WebRTCSDPType::Answer => SdpType::Answer,
-        gstreamer_webrtc::WebRTCSDPType::Offer => SdpType::Offer,
-        gstreamer_webrtc::WebRTCSDPType::Pranswer => SdpType::Pranswer,
-        gstreamer_webrtc::WebRTCSDPType::Rollback => SdpType::Rollback,
-        _ => panic!("unknown sdp response"),
+    let Ok(description) = reply.get::<gstreamer_webrtc::WebRTCSessionDescription>(ty.as_str()) else {
+        return;
     };
-
-    let desc = SessionDescription {
-        sdp: reply.sdp().as_text().unwrap(),
-        type_,
-    };
-
-    cb(desc);
+    if let Ok(sdp) = description.sdp().as_text() {
+        cb(SessionDescription { sdp, type_: ty });
+    }
 }
 
 fn on_incoming_stream(
@@ -802,21 +768,4 @@ fn candidate(values: &[glib::Value]) -> IceCandidate {
         sdp_mline_index,
         candidate,
     }
-}
-
-fn register_data_channel(
-    registry: Arc<Mutex<HashMap<DataChannelId, DataChannelEventTarget>>>,
-    id: DataChannelId,
-    channel: GStreamerWebRtcDataChannel,
-) -> WebRtcDataChannelResult {
-    if registry.lock().unwrap().contains_key(&id) {
-        return Err(WebRtcError::Backend(
-            "Could not register data channel. ID collision".to_owned(),
-        ));
-    }
-    registry
-        .lock()
-        .unwrap()
-        .insert(id, DataChannelEventTarget::Created(channel));
-    Ok(id)
 }

@@ -24,8 +24,8 @@ pub enum DataChannelState {
 }
 
 pub enum DataChannelEvent {
-    NewChannel,
-    Open,
+    NewChannel(DataChannelInit),
+    Open(Option<u16>),
     Close,
     Error(WebRtcError),
     OnMessage(DataChannelMessage),

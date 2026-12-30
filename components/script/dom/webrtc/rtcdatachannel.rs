@@ -80,7 +80,7 @@ pub(crate) struct RTCDataChannel {
     max_retransmits: Option<u16>,
     protocol: USVString,
     negotiated: bool,
-    id: Option<u16>,
+    id: Cell<Option<u16>>,
     ready_state: Cell<RTCDataChannelState>,
     binary_type: DomRefCell<TracedDOMString>,
     peer_connection: Dom<RTCPeerConnection>,
@@ -102,7 +102,7 @@ impl RTCDataChannel {
             max_retransmits: options.maxRetransmits,
             protocol: options.protocol.clone(),
             negotiated: options.negotiated,
-            id: options.id,
+            id: Cell::new(options.id),
             ready_state: Cell::new(RTCDataChannelState::Connecting),
             binary_type: DomRefCell::new(DOMString::from_static("blob").traced()),
             peer_connection: Dom::from_ref(peer_connection),
@@ -139,7 +139,16 @@ impl RTCDataChannel {
         self.droppable.get_servo_media_id()
     }
 
-    pub(crate) fn on_open(&self, cx: &mut JSContext) {
+    pub(crate) fn on_open(&self, cx: &mut JSContext, id: Option<u16>) {
+        match self.ready_state.get() {
+            // The backend cannot close a connecting channel. Complete a
+            // pending local close without exposing an open event to script.
+            RTCDataChannelState::Closing => return self.close_backend(),
+            RTCDataChannelState::Closed => return,
+            _ => {},
+        }
+        self.id.set(id);
+        self.ready_state.set(RTCDataChannelState::Open);
         let event = Event::new(
             cx,
             &self.global(),
@@ -151,6 +160,7 @@ impl RTCDataChannel {
     }
 
     pub(crate) fn on_close(&self, cx: &mut JSContext) {
+        self.ready_state.set(RTCDataChannelState::Closed);
         let event = Event::new(
             cx,
             &self.global(),
@@ -230,7 +240,17 @@ impl RTCDataChannel {
     }
 
     pub(crate) fn on_state_change(&self, cx: &mut JSContext, state: DataChannelState) {
-        if let DataChannelState::Closing = state {
+        // A local close already set Closing synchronously. Only notify
+        // script when the other end initiates the transition.
+        if matches!(
+            self.ready_state.get(),
+            RTCDataChannelState::Closing | RTCDataChannelState::Closed
+        ) {
+            return;
+        }
+        let state = state.convert();
+        self.ready_state.set(state);
+        if state == RTCDataChannelState::Closing {
             let event = Event::new(
                 cx,
                 &self.global(),
@@ -239,8 +259,13 @@ impl RTCDataChannel {
                 EventCancelable::NotCancelable,
             );
             event.upcast::<Event>().fire(cx, self.upcast());
-        };
-        self.ready_state.set(state.convert());
+        }
+    }
+
+    fn close_backend(&self) {
+        if let Some(controller) = self.peer_connection.get_webrtc_controller().borrow().as_ref() {
+            controller.close_data_channel(&self.get_servo_media_id());
+        }
     }
 
     fn send(&self, source: &SendSource) -> Fallible<()> {
@@ -327,7 +352,7 @@ impl RTCDataChannelMethods<crate::DomTypeHolder> for RTCDataChannel {
 
     /// <https://www.w3.org/TR/webrtc/#dom-rtcdatachannel-id>
     fn GetId(&self) -> Option<u16> {
-        self.id
+        self.id.get()
     }
 
     /// <https://www.w3.org/TR/webrtc/#dom-datachannel-readystate>
@@ -344,11 +369,14 @@ impl RTCDataChannelMethods<crate::DomTypeHolder> for RTCDataChannel {
 
     /// <https://www.w3.org/TR/webrtc/#dom-rtcdatachannel-close>
     fn Close(&self) {
-        let controller = self.peer_connection.get_webrtc_controller().borrow();
-        controller
-            .as_ref()
-            .unwrap()
-            .close_data_channel(&self.get_servo_media_id());
+        let state = self.ready_state.get();
+        if matches!(state, RTCDataChannelState::Closing | RTCDataChannelState::Closed) {
+            return;
+        }
+        self.ready_state.set(RTCDataChannelState::Closing);
+        if state == RTCDataChannelState::Open {
+            self.close_backend();
+        }
     }
 
     /// <https://www.w3.org/TR/webrtc/#dom-datachannel-binarytype>
@@ -358,7 +386,7 @@ impl RTCDataChannelMethods<crate::DomTypeHolder> for RTCDataChannel {
 
     /// <https://www.w3.org/TR/webrtc/#dom-datachannel-binarytype>
     fn SetBinaryType(&self, value: DOMString) -> Fallible<()> {
-        if value != "blob" || value != "arraybuffer" {
+        if value != "blob" && value != "arraybuffer" {
             return Err(Error::Syntax(None));
         }
         *self.binary_type.borrow_mut() = value.traced();

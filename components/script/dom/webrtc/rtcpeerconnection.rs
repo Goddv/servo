@@ -170,7 +170,6 @@ impl WebRtcSignaller for RTCSignaller {
         event: DataChannelEvent,
         _: &WebRtcController,
     ) {
-        // XXX(ferjm) get label and options from channel properties.
         let this = self.trusted.clone();
         self.task_source
             .queue(task!(on_data_channel_event: move |cx| {
@@ -217,16 +216,22 @@ impl RTCPeerConnection {
         window: &Window,
         proto: Option<HandleObject>,
     ) -> DomRoot<RTCPeerConnection> {
-        let peer_connection = reflect_weak_referenceable_dom_object_with_proto(
+        reflect_weak_referenceable_dom_object_with_proto(
             cx,
             Rc::new(RTCPeerConnection::new_inherited()),
             window,
             proto,
-        );
-        let signaller = peer_connection.make_signaller();
-        *peer_connection.controller.safe_borrow_mut(cx) =
-            Some(ServoMedia::get().create_webrtc(signaller));
-        peer_connection
+        )
+    }
+
+    /// The signaller holds a Trusted peer until its worker exits. A discarded
+    /// document will never call close(), so end the worker without firing JS.
+    pub(crate) fn stop_on_discard(&self) {
+        if !self.is_closed.replace(true) {
+            if let Some(controller) = self.controller.borrow().as_ref() {
+                controller.quit();
+            }
+        }
     }
 
     /// <https://w3c.github.io/webrtc-pc/#chain-an-asynchronous-operation>
@@ -519,16 +524,26 @@ impl RTCPeerConnection {
         }
 
         match event {
-            DataChannelEvent::NewChannel => {
+            DataChannelEvent::NewChannel(options) => {
                 let channel = RTCDataChannel::new(
                     cx,
                     &self.global(),
                     self,
-                    USVString::from(String::new()),
-                    &RTCDataChannelInit::empty(),
+                    USVString::from(options.label),
+                    &RTCDataChannelInit {
+                        id: options.id,
+                        protocol: USVString::from(options.protocol),
+                        ordered: options.ordered,
+                        negotiated: options.negotiated,
+                        maxPacketLifeTime: options.max_packet_life_time,
+                        maxRetransmits: options.max_retransmits,
+                    },
                     channel_id,
                 );
 
+                // A remote channel is already open during the datachannel
+                // event. The listener can send a message or close it there.
+                channel.on_state_change(cx, DataChannelState::Open);
                 let event = RTCDataChannelEvent::new(
                     cx,
                     self.global().as_window(),
@@ -538,6 +553,7 @@ impl RTCPeerConnection {
                     &channel,
                 );
                 event.upcast::<Event>().fire(cx, self.upcast());
+                channel.on_open(cx, options.id);
             },
             _ => {
                 let channel: DomRoot<RTCDataChannel> =
@@ -552,12 +568,12 @@ impl RTCPeerConnection {
                     };
 
                 match event {
-                    DataChannelEvent::Open => channel.on_open(cx),
+                    DataChannelEvent::Open(id) => channel.on_open(cx, id),
                     DataChannelEvent::Close => channel.on_close(cx),
                     DataChannelEvent::Error(error) => channel.on_error(cx, error),
                     DataChannelEvent::OnMessage(message) => channel.on_message(cx, message),
                     DataChannelEvent::StateChange(state) => channel.on_state_change(cx, state),
-                    DataChannelEvent::NewChannel => unreachable!(),
+                    DataChannelEvent::NewChannel(_) => unreachable!(),
                 }
             },
         };
@@ -766,7 +782,10 @@ impl RTCPeerConnection {
                     let connection = trusted_connection.root();
                     let promise = trusted_promise.root(cx);
 
-                    // TODO: Sub-steps of Step 3.
+                    let Some(session_description) = session_description else {
+                        promise.reject_error(cx, Error::Operation(None));
+                        return;
+                    };
 
                     // Step 4. Let offer be a newly created RTCSessionDescriptionInit dictionary
                     // with its type member initialized to the string "offer" and its sdp member
@@ -885,7 +904,10 @@ impl RTCPeerConnection {
                     let connection = trusted_connection.root();
                     let promise = trusted_promise.root(cx);
 
-                    // TODO: Sub-steps of Step 3.
+                    let Some(session_description) = session_description else {
+                        promise.reject_error(cx, Error::Operation(None));
+                        return;
+                    };
 
                     // Step 4. Let answer be a newly created RTCSessionDescriptionInit dictionary
                     // with its type member initialized to the string "answer" and its sdp member
@@ -947,6 +969,12 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         //
         // NOTE: Internal slots are initialized by `RTCPeerConnection::new` in Step 2.
         connection.set_configuration(cx, configuration.clone())?;
+
+        // Invalid configurations must not start a self-retaining controller.
+        let signaller = connection.make_signaller();
+        *connection.controller.safe_borrow_mut(cx) =
+            Some(ServoMedia::get().create_webrtc(signaller));
+        window.track_peer_connection(&connection);
 
         // TODO: The list of internal slots is incomplete.
         // Step 9. Let connection have an [[IsClosed]] internal slot, initialized to false.
@@ -1069,8 +1097,11 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         current_realm: &mut CurrentRealm,
         desc: &RTCSessionDescriptionInit,
     ) -> RootedPromise {
-        // XXXManishearth validate the current state
         let p = Promise::new_in_realm(current_realm);
+        if self.is_closed.get() {
+            p.reject_error(current_realm, Error::InvalidState(None));
+            return p;
+        }
         let this = Trusted::new(self);
         let desc: SessionDescription = desc.convert();
         let trusted_promise = TrustedPromise::from(&p);
@@ -1085,8 +1116,13 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
             .unwrap()
             .set_local_description(
                 desc.clone(),
-                Box::new(move || {
+                Box::new(move |result| {
                     task_source.queue(task!(local_description_set: move |current_realm| {
+                        if result.is_none() {
+                            trusted_promise.root(current_realm)
+                                .reject_error(current_realm, Error::Operation(None));
+                            return;
+                        }
                         // XXXManishearth spec actually asks for an intricate
                         // dance between pending/current local/remote descriptions
                         let this = this.root();
@@ -1103,12 +1139,6 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
                     }));
                 }),
             );
-
-        // FIXME: Remove this promise rejection when implementing the backend part of this method.
-        p.reject_error(
-            current_realm,
-            Error::NotSupported(Some("Not supported this method".into())),
-        );
 
         p
     }
@@ -1142,8 +1172,11 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
         current_realm: &mut CurrentRealm,
         desc: &RTCSessionDescriptionInit,
     ) -> RootedPromise {
-        // XXXManishearth validate the current state
         let p = Promise::new_in_realm(current_realm);
+        if self.is_closed.get() {
+            p.reject_error(current_realm, Error::InvalidState(None));
+            return p;
+        }
         let this = Trusted::new(self);
         let desc: SessionDescription = desc.convert();
         let trusted_promise = TrustedPromise::from(&p);
@@ -1158,8 +1191,13 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
             .unwrap()
             .set_remote_description(
                 desc.clone(),
-                Box::new(move || {
+                Box::new(move |result| {
                     task_source.queue(task!(remote_description_set: move |current_realm| {
+                        if result.is_none() {
+                            trusted_promise.root(current_realm)
+                                .reject_error(current_realm, Error::Operation(None));
+                            return;
+                        }
                         // XXXManishearth spec actually asks for an intricate
                         // dance between pending/current local/remote descriptions
                         let this = this.root();
@@ -1176,12 +1214,6 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
                     }));
                 }),
             );
-
-        // FIXME: Remove this promise rejection when implementing the backend part of this method.
-        p.reject_error(
-            current_realm,
-            Error::NotSupported(Some("Not supported this method".into())),
-        );
 
         p
     }
