@@ -328,7 +328,6 @@ impl GlobalScope {
         &self,
         cx: &mut JSContext,
         module_tree: RootedTraceableBox<Rc<ModuleTree>>,
-        _rethrow_errors: bool,
     ) {
         // Step 1. Let settings be the settings object of script.
         // NOTE(pylbrecht): "settings" is `self` here.
@@ -350,8 +349,14 @@ impl GlobalScope {
             // Step 6. If script's error to rethrow is not null, then set evaluationPromise to a
             // promise rejected with script's error to rethrow.
             if let Some(exception) = module_tree.rethrow_error() {
-                JS_SetPendingException(cx, exception.handle(), ExceptionStackBehavior::Capture);
-                report_pending_exception(cx);
+                let evaluation_promise = Promise::new_rejected(cx, self, exception.handle());
+                let handler = PromiseNativeHandler::new(
+                    cx,
+                    self,
+                    None,
+                    Some(Box::new(ReportErrorRejectionHandler)),
+                );
+                evaluation_promise.append_native_handler(cx, &handler);
                 return;
             }
 
@@ -371,36 +376,13 @@ impl GlobalScope {
             // Step 8. If preventErrorReporting is false, then upon rejection of evaluationPromise
             // with reason, report an exception given by reason for script's settings object's
             // global object.
-            //
-            // A module that awaits at its top level is still evaluating here, and its promise
-            // still pending. `ThrowOnModuleEvaluationFailure` only handles a settled promise
-            // synchronously, and would throw the pending promise's undefined result, so report
-            // the reason when it rejects instead.
-            if !evaluation_promise.get().is_null() {
-                let promise = Promise::new_with_js_promise(cx, evaluation_promise.handle());
-                if promise.is_pending() {
-                    let handler = PromiseNativeHandler::new(
-                        cx,
-                        self,
-                        None,
-                        Some(Box::new(ReportModuleEvaluationError)),
-                    );
-                    promise.append_native_handler(cx, &handler);
-                    return;
-                }
-            }
-
-            let throw_result = unsafe {
+            unsafe {
                 ThrowOnModuleEvaluationFailure(
                     cx,
                     evaluation_promise.handle(),
-                    ModuleErrorBehaviour::ThrowModuleErrorsSync,
+                    ModuleErrorBehaviour::ReportModuleErrorsAsync,
                 )
             };
-
-            if !throw_result {
-                report_pending_exception(cx);
-            }
         });
     }
 
@@ -476,12 +458,12 @@ pub(crate) fn maybe_associate_with_script(
     }
 }
 
-/// Reports the reason a module's asynchronous evaluation rejected with.
-#[derive(JSTraceable, MallocSizeOf)]
-struct ReportModuleEvaluationError;
+#[derive(Clone, JSTraceable, MallocSizeOf)]
+struct ReportErrorRejectionHandler;
 
-impl Callback for ReportModuleEvaluationError {
-    fn callback(&self, cx: &mut CurrentRealm, reason: HandleValue) {
-        GlobalScope::from_current_realm(cx).report_an_exception(cx, reason);
+impl Callback for ReportErrorRejectionHandler {
+    fn callback(&self, cx: &mut CurrentRealm, v: HandleValue) {
+        JS_SetPendingException(cx, v, ExceptionStackBehavior::Capture);
+        report_pending_exception(cx);
     }
 }
