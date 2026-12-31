@@ -13,7 +13,7 @@ use js::error::throw_type_error;
 use js::glue::{
     GetProxyHandlerExtra, GetProxyReservedSlot, IsProxyHandlerFamily, IsWrapper, JS_GetReservedSlot,
 };
-use js::jsapi::{Heap, IsWindowProxy, JS_DeprecatedStringHasLatin1Chars, JSObject};
+use js::jsapi::{Heap, IsWindowProxy, JS_DeprecatedStringHasLatin1Chars, JSObject, JSString};
 use js::jsval::{ObjectValue, StringValue, UndefinedValue};
 use js::rust::wrappers2::{
     IsArrayObject, JS_GetLatin1StringCharsAndLength, JS_GetTwoByteStringCharsAndLength,
@@ -113,22 +113,28 @@ impl FromJSValConvertible for USVString {
     }
 }
 
-/// <https://webidl.spec.whatwg.org/#js-DOMString>
 impl FromJSValConvertible for CodeUnits<Arc<[u16]>> {
     type Config = StringificationBehavior;
 
+    /// <https://webidl.spec.whatwg.org/#js-DOMString>
     fn from_jsval(
         cx: &mut JSContext,
         value: HandleValue,
         null_behavior: StringificationBehavior,
     ) -> Result<ConversionResult<Self>, ()> {
+        // Step 1: If V is null and the conversion is to an IDL type associated with the
+        // [LegacyNullToEmptyString] extended attribute, then return the DOMString value that
+        // represents the empty string.
         if null_behavior == StringificationBehavior::Empty && value.get().is_null() {
-            return Ok(ConversionResult::Success(CodeUnits(Arc::default())));
+            return Ok(ConversionResult::Success(Self(Arc::default())));
         }
-        rooted!(&in(cx) let mut string = ptr::null_mut::<js::jsapi::JSString>());
+        // Step 2: Let x be ? ToString(V).
+        rooted!(&in(cx) let mut string: *mut JSString);
         to_js_string(cx, value, &mut string.handle_mut()).map_err(|_| ())?;
-        let name = BorrowedDOMString::from_js_string(string.handle());
-        Ok(ConversionResult::Success(CodeUnits(name.to_code_units(cx))))
+        // Step 3: Return the IDL DOMString value that represents the same sequence of
+        // code units as the one the JavaScript String value x represents.
+        let string = BorrowedDOMString::from_js_string(string.handle());
+        Ok(ConversionResult::Success(Self(string.to_code_units(cx))))
     }
 }
 

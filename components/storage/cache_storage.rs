@@ -17,12 +17,15 @@ use net_traits::fetch::{
 };
 use net_traits::request::{Origin, RequestBuilder, RequestClient};
 use net_traits::response::{Response, ResponseType};
-use servo_base::generic_channel::{self, GenericReceiver, GenericSender, RoutedReceiver};
+use servo_base::generic_channel::{
+    self, GenericCallback, GenericReceiver, GenericSender, RoutedReceiver,
+};
 use servo_url::ImmutableOrigin;
 use storage_traits::cache_storage::{
-    CacheBatchError, CacheHandle, CacheMatchError, CacheMatchMode, CacheName, CacheOperation,
-    CacheOperationResponse, CacheQueryOptions, CacheStorageError, CacheStorageThreadHandle,
-    CacheStorageThreadMessage, CacheStorageThreadResponse, CachedResponse,
+    CacheBatchError, CacheHandle, CacheHandles, CacheMatchError, CacheMatchMode, CacheName,
+    CacheOperation, CacheOperationResponse, CacheQueryOptions, CacheStorageError,
+    CacheStorageThreadHandle, CacheStorageThreadMessage, CacheStorageThreadResponse,
+    CachedResponse,
 };
 use storage_traits::client_storage::StorageProxyMap;
 use url::Position;
@@ -34,14 +37,11 @@ trait CacheStorageEngine {
     fn handle_event(&mut self, event: CacheEvent);
 
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
-    fn match_response(
+    fn caches_for_match(
         &self,
         origin: &ImmutableOrigin,
         cache_name: Option<&[u16]>,
-        request: &RequestBuilder,
-        options: &CacheQueryOptions,
-        client: &RequestClient,
-    ) -> Result<Vec<CachedResponse>, CacheMatchError>;
+    ) -> Result<CacheHandles, CacheStorageError<Self::Error>>;
 
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
     fn has_cache(
@@ -389,15 +389,25 @@ struct CacheReference {
 impl CacheReference {
     /// Forwards operations to the storage thread with this cache's ID.
     fn handle(self: &Arc<Self>) -> Result<CacheHandle, CacheStorageError<()>> {
-        let cache = Arc::clone(self);
-        CacheHandle::new(move |message| {
-            if let Ok(operation) = message {
+        let handles = Self::handles(vec![Arc::clone(self)])?;
+        handles.iter().next().ok_or(CacheStorageError::Internal(()))
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
+    fn handles(caches: Vec<Arc<Self>>) -> Result<CacheHandles, CacheStorageError<()>> {
+        let count = caches.len();
+        let callback = GenericCallback::<(usize, CacheOperation)>::new(move |message| {
+            let Ok((index, operation)) = message else {
+                return;
+            };
+            if let Some(cache) = caches.get(index) {
                 let _ = cache
                     .events
                     .send(CacheEvent::Operation(cache.id, Some(operation)));
             }
         })
-        .map_err(|_| CacheStorageError::Internal(()))
+        .map_err(|_| CacheStorageError::Internal(()))?;
+        Ok(CacheHandles { count, callback })
     }
 }
 
@@ -456,36 +466,23 @@ impl CacheStorageEngine for MemCacheStorageEngine {
     }
 
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
-    fn match_response(
+    fn caches_for_match(
         &self,
         origin: &ImmutableOrigin,
         cache_name: Option<&[u16]>,
-        request: &RequestBuilder,
-        options: &CacheQueryOptions,
-        client: &RequestClient,
-    ) -> Result<Vec<CachedResponse>, CacheMatchError> {
-        // Only current names, in insertion order. Do not create a cache on a miss.
-        if let Some(caches) = self.caches_by_origin.get(origin) {
-            for (name, reference) in caches {
-                if cache_name.is_some_and(|target| target != name.as_ref()) {
-                    continue;
-                }
-                let Some(cache) = self.caches.get(&reference.id) else {
-                    continue;
-                };
-                let matches = cache.match_all(
-                    CacheMatchMode::First,
-                    Some(request),
-                    options,
-                    origin.clone(),
-                    client,
-                )?;
-                if !matches.is_empty() {
-                    return Ok(matches);
-                }
-            }
-        }
-        Ok(Vec::new())
+    ) -> Result<CacheHandles, CacheStorageError<Self::Error>> {
+        let Some(caches) = self.caches_by_origin.get(origin) else {
+            return CacheReference::handles(Vec::new());
+        };
+        let matches = if let Some(name) = cache_name {
+            // Step 1.1.1: For each cacheName → cache of the relevant name to cache map:
+            // Step 1.1.1.1: If options["cacheName"] matches cacheName, then:
+            caches.get(name).into_iter().cloned().collect()
+        } else {
+            // Step 2.2: For each cacheName → cache of the relevant name to cache map:
+            caches.values().cloned().collect()
+        };
+        CacheReference::handles(matches)
     }
 
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
@@ -698,36 +695,24 @@ where
                 },
             };
             match message {
-                CacheStorageThreadMessage::Match {
+                CacheStorageThreadMessage::CachesForMatch {
                     origin,
                     cache_name,
-                    request,
-                    options,
-                    client,
                     callback,
                 } => {
-                    let result = self.engine.match_response(
-                        &origin,
-                        cache_name.as_deref(),
-                        &request,
-                        &options,
-                        &client,
-                    );
+                    let result = self.engine.caches_for_match(&origin, cache_name.as_deref());
                     if callback
-                        .send(CacheOperationResponse::MatchResult {
-                            mode: CacheMatchMode::First,
-                            result,
-                        })
+                        .send(result.map_err(|error| format!("{error:?}")))
                         .is_err()
                     {
-                        error!("Failed to send CacheStorage match result to script.");
+                        error!("Failed to send response to script for CachesForMatch message.");
                     }
                 },
                 CacheStorageThreadMessage::HasCache {
-                    cache_name,
-                    callback,
-                    proxy: _,
                     origin,
+                    cache_name,
+                    proxy: _,
+                    callback,
                 } => {
                     // <https://w3c.github.io/ServiceWorker/#cache-storage-has>
                     // Step 2: Run the following substeps in parallel:
@@ -742,10 +727,10 @@ where
                     }
                 },
                 CacheStorageThreadMessage::OpenCache {
-                    cache_name,
-                    callback,
-                    proxy,
                     origin,
+                    cache_name,
+                    proxy,
+                    callback,
                 } => {
                     // <https://w3c.github.io/ServiceWorker/#cache-storage-open>
                     // Step 2: Run the following substeps in parallel:
@@ -771,10 +756,10 @@ where
                     }
                 },
                 CacheStorageThreadMessage::DeleteCache {
-                    cache_name,
-                    callback,
-                    proxy,
                     origin,
+                    cache_name,
+                    proxy,
+                    callback,
                 } => {
                     // <https://w3c.github.io/ServiceWorker/#cache-storage-delete>
                     // Step 2.3: Run the following substeps in parallel:
